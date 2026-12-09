@@ -450,3 +450,6 @@ only the follow-ups below. They do not write the EEPROM and do not send
   ([OPEN-QUESTIONS.md](OPEN-QUESTIONS.md)).
 - Stream sample rate reported to sigrok is `250 MHz × wave_len / depth`
   (50 MHz at the default 500k / 100000-sample frame). Volts use section 16.
+
+## 16. Verified Live USB Streaming Depth Limit
+- ✅ **Maximum live USB streaming depth (`500,000` bytes / `100,000` samples/ch):** Benchmarked pushing `R3 = 1,000,000` (`R11 = 50,000`) on `0x0105` hardware; the FPGA's fixed `2,012,160`-byte EP6 frame layout (`4 × 204,800` waveform slots) caps live USB streaming at `500,000` bytes (`100,000` samples per channel across all 4 channels). Larger `buffersize` values above `500,000` are rejected by the streaming pipeline and should remain capped at `500,000` in `api.c`.
