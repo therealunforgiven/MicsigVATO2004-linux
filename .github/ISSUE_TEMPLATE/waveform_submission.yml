@@ -1,0 +1,38 @@
+name: Submit Known-Good Waveform (.npz)
+description: Share a verified automotive or HVAC reference waveform for review and inclusion in references/
+title: "[Waveform]: "
+labels: ["waveform-submission", "help wanted"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping build the open-source known-good waveform library!
+        All submissions are reviewed and verified before being added to `references/`.
+  - type: input
+    id: component
+    attributes:
+      label: Vehicle / HVAC System & Component
+      description: e.g., "2018 Subaru Outback 2.5L — Crankshaft CKP (60-2)" or "Trane XR15 Heat Pump — Compressor Start Inrush"
+    validations:
+      required: true
+  - type: input
+    id: probe_setup
+    attributes:
+      label: Probe, Coupling & Timebase Setup
+      description: e.g., "CH1 x10 DC, 5V/div, 1 ms/div" or "CH1 60A Clamp (10mV/A), AC, 20 ms/div"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Diagnostic Notes & Normal Values
+      description: Mention expected Vpp, frequency/RPM, pulse width, or key landmarks.
+    validations:
+      required: true
+  - type: textarea
+    id: attachment
+    attributes:
+      label: Attach .npz File (zipped as .zip)
+      description: Drag and drop your compressed `.npz` file (zipped as `.zip` so GitHub accepts it) right into this box.
+    validations:
+      required: true

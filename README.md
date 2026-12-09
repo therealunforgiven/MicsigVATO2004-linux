@@ -30,3 +30,9 @@ Contributions, testing, and pull requests are welcome! Areas where community hel
 * **Additional Hardware Support:** Captures and register verification for the newer `0x0106` (`LS08D1500` ADC) hardware revision.
 * **Extended Vertical & Timebase Ranges:** Verifying millivolt (`20 mV`–`500 mV/div`) attenuator steps and ultra-slow scroll/roll registers (`R0` / `R10` / `R16`).
 * **UI & Protocol Decoders:** Adding CAN/LIN/UART protocol decoding, deeper sample-buffer panning, and automated measurement badges to the PyQt6 suite.
+
+## Submit Known-Good Waveforms (Community Library)
+We are building a verified library of known-good **Automotive & HVAC** reference captures in `references/`.
+1. **Capture:** Probe a known-good system and click **Save Ref (.npz)** in the scope UI.
+2. **Verify:** Run `python3 scripts/verify_waveform.py your_capture.npz` to check file integrity.
+3. **Submit for Review:** Open a **[Submit Known-Good Waveform (.npz)](https://github.com)** issue (zip your `.npz` file to attach it) or open a Pull Request. Every submission is reviewed before being added to `references/`.
