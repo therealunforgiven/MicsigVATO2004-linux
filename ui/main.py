@@ -1,3 +1,4 @@
+import tempfile
 import os, sys, time
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
@@ -72,6 +73,15 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_cb.addItems(["10 us/div", "20 us/div", "50 us/div", "100 us/div", "200 us/div", "1 ms/div", "2 ms/div", "5 ms/div", "10 ms/div", "20 ms/div"])
         self.tb_cb.setCurrentText("1 ms/div"); self.tb_cb.currentTextChanged.connect(self.push_settings)
         tb_row.addWidget(self.tb_cb); acq_lay.addLayout(tb_row)
+        buf_row = QHBoxLayout(); buf_row.addWidget(QLabel("Ring Buffer:"))
+        self.buf_cb = QComboBox()
+        self.buf_cb.addItems(["100k (Live Frame)", "1M (10x Disk/RAM)", "5M (50x Disk/RAM)"])
+        self.buf_cb.setCurrentText("1M (10x Disk/RAM)")
+        self.buf_clr_btn = QPushButton("Clear")
+        self.buf_cb.currentTextChanged.connect(self._reset_ring_buffer)
+        self.buf_clr_btn.clicked.connect(self._reset_ring_buffer)
+        buf_row.addWidget(self.buf_cb); buf_row.addWidget(self.buf_clr_btn)
+        acq_lay.addLayout(buf_row)
         self.save_btn = QPushButton("Save Screenshot (.png)"); self.save_btn.clicked.connect(self.save_png)
         acq_lay.addWidget(self.save_btn); right.addWidget(acq_box)
         trig_box = QGroupBox("Trigger"); trig_lay = QVBoxLayout(trig_box)
@@ -189,7 +199,46 @@ class OscilloscopeWindow(QMainWindow):
     def stop_acq(self):
         self.usb_worker.stop(); self.sim_worker.stop(); self.status_lbl.setText("Status: Stopping...")
 
-    def on_frame(self, traces, rate):
+
+    def _reset_ring_buffer(self):
+        self._ring_buf = {}
+        self._ring_fill = {}
+        self._ring_dir = tempfile.mkdtemp(prefix="scope_ring_")
+
+    def _append_to_ring(self, traces):
+        mode_txt = self.buf_cb.currentText() if hasattr(self, "buf_cb") else "100k"
+        if mode_txt.startswith("100k"):
+            return traces
+        cap = 5_000_000 if mode_txt.startswith("5M") else 1_000_000
+        if not getattr(self, "_ring_dir", None):
+            self._reset_ring_buffer()
+        stitched = {}
+        for ch, arr in traces.items():
+            arr32 = np.asarray(arr, dtype=np.float32)
+            n_new = len(arr32)
+            if ch not in self._ring_buf:
+                mm_path = os.path.join(self._ring_dir, f"{ch}.dat")
+                self._ring_buf[ch] = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(cap,))
+            cur_fill = self._ring_fill.get(ch, 0)
+            mm = self._ring_buf[ch]
+            if n_new >= cap:
+                mm[:] = arr32[-cap:]
+                cur_fill = cap
+            elif cur_fill + n_new <= cap:
+                mm[cur_fill : cur_fill + n_new] = arr32
+                cur_fill += n_new
+            else:
+                shift = (cur_fill + n_new) - cap
+                mm[: cap - shift] = mm[shift:cur_fill]
+                mm[cap - n_new : cap] = arr32
+                cur_fill = cap
+            self._ring_fill[ch] = cur_fill
+            stitched[ch] = mm[:cur_fill]
+        return stitched
+
+    def on_frame(self, traces, rate, from_pan=False):
+        if not from_pan:
+            traces = self._append_to_ring(traces)
         enabled = [w.isChecked() for w in self.ch_en]
         mults = [PROBE_SCALES[w.currentText()] for w in self.ch_probe]
         stats = self.view.update_traces(traces, rate, enabled, mults,
