@@ -29,6 +29,7 @@ class WaveformView(pg.PlotWidget):
         self._last_ch1 = (None, None)
         self._ref_data = None
         self.can_labels = []
+        self.enabled_metrics = ["Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"]
         self.hud_text = pg.TextItem(anchor=(0, 0), fill=(13, 17, 23, 215), border=pg.mkPen("#30363D", width=1))
         self.hud_text.setZValue(20)
         self.addItem(self.hud_text)
@@ -70,6 +71,7 @@ class WaveformView(pg.PlotWidget):
         self.curves["REF"].setData([], [])
         self._ref_data = None
         self.can_labels = []
+        self.enabled_metrics = ["Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"]
 
     def save_reference_npz(self, path, meta=None):
         t, y = getattr(self, "_last_ch1", (None, None))
@@ -222,19 +224,109 @@ class WaveformView(pg.PlotWidget):
         return diff, match_pct, rms_err, max_dev
 
     def _calc_metrics(self, y, sample_rate):
-        if len(y) == 0:
-            return {"freq": None, "period_ms": None, "vpp": 0.0, "vmin": 0.0, "vmax": 0.0, "vmean": 0.0, "vrms": 0.0, "duty": 0.0}
-        vmin = float(np.percentile(y, 2))
-        vmax = float(np.percentile(y, 98))
-        vpp = max(0.0, vmax - vmin)
-        vmean = float(np.mean(y))
-        vrms = float(np.sqrt(np.mean(np.square(y))))
-        mid = 0.5 * (vmax + vmin)
-        duty = 100.0 * float(np.mean(y > mid)) if vpp > 0.08 else 0.0
+        if len(y) < 4:
+            return {}
+        dt = (1.0 / sample_rate) if sample_rate > 0 else 0.0
+        vmin = float(np.min(y))
+        vmax = float(np.max(y))
+        low = float(np.percentile(y, 5))
+        high = float(np.percentile(y, 95))
+        amp = max(0.0, high - low)
+        pk_pk = max(0.0, vmax - vmin)
+        mean = float(np.mean(y))
+        rms = float(np.sqrt(np.mean(np.square(y))))
+        rov = (100.0 * max(0.0, vmax - high) / amp) if amp > 0.05 else 0.0
+        fov = (100.0 * max(0.0, low - vmin) / amp) if amp > 0.05 else 0.0
+
+        mid = 0.5 * (high + low)
+        above = y > mid
+        pos_duty = (100.0 * float(np.mean(above))) if amp > 0.08 else 0.0
+        neg_duty = (100.0 - pos_duty) if amp > 0.08 else 0.0
         freq = self._estimate_freq(y, sample_rate)
         period_ms = (1000.0 / freq) if (freq and freq > 0) else None
-        return {"freq": freq, "period_ms": period_ms, "vpp": vpp, "vmin": vmin, "vmax": vmax, "vmean": vmean, "vrms": vrms, "duty": duty}
+        pos_w_ms = (period_ms * (pos_duty / 100.0)) if period_ms else None
+        neg_w_ms = (period_ms * (neg_duty / 100.0)) if period_ms else None
 
+        # Cycle-accurate CMean / CRMS
+        cmean, crms = mean, rms
+        edges = np.where(np.diff(above.astype(np.int8)) == 1)[0]
+        if len(edges) >= 2 and edges[-1] > edges[0]:
+            yc = y[edges[0]:edges[-1]]
+            cmean = float(np.mean(yc))
+            crms = float(np.sqrt(np.mean(np.square(yc))))
+
+        # RiseTime (10%->90%) & FallTime (90%->10%)
+        rise_us, fall_us = None, None
+        if amp > 0.08 and dt > 0:
+            v10, v90 = low + 0.1 * amp, low + 0.9 * amp
+            r_idx = np.where((y[:-1] <= v10) & (y[1:] > v10))[0]
+            if len(r_idx):
+                i0 = r_idx[0]
+                i1_arr = np.where(y[i0:min(len(y), i0 + 5000)] >= v90)[0]
+                if len(i1_arr):
+                    rise_us = float(i1_arr[0]) * dt * 1e6
+            f_idx = np.where((y[:-1] >= v90) & (y[1:] < v90))[0]
+            if len(f_idx):
+                i0 = f_idx[0]
+                i1_arr = np.where(y[i0:min(len(y), i0 + 5000)] <= v10)[0]
+                if len(i1_arr):
+                    fall_us = float(i1_arr[0]) * dt * 1e6
+
+        # Burst width (first active edge to last active edge)
+        all_edges = np.where(np.diff(above.astype(np.int8)) != 0)[0]
+        burst_ms = (float(all_edges[-1] - all_edges[0]) * dt * 1000.0) if (len(all_edges) >= 2 and dt > 0) else None
+
+        return {
+            "freq": freq, "vpp": pk_pk, "vmin": vmin, "vmax": vmax, "vmean": mean, "vrms": rms, "duty": pos_duty,
+            "Period": f"{period_ms:.2f}ms" if period_ms else "---",
+            "Freq.": f"{freq:.1f}Hz" if freq else "---",
+            "RiseTime": f"{rise_us:.2f}us" if rise_us is not None else "---",
+            "FallTime": f"{fall_us:.2f}us" if fall_us is not None else "---",
+            "+Duty": f"{pos_duty:.1f}%",
+            "-Duty": f"{neg_duty:.1f}%",
+            "+Width": f"{pos_w_ms:.2f}ms" if pos_w_ms else "---",
+            "-Width": f"{neg_w_ms:.2f}ms" if neg_w_ms else "---",
+            "BurstW.": f"{burst_ms:.2f}ms" if burst_ms else "---",
+            "ROV": f"{rov:.1f}%",
+            "FOV": f"{fov:.1f}%",
+            "PK-PK": f"{pk_pk:.2f}V",
+            "Amp.": f"{amp:.2f}V",
+            "High": f"{high:.2f}V",
+            "Low": f"{low:.2f}V",
+            "Max": f"{vmax:.2f}V",
+            "Min": f"{vmin:.2f}V",
+            "RMS": f"{rms:.2f}V",
+            "CRMS": f"{crms:.2f}V",
+            "Mean": f"{mean:.2f}V",
+            "CMean": f"{cmean:.2f}V",
+        }
+
+    def _update_hud(self, stats):
+        if not hasattr(self, "hud_text"):
+            return
+        if not stats or not getattr(self, "enabled_metrics", None):
+            self.hud_text.setHtml("")
+            return
+        vr = self.viewRange()
+        self.hud_text.setPos(vr[0][0] + 0.015 * (vr[0][1] - vr[0][0]), vr[1][1] - 0.02 * (vr[1][1] - vr[1][0]))
+        rows = []
+        active_keys = self.enabled_metrics
+        for ch, m in stats.items():
+            if not isinstance(m, dict):
+                continue
+            if "verdict" in m:
+                vcol = "#00E676" if m["verdict"] == "PASS" else "#FF5252"
+                rows.append(
+                    f"<span style='color:{vcol};font-weight:bold;'>{ch}</span> "
+                    f"<span style='color:#E6EDF3;'>Match: <b>{m['duty']:.1f}%</b> | Err RMS: {m['vrms']:.2f} | Max Dev: {m['vpp']:.2f}</span>"
+                )
+                continue
+            key = "MATH" if ch.startswith("MATH") else ch
+            col = CH_COLORS.get(key, "#E6EDF3")
+            items = [f"{k}:{m[k]}" for k in active_keys if k in m]
+            if items:
+                rows.append(f"<span style='color:{col};font-weight:bold;'>{ch}</span> <span style='color:#E6EDF3;'>{' | '.join(items)}</span>")
+        self.hud_text.setHtml("<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>")
     def _update_hud(self, stats):
         if not hasattr(self, "hud_text") or not stats:
             if hasattr(self, "hud_text"):
@@ -267,6 +359,7 @@ class WaveformView(pg.PlotWidget):
         for lbl in getattr(self, "can_labels", []):
             self.removeItem(lbl)
         self.can_labels = []
+        self.enabled_metrics = ["Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"]
         if not active or sample_rate <= 0:
             return []
         has_c1 = enabled_flags[0] and "CH1" in traces and len(traces["CH1"]) > 0

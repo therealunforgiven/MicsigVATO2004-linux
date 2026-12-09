@@ -1,7 +1,7 @@
 import tempfile
 import os, sys, time
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
     QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget,
 )
 from presets import GUIDED_PRESETS, PROBE_SCALES
@@ -117,7 +117,11 @@ class OscilloscopeWindow(QMainWindow):
         self.save_ref_btn = QPushButton("Save Ref (.npz)"); self.save_ref_btn.clicked.connect(self.save_ref_dialog)
         self.load_ref_btn = QPushButton("Load Ref (.npz)"); self.load_ref_btn.clicked.connect(self.load_ref_dialog)
         self.clr_ref_btn = QPushButton("Clear Ref"); self.clr_ref_btn.clicked.connect(self.view.clear_reference)
-        ref_row.addWidget(self.save_ref_btn); ref_row.addWidget(self.load_ref_btn); ref_row.addWidget(self.clr_ref_btn)
+        ref_row.addWidget(self.save_ref_btn); ref_row.addWidget(self.load_ref_btn); self.meas_menu_btn = QPushButton("Measure & View...")
+        self.meas_menu_btn.setStyleSheet("background: #21262D; color: #58A6FF; font-weight: bold;")
+        self.meas_menu_btn.clicked.connect(self.open_measure_popup)
+        ref_row.addWidget(self.clr_ref_btn)
+        tools_lay.addWidget(self.meas_menu_btn)
         tools_lay.addLayout(ref_row)
         right.addWidget(tools_box)
 
@@ -348,6 +352,62 @@ class OscilloscopeWindow(QMainWindow):
         notes = meta.get("notes", "Loaded known-good reference.")
         self.status_lbl.setText(f"Auto-Setup Ref: {title} ({self.tb_cb.currentText()}, {self.ch_vdiv[0].currentText()})")
         self.guide_label.setText(f"Reference ({title}): {notes}")
+
+    def open_measure_popup(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Measurements & View Options")
+        dlg.setStyleSheet("background: #161B22; color: #E6EDF3;")
+        lay = QVBoxLayout(dlg)
+
+        lay.addWidget(QLabel("<b>Select Active HUD Measurements:</b>"))
+        grid = QGridLayout()
+        all_items = [
+            "Period", "Freq.", "RiseTime", "FallTime", "Delay", "+Duty", "-Duty", "+Width", "-Width", "BurstW.", "ROV", "FOV",
+            "Phase", "PK-PK", "Amp.", "High", "Low", "Max", "Min", "RMS", "CRMS", "Mean", "CMean"
+        ]
+        chks = {}
+        cur = set(getattr(self.view, "enabled_metrics", []))
+        for idx, name in enumerate(all_items):
+            cb = QCheckBox(name)
+            cb.setChecked(name in cur)
+            grid.addWidget(cb, idx // 6, idx % 6)
+            chks[name] = cb
+        lay.addLayout(grid)
+
+        lay.addWidget(QLabel("<b>View Toggles:</b>"))
+        v_row = QHBoxLayout()
+        grid_chk = QCheckBox("Show Grid Lines")
+        grid_chk.setChecked(True)
+        grid_chk.toggled.connect(lambda on: self.view.showGrid(x=on, y=on, alpha=0.25))
+        v_row.addWidget(grid_chk)
+        lay.addLayout(v_row)
+
+        btn_row = QHBoxLayout()
+        all_btn = QPushButton("Select All")
+        none_btn = QPushButton("Clear All (Hide HUD)")
+        def_btn = QPushButton("Automotive Default")
+        close_btn = QPushButton("Apply & Close")
+        close_btn.setStyleSheet("background: #238636; color: white; font-weight: bold;")
+
+        all_btn.clicked.connect(lambda: [c.setChecked(True) for c in chks.values()])
+        none_btn.clicked.connect(lambda: [c.setChecked(False) for c in chks.values()])
+        def _set_def():
+            defs = {"Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"}
+            for k, c in chks.items():
+                c.setChecked(k in defs)
+        def_btn.clicked.connect(_set_def)
+
+        def _apply():
+            self.view.enabled_metrics = [k for k in all_items if chks[k].isChecked()]
+            if getattr(self, "_last_traces", None):
+                self.on_frame(self._last_traces, self._last_rate, from_pan=True)
+            dlg.accept()
+
+        close_btn.clicked.connect(_apply)
+        btn_row.addWidget(all_btn); btn_row.addWidget(none_btn); btn_row.addWidget(def_btn); btn_row.addWidget(close_btn)
+        lay.addLayout(btn_row)
+        dlg.exec()
+
     def save_png(self):
         path = os.path.join(os.path.expanduser("~/micsig2004-driver-gemini/captures"), f"scope_{int(time.time())}.png")
         self.grab().save(path); self.status_lbl.setText(f"Saved: {os.path.basename(path)}")
