@@ -1,3 +1,4 @@
+from serial_decoders import decode_lin_trace, decode_uart_trace
 from can_decoder import decode_can_trace
 import os
 import numpy as np
@@ -355,47 +356,68 @@ class WaveformView(pg.PlotWidget):
                 f"Vpp:{m['vpp']:.2f} | RMS:{m['vrms']:.2f} | Duty:{m['duty']:.1f}% | {f_str} ({p_str})</span>"
             )
         self.hud_text.setHtml("<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>")
-    def decode_and_show_can(self, traces, sample_rate, enabled_flags, probe_mults, timebase_us=200.0, pan_pct=0.0, active=False):
+    def decode_and_show_bus(self, traces, sample_rate, enabled_flags, probe_mults, timebase_us=200.0, pan_pct=0.0, proto="Off"):
         for lbl in getattr(self, "can_labels", []):
             self.removeItem(lbl)
         self.can_labels = []
-        self.enabled_metrics = ["Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"]
-        if not active or sample_rate <= 0:
+        if proto == "Off" or sample_rate <= 0:
             return []
         has_c1 = enabled_flags[0] and "CH1" in traces and len(traces["CH1"]) > 0
         has_c2 = enabled_flags[1] and "CH2" in traces and len(traces["CH2"]) > 0
         if not has_c1:
             return []
         y1 = traces["CH1"].astype(np.float64) * (probe_mults[0] / 10.0)
-        if has_c2:
+        if proto.startswith("CAN") and has_c2:
             y2 = traces["CH2"].astype(np.float64) * (probe_mults[1] / 10.0)
             n = min(len(y1), len(y2))
             y, is_diff = y1[:n] - y2[:n], True
         else:
             y, is_diff = y1, False
+
         dt = 1.0 / sample_rate
         total_span_s = (timebase_us * 1e-6) * 10.0
         max_pts = min(len(y), max(64, int(total_span_s * sample_rate)))
         start_idx = int(round(pan_pct * max(0, len(y) - max_pts)))
         y_win = y[start_idx : start_idx + max_pts]
-        step = max(1, len(y_win) // 8000)
+        step = max(1, len(y_win) // 10000)
         y_sub = y_win[::step]
         t_sub = (start_idx + np.arange(len(y_sub)) * step) * dt
-        frames = decode_can_trace(t_sub, y_sub, is_diff=is_diff)
         y_top = float(np.percentile(y_sub, 98)) + 0.35 if len(y_sub) else 4.0
-        for fr in frames[:12]:
-            hex_str = " ".join(f"{b:02X}" for b in fr["data"])
-            col = "#00E676" if fr["crc_ok"] else "#FF5252"
-            tag = pg.TextItem(
-                html=f"<div style='background:#0D1117;border:1px solid {col};color:{col};font-family:monospace;font-size:10px;padding:1px 4px;'>ID:0x{fr['id']:03X} [{fr['dlc']}] {hex_str}</div>",
-                anchor=(0, 1),
-            )
-            tag.setPos(fr["t_start"], y_top)
-            tag.setZValue(18)
-            self.addItem(tag)
-            self.can_labels.append(tag)
-        return frames
 
+        if proto.startswith("CAN"):
+            frames = decode_can_trace(t_sub, y_sub, is_diff=is_diff)
+            for fr in frames[:12]:
+                hex_str = " ".join(f"{b:02X}" for b in fr["data"])
+                col = "#00E676" if fr["crc_ok"] else "#FF5252"
+                tag = pg.TextItem(
+                    html=f"<div style='background:#0D1117;border:1px solid {col};color:{col};font-family:monospace;font-size:10px;padding:1px 4px;'>CAN 0x{fr['id']:03X} [{fr['dlc']}] {hex_str}</div>",
+                    anchor=(0, 1),
+                )
+                tag.setPos(fr["t_start"], y_top); tag.setZValue(18); self.addItem(tag); self.can_labels.append(tag)
+            return frames
+
+        if proto.startswith("LIN"):
+            frames = decode_lin_trace(t_sub, y_sub)
+            for fr in frames[:12]:
+                hex_str = " ".join(f"{b:02X}" for b in fr["data"])
+                col = "#00E5FF" if fr["cs_ok"] else "#FF5252"
+                tag = pg.TextItem(
+                    html=f"<div style='background:#0D1117;border:1px solid {col};color:{col};font-family:monospace;font-size:10px;padding:1px 4px;'>LIN ID:0x{fr['id']:02X} {hex_str}</div>",
+                    anchor=(0, 1),
+                )
+                tag.setPos(fr["t_start"], y_top); tag.setZValue(18); self.addItem(tag); self.can_labels.append(tag)
+            return frames
+
+        if proto.startswith("UART"):
+            items = decode_uart_trace(t_sub, y_sub)
+            for it in items[:20]:
+                tag = pg.TextItem(
+                    html=f"<div style='background:#0D1117;border:1px solid #FFD600;color:#FFD600;font-family:monospace;font-size:10px;padding:1px 3px;'>0x{it['val']:02X} '{it['ascii']}'</div>",
+                    anchor=(0, 1),
+                )
+                tag.setPos(it["t_start"], y_top); tag.setZValue(18); self.addItem(tag); self.can_labels.append(tag)
+            return items
+        return []
     def _update_hud(self, stats):
         if not hasattr(self, "hud_text") or not stats:
             if hasattr(self, "hud_text"):

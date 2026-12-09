@@ -1,3 +1,4 @@
+from serial_decoders import build_lin_frame_bits
 from can_decoder import build_can_frame_bits
 import time
 import numpy as np

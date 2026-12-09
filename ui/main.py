@@ -48,6 +48,7 @@ class OscilloscopeWindow(QMainWindow):
         self.readout_label = QLabel("Ready — Select Live USB or Simulator and press Run")
         self.readout_label.setStyleSheet("padding: 6px; background: #0D1117; border-radius: 4px; font-family: monospace;")
         left.addWidget(self.readout_label)
+        self.can_lbl = QLabel("Serial Bus Decoder: Off (select CAN, LIN, or UART under Analysis & Math)"); self.can_lbl.setStyleSheet("background: #0D1117; border: 1px solid #30363D; padding: 5px; font-family: monospace; color: #8B949E;"); left.addWidget(self.can_lbl)
         root.addLayout(left, stretch=4)
 
         right = QVBoxLayout()
@@ -108,10 +109,11 @@ class OscilloscopeWindow(QMainWindow):
         tools_lay.addWidget(self.math_cb)
         chk_row = QHBoxLayout()
         self.lp_chk = QCheckBox("Low-Pass Filter")
-        self.can_chk = QCheckBox("Decode CAN Bus")
-        self.can_chk.setStyleSheet("color: #00E676; font-weight: bold;")
+        self.bus_cb = QComboBox()
+        self.bus_cb.addItems(["Bus: Off", "CAN (500k/250k/125k)", "LIN (19.2k/10.4k/9.6k)", "UART (8N1 Auto)"])
+        self.bus_cb.setStyleSheet("color: #00E676; font-weight: bold;")
         chk_row.addWidget(self.lp_chk)
-        chk_row.addWidget(self.can_chk)
+        chk_row.addWidget(self.bus_cb)
         tools_lay.addLayout(chk_row)
         ref_row = QHBoxLayout()
         self.save_ref_btn = QPushButton("Save Ref (.npz)"); self.save_ref_btn.clicked.connect(self.save_ref_dialog)
@@ -255,6 +257,32 @@ class OscilloscopeWindow(QMainWindow):
             else:
                 freq, vpp = val
                 parts.append(f"{ch}: {vpp:.2f} pp | {f'{freq:.1f} Hz' if freq else '--- Hz'}")
+        pan_pct = (self.pan_slider.value() / 1000.0) if hasattr(self, "pan_slider") else 0.0
+        tb_us = float(self.tb_cb.currentText().split()[0]) * (1000.0 if "ms" in self.tb_cb.currentText() else 1.0)
+        bus_sel = self.bus_cb.currentText() if hasattr(self, "bus_cb") else "Bus: Off"
+        proto = "Off" if bus_sel.startswith("Bus:") else bus_sel.split()[0]
+        bus_items = self.view.decode_and_show_bus(traces, rate, enabled, mults, timebase_us=tb_us, pan_pct=pan_pct, proto=proto)
+        if proto == "CAN":
+            if bus_items:
+                summary = "  ||  ".join([f"{fr['baud']//1000}k 0x{fr['id']:03X} [{fr['dlc']}] {' '.join(f'{b:02X}' for b in fr['data'])} ({'CRC OK' if fr['crc_ok'] else 'CRC ERR'})" for fr in bus_items[:3]])
+                self.can_lbl.setText(f"CAN ({len(bus_items)} frames): {summary}")
+            else:
+                self.can_lbl.setText("CAN: Scanning for SOF / 500k-250k-125k frames on CH1-CH2...")
+        elif proto == "LIN":
+            if bus_items:
+                summary = "  ||  ".join([f"{fr['baud']}bps ID:0x{fr['id']:02X} {' '.join(f'{b:02X}' for b in fr['data'])} ({'CS OK' if fr['cs_ok'] else 'CS ERR'})" for fr in bus_items[:3]])
+                self.can_lbl.setText(f"LIN ({len(bus_items)} frames): {summary}")
+            else:
+                self.can_lbl.setText("LIN: Scanning for 13-bit Break + 0x55 Sync on CH1...")
+        elif proto == "UART":
+            if bus_items:
+                ascii_str = "".join(it["ascii"] for it in bus_items[:32])
+                hex_str = " ".join(f"{it['val']:02X}" for it in bus_items[:12])
+                self.can_lbl.setText(f"UART ({bus_items[0]['baud']} 8N1, {len(bus_items)}B): '{ascii_str}' [{hex_str}]")
+            else:
+                self.can_lbl.setText("UART: Scanning for 8N1 start/stop bytes on CH1...")
+        else:
+            self.can_lbl.setText("Serial Bus Decoder: Off (select CAN, LIN, or UART under Analysis & Math)")
         self.readout_label.setText("   ||   ".join(parts) if parts else "No active channels")
 
     def on_status(self, msg): self.status_lbl.setText(f"Status: {msg}")
