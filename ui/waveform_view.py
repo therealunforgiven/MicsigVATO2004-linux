@@ -25,6 +25,9 @@ class WaveformView(pg.PlotWidget):
         self.curves = {}
         self.curves["REF"] = self.plot([], [], pen=pg.mkPen(color="#8B949E", width=1.4, style=Qt.PenStyle.DashLine), name="REF")
         self._last_ch1 = (None, None)
+        self.hud_text = pg.TextItem(anchor=(0, 0), fill=(13, 17, 23, 215), border=pg.mkPen("#30363D", width=1))
+        self.hud_text.setZValue(20)
+        self.addItem(self.hud_text)
         for name, color in CH_COLORS.items():
             width = 2.0 if name == "MATH" else 1.6
             pen = pg.mkPen(color=color, width=width)
@@ -120,8 +123,7 @@ class WaveformView(pg.PlotWidget):
             if name == "CH1": self._last_ch1 = (t, y_vis)
 
             vpp = float(np.max(y) - np.min(y))
-            freq = self._estimate_freq(y, sample_rate)
-            stats[name] = (freq, vpp)
+            stats[name] = self._calc_metrics(y_win, sample_rate)
 
         if math_diff and "CH1" in scaled and "CH2" in scaled:
             n = min(len(scaled["CH1"]), len(scaled["CH2"]))
@@ -134,6 +136,7 @@ class WaveformView(pg.PlotWidget):
         else:
             self.curves["MATH"].setData([], [])
 
+        self._update_hud(stats)
         return stats
 
     def _estimate_freq(self, y, sample_rate):
@@ -150,3 +153,36 @@ class WaveformView(pg.PlotWidget):
         periods = np.diff(crossings)
         mean_period = float(np.mean(periods))
         return sample_rate / mean_period if mean_period > 0 else None
+
+    def _calc_metrics(self, y, sample_rate):
+        if len(y) == 0:
+            return {"freq": None, "vpp": 0.0, "vmin": 0.0, "vmax": 0.0, "vrms": 0.0, "duty": 0.0}
+        vmin = float(np.percentile(y, 2))
+        vmax = float(np.percentile(y, 98))
+        vpp = max(0.0, float(np.percentile(y, 90) - np.percentile(y, 10)))
+        vrms = float(np.sqrt(np.mean(np.square(y))))
+        mid = 0.5 * (vmax + vmin)
+        duty = 100.0 * float(np.mean(y > mid)) if (vmax - vmin) > 0.08 else 0.0
+        freq = self._estimate_freq(y, sample_rate)
+        return {"freq": freq, "vpp": vpp, "vmin": vmin, "vmax": vmax, "vrms": vrms, "duty": duty}
+
+    def _update_hud(self, stats):
+        if not hasattr(self, "hud_text") or not stats:
+            if hasattr(self, "hud_text"):
+                self.hud_text.setHtml("")
+            return
+        vr = self.viewRange()
+        self.hud_text.setPos(vr[0][0] + 0.015 * (vr[0][1] - vr[0][0]), vr[1][1] - 0.02 * (vr[1][1] - vr[1][0]))
+        rows = []
+        for ch, m in stats.items():
+            if not isinstance(m, dict):
+                continue
+            key = "MATH" if ch.startswith("MATH") else ch
+            col = CH_COLORS.get(key, "#E6EDF3")
+            f_str = f"{m['freq']:.1f} Hz" if m["freq"] else "--- Hz"
+            rows.append(
+                f"<span style='color:{col};font-weight:bold;'>{ch}</span> "
+                f"<span style='color:#E6EDF3;'>Vpp:{m['vpp']:.2f} | Min:{m['vmin']:.2f} | Max:{m['vmax']:.2f} | "
+                f"RMS:{m['vrms']:.2f} | Duty:{m['duty']:.1f}% | {f_str}</span>"
+            )
+        self.hud_text.setHtml("<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>")

@@ -76,7 +76,7 @@ class OscilloscopeWindow(QMainWindow):
         acq_lay.addWidget(self.save_btn); right.addWidget(acq_box)
         trig_box = QGroupBox("Trigger"); trig_lay = QVBoxLayout(trig_box)
         for lbl_txt, attr, items in [
-            ("Mode:", "mode_cb", ["Auto", "Normal", "Single"]),
+            ("Mode:", "mode_cb", ["No Trigger (Free-Run)", "Auto", "Normal", "Single"]),
             ("Source:", "src_cb", ["CH1", "CH2", "CH3", "CH4"]),
             ("Edge:", "edge_cb", ["Rising (r)", "Falling (f)", "Either (e)"]),
         ]:
@@ -188,7 +188,14 @@ class OscilloscopeWindow(QMainWindow):
         mults = [PROBE_SCALES[w.currentText()] for w in self.ch_probe]
         stats = self.view.update_traces(traces, rate, enabled, mults,
             math_mode=self.math_cb.currentText(), lowpass=self.lp_chk.isChecked(), timebase_us=float(self.tb_cb.currentText().split()[0]) * (1000.0 if "ms" in self.tb_cb.currentText() else 1.0))
-        parts = [f"{ch}: {vpp:.2f} pp | {f'{freq:.1f} Hz' if freq else '--- Hz'}" for ch, (freq, vpp) in stats.items()]
+        parts = []
+        for ch, val in stats.items():
+            if isinstance(val, dict):
+                f_txt = f"{val['freq']:.1f} Hz" if val['freq'] else "--- Hz"
+                parts.append(f"{ch}: {val['vpp']:.2f} Vpp | RMS {val['vrms']:.2f} | Duty {val['duty']:.1f}% | {f_txt}")
+            else:
+                freq, vpp = val
+                parts.append(f"{ch}: {vpp:.2f} pp | {f'{freq:.1f} Hz' if freq else '--- Hz'}")
         self.readout_label.setText("   ||   ".join(parts) if parts else "No active channels")
 
     def on_status(self, msg): self.status_lbl.setText(f"Status: {msg}")

@@ -11,14 +11,9 @@ class ScopeWorker(QThread):
         self.driver = driver
         self.running = False
         self.settings = {
-            "vdiv": ["1V", "5V", "5V", "5V"],
-            "coupling": ["DC", "DC", "DC", "DC"],
-            "enabled": [True, False, False, False],
-            "triggersource": "CH1",
-            "triggerslope": "r",
-            "triggerlevel": 1.0,
-            "device_mode": "No Trigger (Free-Run)",
-            "timebase": "1ms",
+            "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
+            "enabled": [True, False, False, False], "triggersource": "CH1",
+            "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Auto",
         }
         self._env = os.environ.copy()
         prefix = os.path.expanduser("~/micsig2004-driver-gemini/prefix")
@@ -30,16 +25,11 @@ class ScopeWorker(QThread):
         self.settings.update(s)
 
     def _build_cmd(self, out_sr):
-        mode = self.settings.get("device_mode", "No Trigger (Free-Run)")
-        tb = self.settings.get("timebase", "1ms")
+        mode = self.settings.get("device_mode", "Auto")
         vdivs = self.settings.get("vdiv", ["1V", "5V", "5V", "5V"])
         coups = self.settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = self.settings.get("enabled", [True, False, False, False])
-
         cmd = ["sigrok-cli", "-d", self.driver]
-        # 1. Device-wide options MUST come before any -g channel-group flag
-        if tb in ("1ms", "2ms", "5ms", "10ms", "20ms"):
-            cmd += ["--config", f"timebase={tb}"]
         if mode in ("Normal", "Single"):
             cmd += [
                 "--config", f"triggersource={self.settings['triggersource']}",
@@ -47,15 +37,11 @@ class ScopeWorker(QThread):
                 "--config", f"triggerlevel={self.settings['triggerlevel']:.3f}",
                 "--config", f"device_mode={mode}",
             ]
-        # 2. Per-channel vdiv & coupling for active channels
         for idx in range(4):
             if enabled[idx]:
-                cmd += [
-                    "-g", f"CH{idx + 1}",
-                    "--config", f"vdiv={vdivs[idx]}",
-                    "--config", f"coupling={coups[idx]}",
-                ]
-        return cmd + ["--frames", "1", "-o", out_sr]
+                cmd += ["-g", f"CH{idx + 1}", "--config", f"vdiv={vdivs[idx]}", "--config", f"coupling={coups[idx]}"]
+        n_fr = "1" if mode == "Single" else "8"
+        return cmd + ["--frames", n_fr, "-o", out_sr]
 
     def _parse_sr(self, path):
         traces, rate = {}, 50_000_000.0
@@ -70,11 +56,18 @@ class ScopeWorker(QThread):
                     k, v = line.split("=", 1)
                     if k[6:].isdigit():
                         ch_map[int(k[6:])] = v.strip()
-            for idx, name in ch_map.items():
-                fn = f"analog-1-{idx}-1"
-                if fn in zf.namelist():
-                    traces[name] = np.frombuffer(zf.read(fn), dtype="<f4")
-        return traces, rate
+            frames = []
+            for f_num in range(1, 16):
+                tr = {}
+                for idx, name in ch_map.items():
+                    fn = f"analog-1-{idx}-{f_num}"
+                    if fn in zf.namelist():
+                        tr[name] = np.frombuffer(zf.read(fn), dtype="<f4")
+                if tr:
+                    frames.append(tr)
+                else:
+                    break
+        return frames, rate
 
     def run(self):
         self.running = True
@@ -89,9 +82,13 @@ class ScopeWorker(QThread):
                     if not self.running:
                         break
                     if proc.returncode == 0 and os.path.exists(out_sr):
-                        traces, rate = self._parse_sr(out_sr)
-                        if traces:
+                        frames, rate = self._parse_sr(out_sr)
+                        for idx_f, traces in enumerate(frames):
+                            if not self.running:
+                                break
                             self.frame_ready.emit(traces, rate)
+                            if idx_f + 1 < len(frames):
+                                self.msleep(55)
                             if self.settings["device_mode"] == "Single":
                                 self.running = False
                                 self.status_changed.emit("Triggered (Single)")
