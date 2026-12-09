@@ -43,5 +43,7 @@ I built this driver and diagnostic oscilloscope suite to help Micsig VTO2004/VAT
 ### Want to Collaborate on the Hardware / PCB Design?
 If you have experience with **STM32 high-speed ADC/USB firmware, analog front-end attenuation/protection, or KiCad PCB layout** and would like to help or share ideas on the custom scope design, please open an issue or reach out!
 
-![Custom Oscilloscope 3D PCB Preview](hardware_preview/pcb_3d_preview.png)
-*(Drop your 3D PCB render at `hardware_preview/pcb_3d_preview.png` to display it right here!)*
+| Top View (4-Ch Front End & BNC Row) | Angled 3D View | Bottom Routing & Isolation |
+
+| :---: | :---: | :---: |
+| ![Top 3D Render](hardware_preview/pcb_3d_top.png) | ![Angled 3D Render](hardware_preview/pcb_3d_angled.png) | ![Bottom 3D Render](hardware_preview/pcb_3d_bottom.png) |
