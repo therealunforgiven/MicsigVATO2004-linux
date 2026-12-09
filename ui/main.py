@@ -216,8 +216,13 @@ class OscilloscopeWindow(QMainWindow):
         os.makedirs(ref_dir, exist_ok=True)
         path, _ = QFileDialog.getOpenFileName(self, "Load Known-Good Reference", ref_dir, "Waveform Reference (*.npz)")
         if path:
-            ok = self.view.load_reference_npz(path)
-            self.status_lbl.setText(f"Ref Loaded: {os.path.basename(path)}" if ok else "Status: Invalid Reference")
+            res = self.view.load_reference_npz(path)
+            if res:
+                title, notes = res
+                self.status_lbl.setText(f"Ref Loaded: {title}")
+                self.guide_label.setText(f"Reference ({title}): {notes}")
+            else:
+                self.status_lbl.setText("Status: Invalid Reference")
 
     def save_png(self):
         path = os.path.join(os.path.expanduser("~/micsig2004-driver-gemini/captures"), f"scope_{int(time.time())}.png")

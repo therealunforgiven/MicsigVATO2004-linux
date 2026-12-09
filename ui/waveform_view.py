@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -74,11 +75,13 @@ class WaveformView(pg.PlotWidget):
         return True
 
     def load_reference_npz(self, path):
-        data = np.load(path)
+        data = np.load(path, allow_pickle=False)
         if "t" in data and "y" in data:
             self.curves["REF"].setData(data["t"], data["y"])
-            return True
-        return False
+            title = str(data["title"]) if "title" in data else os.path.basename(path)
+            notes = str(data["notes"]) if "notes" in data else "Loaded known-good reference."
+            return (title, notes)
+        return None
 
     def _emit_rulers(self):
         dv = abs(float(self.v2_line.value()) - float(self.v1_line.value()))
