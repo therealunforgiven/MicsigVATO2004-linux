@@ -36,3 +36,12 @@ We are building a verified library of known-good **Automotive & HVAC** reference
 1. **Capture:** Probe a known-good system and click **Save Ref (.npz)** in the scope UI.
 2. **Verify:** Run `python3 scripts/verify_waveform.py your_capture.npz` to check file integrity.
 3. **Submit for Review:** Open a **[Submit Known-Good Waveform (.npz)](https://github.com)** issue (zip your `.npz` file to attach it) or open a Pull Request. Every submission is reviewed before being added to `references/`.
+
+## About This Project & Custom Oscilloscope Build
+I built this driver and diagnostic oscilloscope suite to help Micsig VTO2004/VATO2004 users on Linux—and as a hands-on learning platform while I design and build **my own custom 4-channel automotive & HVAC diagnostic oscilloscope** from the ground up.
+
+### Want to Collaborate on the Hardware / PCB Design?
+If you have experience with **STM32 high-speed ADC/USB firmware, analog front-end attenuation/protection, or KiCad PCB layout** and would like to help or share ideas on the custom scope design, please open an issue or reach out!
+
+![Custom Oscilloscope 3D PCB Preview](hardware_preview/pcb_3d_preview.png)
+*(Drop your 3D PCB render at `hardware_preview/pcb_3d_preview.png` to display it right here!)*
