@@ -94,7 +94,7 @@ class OscilloscopeWindow(QMainWindow):
         self.rulers_chk = QCheckBox("Show Dual Rulers (ΔV / Δt / Hz)")
         self.rulers_chk.stateChanged.connect(self.on_toggle_rulers); tools_lay.addWidget(self.rulers_chk)
         self.math_cb = QComboBox()
-        self.math_cb.addItems(["Off", "CH1 - CH2 (Diff)", "CH1 + CH2 (Sum)", "CH1 * CH2 (Power W)", "Invert CH2 (-CH2)", "CH1 Duty Cycle %"])
+        self.math_cb.addItems(["Off", "CH1 - CH2 (Diff)", "CH1 + CH2 (Sum)", "CH1 * CH2 (Power W)", "Invert CH2 (-CH2)", "CH1 Duty Cycle %", "CH1 vs REF (Auto-Verify)"])
         tools_lay.addWidget(self.math_cb)
         self.lp_chk = QCheckBox("Low-Pass Noise Filter"); tools_lay.addWidget(self.lp_chk)
         ref_row = QHBoxLayout()
@@ -192,7 +192,7 @@ class OscilloscopeWindow(QMainWindow):
         for ch, val in stats.items():
             if isinstance(val, dict):
                 f_txt = f"{val['freq']:.1f} Hz" if val['freq'] else "--- Hz"
-                parts.append(f"{ch}: {val['vpp']:.2f} Vpp | RMS {val['vrms']:.2f} | Duty {val['duty']:.1f}% | {f_txt}")
+                parts.append(f"{ch}: Match {val['duty']:.1f}% | ErrRMS {val['vrms']:.2f} | MaxDev {val['vpp']:.2f}" if "verdict" in val else f"{ch}: {val['vpp']:.2f} Vpp | RMS {val['vrms']:.2f} | Duty {val['duty']:.1f}% | {f_txt}")
             else:
                 freq, vpp = val
                 parts.append(f"{ch}: {vpp:.2f} pp | {f'{freq:.1f} Hz' if freq else '--- Hz'}")

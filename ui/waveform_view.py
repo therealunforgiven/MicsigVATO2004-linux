@@ -26,6 +26,7 @@ class WaveformView(pg.PlotWidget):
         self.curves = {}
         self.curves["REF"] = self.plot([], [], pen=pg.mkPen(color="#8B949E", width=1.4, style=Qt.PenStyle.DashLine), name="REF")
         self._last_ch1 = (None, None)
+        self._ref_data = None
         self.hud_text = pg.TextItem(anchor=(0, 0), fill=(13, 17, 23, 215), border=pg.mkPen("#30363D", width=1))
         self.hud_text.setZValue(20)
         self.addItem(self.hud_text)
@@ -65,6 +66,7 @@ class WaveformView(pg.PlotWidget):
 
     def clear_reference(self):
         self.curves["REF"].setData([], [])
+        self._ref_data = None
 
     def save_reference_npz(self, path):
         t, y = getattr(self, "_last_ch1", (None, None))
@@ -72,12 +74,15 @@ class WaveformView(pg.PlotWidget):
             return False
         np.savez_compressed(path, t=t, y=y)
         self.curves["REF"].setData(t, y)
+        self._ref_data = (np.asarray(t, dtype=np.float64), np.asarray(y, dtype=np.float64))
         return True
 
     def load_reference_npz(self, path):
         data = np.load(path, allow_pickle=False)
         if "t" in data and "y" in data:
-            self.curves["REF"].setData(data["t"], data["y"])
+            rt, ry = np.asarray(data["t"], dtype=np.float64), np.asarray(data["y"], dtype=np.float64)
+            self.curves["REF"].setData(rt, ry)
+            self._ref_data = (rt, ry)
             title = str(data["title"]) if "title" in data else os.path.basename(path)
             notes = str(data["notes"]) if "notes" in data else "Loaded known-good reference."
             return (title, notes)
@@ -139,6 +144,18 @@ class WaveformView(pg.PlotWidget):
         else:
             self.curves["MATH"].setData([], [])
 
+        if math_mode == "CH1 vs REF (Auto-Verify)" and "CH1" in scaled and getattr(self, "_last_ch1", (None, None))[0] is not None:
+            t_vis, y_vis_ch1 = self._last_ch1
+            vres = self._verify_against_ref(t_vis, y_vis_ch1)
+            if vres is not None:
+                diff, match_pct, rms_err, max_dev = vres
+                self.curves["MATH"].setData(t_vis, diff)
+                verdict = "PASS" if match_pct >= 88.0 else "FAIL"
+                stats[f"VERIFY [{verdict}]"] = {
+                    "freq": None, "vpp": max_dev, "vmin": float(np.min(diff)),
+                    "vmax": float(np.max(diff)), "vrms": rms_err, "duty": match_pct, "verdict": verdict
+                }
+
         self._update_hud(stats)
         return stats
 
@@ -156,6 +173,32 @@ class WaveformView(pg.PlotWidget):
         periods = np.diff(crossings)
         mean_period = float(np.mean(periods))
         return sample_rate / mean_period if mean_period > 0 else None
+
+
+    def _verify_against_ref(self, t_live, y_live):
+        if not getattr(self, "_ref_data", None) or len(y_live) < 16:
+            return None
+        rt, ry = self._ref_data
+        if len(ry) < 16:
+            return None
+        t0_l, t0_r = t_live - t_live[0], rt - rt[0]
+        y_ref_interp = np.interp(t0_l, t0_r, ry, left=ry[0], right=ry[-1])
+        a = y_live - np.mean(y_live)
+        b = y_ref_interp - np.mean(y_ref_interp)
+        if np.std(a) > 1e-4 and np.std(b) > 1e-4:
+            corr = np.fft.irfft(np.fft.rfft(a) * np.conj(np.fft.rfft(b)), n=len(a))
+            shift = int(np.argmax(corr))
+            if shift > len(a) // 2:
+                shift -= len(a)
+            if abs(shift) < len(a) // 3:
+                y_ref_interp = np.roll(y_ref_interp, shift)
+                self.curves["REF"].setData(t_live, y_ref_interp)
+        diff = y_live - y_ref_interp
+        span = max(0.1, float(np.percentile(y_ref_interp, 95) - np.percentile(y_ref_interp, 5)))
+        rms_err = float(np.sqrt(np.mean(np.square(diff))))
+        max_dev = float(np.max(np.abs(diff)))
+        match_pct = max(0.0, min(100.0, 100.0 * (1.0 - (rms_err / span))))
+        return diff, match_pct, rms_err, max_dev
 
     def _calc_metrics(self, y, sample_rate):
         if len(y) == 0:
@@ -179,6 +222,13 @@ class WaveformView(pg.PlotWidget):
         rows = []
         for ch, m in stats.items():
             if not isinstance(m, dict):
+                continue
+            if "verdict" in m:
+                vcol = "#00E676" if m["verdict"] == "PASS" else "#FF5252"
+                rows.append(
+                    f"<span style='color:{vcol};font-weight:bold;'>{ch}</span> "
+                    f"<span style='color:#E6EDF3;'>Match: <b>{m['duty']:.1f}%</b> | Err RMS: {m['vrms']:.2f} | Max Dev: {m['vpp']:.2f}</span>"
+                )
                 continue
             key = "MATH" if ch.startswith("MATH") else ch
             col = CH_COLORS.get(key, "#E6EDF3")
