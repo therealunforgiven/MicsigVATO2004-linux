@@ -4,7 +4,7 @@ Open-source `libsigrok` driver (`micsig-vto2004`) paired with a **PyQt6 + PyQtGr
 
 ## Quick Install (Ubuntu / Debian)
 ```bash
-git clone <YOUR_REPO_URL> ~/micsig2004-driver-gemini
+git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/micsig2004-driver-gemini
 cd ~/micsig2004-driver-gemini
 ./install.sh
 ```
