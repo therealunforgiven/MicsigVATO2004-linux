@@ -71,15 +71,33 @@ class WaveformView(pg.PlotWidget):
         self._ref_data = None
         self.can_labels = []
 
-    def save_reference_npz(self, path):
+    def save_reference_npz(self, path, meta=None):
         t, y = getattr(self, "_last_ch1", (None, None))
         if t is None or y is None or len(y) == 0:
             return False
-        np.savez_compressed(path, t=t, y=y)
+        payload = {"t": t, "y": y}
+        if isinstance(meta, dict):
+            for k, v in meta.items():
+                if v is not None:
+                    payload[k] = str(v)
+        np.savez_compressed(path, **payload)
         self.curves["REF"].setData(t, y)
         self._ref_data = (np.asarray(t, dtype=np.float64), np.asarray(y, dtype=np.float64))
         return True
 
+    def load_reference_npz(self, path):
+        data = np.load(path, allow_pickle=False)
+        if "t" in data and "y" in data:
+            rt, ry = np.asarray(data["t"], dtype=np.float64), np.asarray(data["y"], dtype=np.float64)
+            self.curves["REF"].setData(rt, ry)
+            self._ref_data = (rt, ry)
+            meta = {k: str(data[k]) for k in data.files if k not in ("t", "y")}
+            meta.setdefault("title", os.path.basename(path))
+            meta.setdefault("notes", "Loaded known-good reference.")
+            meta["_span_s"] = float(rt[-1] - rt[0]) if len(rt) > 1 else 0.0
+            meta["_vmax"] = float(np.max(np.abs(ry))) if len(ry) > 0 else 1.0
+            return meta
+        return None
     def load_reference_npz(self, path):
         data = np.load(path, allow_pickle=False)
         if "t" in data and "y" in data:
@@ -205,17 +223,46 @@ class WaveformView(pg.PlotWidget):
 
     def _calc_metrics(self, y, sample_rate):
         if len(y) == 0:
-            return {"freq": None, "vpp": 0.0, "vmin": 0.0, "vmax": 0.0, "vrms": 0.0, "duty": 0.0}
+            return {"freq": None, "period_ms": None, "vpp": 0.0, "vmin": 0.0, "vmax": 0.0, "vmean": 0.0, "vrms": 0.0, "duty": 0.0}
         vmin = float(np.percentile(y, 2))
         vmax = float(np.percentile(y, 98))
-        vpp = max(0.0, float(np.percentile(y, 90) - np.percentile(y, 10)))
+        vpp = max(0.0, vmax - vmin)
+        vmean = float(np.mean(y))
         vrms = float(np.sqrt(np.mean(np.square(y))))
         mid = 0.5 * (vmax + vmin)
-        duty = 100.0 * float(np.mean(y > mid)) if (vmax - vmin) > 0.08 else 0.0
+        duty = 100.0 * float(np.mean(y > mid)) if vpp > 0.08 else 0.0
         freq = self._estimate_freq(y, sample_rate)
-        return {"freq": freq, "vpp": vpp, "vmin": vmin, "vmax": vmax, "vrms": vrms, "duty": duty}
+        period_ms = (1000.0 / freq) if (freq and freq > 0) else None
+        return {"freq": freq, "period_ms": period_ms, "vpp": vpp, "vmin": vmin, "vmax": vmax, "vmean": vmean, "vrms": vrms, "duty": duty}
 
-
+    def _update_hud(self, stats):
+        if not hasattr(self, "hud_text") or not stats:
+            if hasattr(self, "hud_text"):
+                self.hud_text.setHtml("")
+            return
+        vr = self.viewRange()
+        self.hud_text.setPos(vr[0][0] + 0.015 * (vr[0][1] - vr[0][0]), vr[1][1] - 0.02 * (vr[1][1] - vr[1][0]))
+        rows = []
+        for ch, m in stats.items():
+            if not isinstance(m, dict):
+                continue
+            if "verdict" in m:
+                vcol = "#00E676" if m["verdict"] == "PASS" else "#FF5252"
+                rows.append(
+                    f"<span style='color:{vcol};font-weight:bold;'>{ch}</span> "
+                    f"<span style='color:#E6EDF3;'>Match: <b>{m['duty']:.1f}%</b> | Err RMS: {m['vrms']:.2f} | Max Dev: {m['vpp']:.2f}</span>"
+                )
+                continue
+            key = "MATH" if ch.startswith("MATH") else ch
+            col = CH_COLORS.get(key, "#E6EDF3")
+            f_str = f"{m['freq']:.1f}Hz" if m["freq"] else "---Hz"
+            p_str = f"{m['period_ms']:.2f}ms" if m.get("period_ms") else "---ms"
+            rows.append(
+                f"<span style='color:{col};font-weight:bold;'>{ch}</span> "
+                f"<span style='color:#E6EDF3;'>Mean:{m['vmean']:.2f} | High:{m['vmax']:.2f} | Low:{m['vmin']:.2f} | "
+                f"Vpp:{m['vpp']:.2f} | RMS:{m['vrms']:.2f} | Duty:{m['duty']:.1f}% | {f_str} ({p_str})</span>"
+            )
+        self.hud_text.setHtml("<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>")
     def decode_and_show_can(self, traces, sample_rate, enabled_flags, probe_mults, timebase_us=200.0, pan_pct=0.0, active=False):
         for lbl in getattr(self, "can_labels", []):
             self.removeItem(lbl)
@@ -283,3 +330,41 @@ class WaveformView(pg.PlotWidget):
                 f"RMS:{m['vrms']:.2f} | Duty:{m['duty']:.1f}% | {f_str}</span>"
             )
         self.hud_text.setHtml("<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>")
+
+
+class GraphingMeterView(pg.PlotWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent=parent)
+        self.setBackground("#0D1117")
+        self.showGrid(x=True, y=True, alpha=0.25)
+        self.setMinimumHeight(145)
+        self.setMaximumHeight(190)
+        self.setLabel("left", "Meter Value")
+        self.setLabel("bottom", "Elapsed Time (s)")
+        self.setMenuEnabled(False)
+        self.curve_mean = self.plot([], [], pen=pg.mkPen("#FFD600", width=2.0), name="Mean")
+        self.curve_high = self.plot([], [], pen=pg.mkPen("#00E676", width=1.2, style=Qt.PenStyle.DashLine), name="High")
+        self.curve_low = self.plot([], [], pen=pg.mkPen("#00E5FF", width=1.2, style=Qt.PenStyle.DashLine), name="Low")
+        self.t_hist, self.v_mean, self.v_high, self.v_low = [], [], [], []
+        self._t0 = None
+
+    def reset_history(self):
+        self.t_hist.clear(); self.v_mean.clear(); self.v_high.clear(); self.v_low.clear()
+        self._t0 = None
+        self.curve_mean.setData([], []); self.curve_high.setData([], []); self.curve_low.setData([], [])
+
+    def push_sample(self, now_s, metric_dict, param="Mean", window_s=30.0):
+        if self._t0 is None:
+            self._t0 = now_s
+        dt = now_s - self._t0
+        val = metric_dict.get({"Mean": "vmean", "RMS": "vrms", "High": "vmax", "Low": "vmin", "Vpp": "vpp", "Duty %": "duty"}.get(param, "vmean"), 0.0)
+        self.t_hist.append(dt)
+        self.v_mean.append(val)
+        self.v_high.append(metric_dict.get("vmax", val))
+        self.v_low.append(metric_dict.get("vmin", val))
+        while self.t_hist and (dt - self.t_hist[0]) > window_s:
+            self.t_hist.pop(0); self.v_mean.pop(0); self.v_high.pop(0); self.v_low.pop(0)
+        self.curve_mean.setData(self.t_hist, self.v_mean)
+        self.curve_high.setData(self.t_hist, self.v_high)
+        self.curve_low.setData(self.t_hist, self.v_low)
+        return min(self.v_mean), max(self.v_mean), sum(self.v_mean) / len(self.v_mean), val

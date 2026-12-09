@@ -263,7 +263,16 @@ class OscilloscopeWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Save Known-Good Reference", os.path.join(ref_dir, f"ref_{int(time.time())}.npz"), "Waveform Reference (*.npz)")
         if path:
             if not path.endswith(".npz"): path += ".npz"
-            ok = self.view.save_reference_npz(path)
+            meta = {
+                "title": os.path.splitext(os.path.basename(path))[0],
+                "notes": f"Captured at {self.tb_cb.currentText()}, CH1 {self.ch_vdiv[0].currentText()} {self.ch_coup[0].currentText()} ({self.ch_probe[0].currentText()})",
+                "timebase": self.tb_cb.currentText(),
+                "vdiv": self.ch_vdiv[0].currentText(),
+                "coupling": self.ch_coup[0].currentText(),
+                "probe": self.ch_probe[0].currentText(),
+                "triggerlevel": f"{self.trig_lvl.value():.3f}",
+            }
+            ok = self.view.save_reference_npz(path, meta=meta)
             self.status_lbl.setText(f"Ref Saved: {os.path.basename(path)}" if ok else "Status: No CH1 Data")
 
     def load_ref_dialog(self):
@@ -271,14 +280,74 @@ class OscilloscopeWindow(QMainWindow):
         os.makedirs(ref_dir, exist_ok=True)
         path, _ = QFileDialog.getOpenFileName(self, "Load Known-Good Reference", ref_dir, "Waveform Reference (*.npz)")
         if path:
-            res = self.view.load_reference_npz(path)
-            if res:
-                title, notes = res
-                self.status_lbl.setText(f"Ref Loaded: {title}")
-                self.guide_label.setText(f"Reference ({title}): {notes}")
-            else:
-                self.status_lbl.setText("Status: Invalid Reference")
+            self._apply_reference_file(path, auto_setup=True)
 
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                if u.toLocalFile().lower().endswith(".npz"):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event):
+        for u in event.mimeData().urls():
+            fp = u.toLocalFile()
+            if fp.lower().endswith(".npz") and os.path.isfile(fp):
+                self._apply_reference_file(fp, auto_setup=True)
+                event.acceptProposedAction()
+                return
+
+    def _apply_reference_file(self, path, auto_setup=True):
+        meta = self.view.load_reference_npz(path)
+        if not meta:
+            self.status_lbl.setText("Status: Invalid Reference File")
+            return
+        if auto_setup:
+            tb_target = meta.get("timebase")
+            if not tb_target or self.tb_cb.findText(tb_target) < 0:
+                span_us = (meta.get("_span_s", 0.0) / 10.0) * 1e6
+                tb_opts = [
+                    (10.0, "10 us/div"), (20.0, "20 us/div"), (50.0, "50 us/div"),
+                    (100.0, "100 us/div"), (200.0, "200 us/div"), (1000.0, "1 ms/div"),
+                    (2000.0, "2 ms/div"), (5000.0, "5 ms/div"), (10000.0, "10 ms/div"), (20000.0, "20 ms/div")
+                ]
+                tb_target = min(tb_opts, key=lambda x: abs(x[0] - span_us))[1] if span_us > 0 else "1 ms/div"
+            idx_tb = self.tb_cb.findText(tb_target)
+            if idx_tb >= 0:
+                self.tb_cb.setCurrentIndex(idx_tb)
+
+            vdiv_target = meta.get("vdiv")
+            if not vdiv_target or self.ch_vdiv[0].findText(vdiv_target) < 0:
+                vmax = meta.get("_vmax", 1.0)
+                vdiv_target = "1V" if vmax <= 3.8 else ("2V" if vmax <= 7.8 else "5V")
+            idx_v = self.ch_vdiv[0].findText(vdiv_target)
+            if idx_v >= 0:
+                self.ch_vdiv[0].setCurrentIndex(idx_v)
+
+            if "coupling" in meta and self.ch_coup[0].findText(meta["coupling"]) >= 0:
+                self.ch_coup[0].setCurrentText(meta["coupling"])
+            if "probe" in meta and self.ch_probe[0].findText(meta["probe"]) >= 0:
+                self.ch_probe[0].setCurrentText(meta["probe"])
+            if "triggerlevel" in meta:
+                try:
+                    self.trig_lvl.setValue(float(meta["triggerlevel"]))
+                except ValueError:
+                    pass
+
+            self.ch_en[0].setChecked(True)
+            if hasattr(self, "pan_slider"):
+                self.pan_slider.setValue(0)
+            if self.math_cb.findText("CH1 vs REF (Auto-Verify)") >= 0:
+                self.math_cb.setCurrentText("CH1 vs REF (Auto-Verify)")
+            self.push_settings()
+            if getattr(self, "_last_traces", None):
+                self.on_frame(self._last_traces, self._last_rate, from_pan=True)
+
+        title = meta.get("title", os.path.basename(path))
+        notes = meta.get("notes", "Loaded known-good reference.")
+        self.status_lbl.setText(f"Auto-Setup Ref: {title} ({self.tb_cb.currentText()}, {self.ch_vdiv[0].currentText()})")
+        self.guide_label.setText(f"Reference ({title}): {notes}")
     def save_png(self):
         path = os.path.join(os.path.expanduser("~/micsig2004-driver-gemini/captures"), f"scope_{int(time.time())}.png")
         self.grab().save(path); self.status_lbl.setText(f"Saved: {os.path.basename(path)}")
