@@ -1,0 +1,26 @@
+# Micsig VTO2004 / VATO2004 Driver & Car & Computer Diagnostic Oscilloscope Suite
+
+Open-source `libsigrok` driver (`micsig-vto2004`) paired with a **PyQt6 + PyQtGraph** 4-channel automotive and HVAC diagnostic oscilloscope interface for Linux.
+
+## Quick Install (Ubuntu / Debian)
+```bash
+git clone <YOUR_REPO_URL> ~/micsig2004-driver-gemini
+cd ~/micsig2004-driver-gemini
+./install.sh
+```
+*(After running `./install.sh`, extract `fpga_top.bin` from your Micsig APK using `tools/extract_fpga.py` and copy it to `~/.local/share/sigrok-firmware/micsig-vto2004-fpga-top.bin`.)*
+
+## Repository Architecture
+* **`src/hardware/micsig-vto2004/`**: C driver for `libsigrok`:
+  * `api.c`: Channel groups (`CH1`–`CH4`), V/div (`1V`, `2V`, `5V`), coupling (`DC`, `AC`, `GND`), timebases (`200 µs/div` – `20 ms/div`), and trigger edges (`r`, `f`, `e`).
+  * `protocol.c` / `protocol.h`: FX2 USB control, smart `B3` FPGA-already-configured fast-open check, `R7` hardware clock dividers, `R55` calibrated trigger thresholds (`0x80` hysteresis), and 3-frame settling drop.
+  * `frame.c` / `frame.h`: Packet framing and `vto_r55_level_code()` linear trigger scaling.
+* **`ui/`**: PyQt6 Diagnostic Oscilloscope Suite:
+  * `main.py`: Main control deck, live acquisition controls, and `.npz` reference manager.
+  * `scope_backend.py`: `sigrok-cli` hardware adapter (designed for easy swap to custom STM32 hardware).
+  * `simulator.py` & `presets.py`: 8 built-in automotive & HVAC test waveforms and guided presets.
+  * `waveform_view.py`: High-speed `pyqtgraph` grid, dual ΔV/Δt/Hz rulers, 720° crank phase markers, reference trace overlay, low-pass noise filter, and 5-mode diagnostic math.
+* **`tests/` & `scripts/`**: Offline unit tests (`make test`) and automated `libsigrok` build script (`scripts/build-libsigrok.sh`).
+
+## Local Directory Note
+* **`~/micsig-driver-test/`** (local baseline capture directory) remains completely untouched.

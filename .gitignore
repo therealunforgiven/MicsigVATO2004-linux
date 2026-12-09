@@ -1,0 +1,27 @@
+# Compiled outputs & local prefix
+prefix/
+build/
+*.o
+*.so
+*.lo
+*.la
+
+# Proprietary vendor FPGA/FX2 firmware blobs (users extract their own)
+fpga/*.bin
+fw/*.bin
+
+# Raw reverse-engineering capture archives & test scratch folders
+*.tgz
+results*/
+s4/
+s6/
+s7/
+s8/
+s9/
+step*.sh
+
+# User captures & Python cache
+captures/*.png
+__pycache__/
+*.pyc
+.DS_Store

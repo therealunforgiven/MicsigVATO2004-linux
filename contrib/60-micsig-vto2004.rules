@@ -1,0 +1,9 @@
+# Micsig VTO2004 / VATO2004. The scope is a Cypress FX2 and keeps the
+# default USB ID 04b4:1004. This does not match other Cypress devices
+# unless they also use product 1004.
+#
+# Install:
+#   sudo cp contrib/60-micsig-vto2004.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# Then unplug the scope and plug it back in.
+SUBSYSTEM=="usb", ATTR{idVendor}=="04b4", ATTR{idProduct}=="1004", MODE="0664", GROUP="plugdev", TAG+="uaccess"
