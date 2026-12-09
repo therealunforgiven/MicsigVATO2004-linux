@@ -24,3 +24,9 @@ cd ~/micsig2004-driver-gemini
 
 ## Local Directory Note
 * **`~/micsig-driver-test/`** (local baseline capture directory) remains completely untouched.
+
+## Contributing & Help Wanted
+Contributions, testing, and pull requests are welcome! Areas where community help is especially appreciated:
+* **Additional Hardware Support:** Captures and register verification for the newer `0x0106` (`LS08D1500` ADC) hardware revision.
+* **Extended Vertical & Timebase Ranges:** Verifying millivolt (`20 mV`–`500 mV/div`) attenuator steps and ultra-slow scroll/roll registers (`R0` / `R10` / `R16`).
+* **UI & Protocol Decoders:** Adding CAN/LIN/UART protocol decoding, deeper sample-buffer panning, and automated measurement badges to the PyQt6 suite.
