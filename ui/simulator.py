@@ -1,3 +1,4 @@
+from can_decoder import build_can_frame_bits
 import time
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal

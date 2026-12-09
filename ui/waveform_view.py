@@ -1,3 +1,4 @@
+from can_decoder import decode_can_trace
 import os
 import numpy as np
 import pyqtgraph as pg
@@ -27,6 +28,7 @@ class WaveformView(pg.PlotWidget):
         self.curves["REF"] = self.plot([], [], pen=pg.mkPen(color="#8B949E", width=1.4, style=Qt.PenStyle.DashLine), name="REF")
         self._last_ch1 = (None, None)
         self._ref_data = None
+        self.can_labels = []
         self.hud_text = pg.TextItem(anchor=(0, 0), fill=(13, 17, 23, 215), border=pg.mkPen("#30363D", width=1))
         self.hud_text.setZValue(20)
         self.addItem(self.hud_text)
@@ -67,6 +69,7 @@ class WaveformView(pg.PlotWidget):
     def clear_reference(self):
         self.curves["REF"].setData([], [])
         self._ref_data = None
+        self.can_labels = []
 
     def save_reference_npz(self, path):
         t, y = getattr(self, "_last_ch1", (None, None))
@@ -211,6 +214,47 @@ class WaveformView(pg.PlotWidget):
         duty = 100.0 * float(np.mean(y > mid)) if (vmax - vmin) > 0.08 else 0.0
         freq = self._estimate_freq(y, sample_rate)
         return {"freq": freq, "vpp": vpp, "vmin": vmin, "vmax": vmax, "vrms": vrms, "duty": duty}
+
+
+    def decode_and_show_can(self, traces, sample_rate, enabled_flags, probe_mults, timebase_us=200.0, pan_pct=0.0, active=False):
+        for lbl in getattr(self, "can_labels", []):
+            self.removeItem(lbl)
+        self.can_labels = []
+        if not active or sample_rate <= 0:
+            return []
+        has_c1 = enabled_flags[0] and "CH1" in traces and len(traces["CH1"]) > 0
+        has_c2 = enabled_flags[1] and "CH2" in traces and len(traces["CH2"]) > 0
+        if not has_c1:
+            return []
+        y1 = traces["CH1"].astype(np.float64) * (probe_mults[0] / 10.0)
+        if has_c2:
+            y2 = traces["CH2"].astype(np.float64) * (probe_mults[1] / 10.0)
+            n = min(len(y1), len(y2))
+            y, is_diff = y1[:n] - y2[:n], True
+        else:
+            y, is_diff = y1, False
+        dt = 1.0 / sample_rate
+        total_span_s = (timebase_us * 1e-6) * 10.0
+        max_pts = min(len(y), max(64, int(total_span_s * sample_rate)))
+        start_idx = int(round(pan_pct * max(0, len(y) - max_pts)))
+        y_win = y[start_idx : start_idx + max_pts]
+        step = max(1, len(y_win) // 8000)
+        y_sub = y_win[::step]
+        t_sub = (start_idx + np.arange(len(y_sub)) * step) * dt
+        frames = decode_can_trace(t_sub, y_sub, is_diff=is_diff)
+        y_top = float(np.percentile(y_sub, 98)) + 0.35 if len(y_sub) else 4.0
+        for fr in frames[:12]:
+            hex_str = " ".join(f"{b:02X}" for b in fr["data"])
+            col = "#00E676" if fr["crc_ok"] else "#FF5252"
+            tag = pg.TextItem(
+                html=f"<div style='background:#0D1117;border:1px solid {col};color:{col};font-family:monospace;font-size:10px;padding:1px 4px;'>ID:0x{fr['id']:03X} [{fr['dlc']}] {hex_str}</div>",
+                anchor=(0, 1),
+            )
+            tag.setPos(fr["t_start"], y_top)
+            tag.setZValue(18)
+            self.addItem(tag)
+            self.can_labels.append(tag)
+        return frames
 
     def _update_hud(self, stats):
         if not hasattr(self, "hud_text") or not stats:
