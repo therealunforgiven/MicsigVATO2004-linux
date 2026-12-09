@@ -47,3 +47,13 @@ If you have experience with **STM32 high-speed ADC/USB firmware, analog front-en
 
 | :---: | :---: | :---: |
 | ![Top 3D Render](hardware_preview/pcb_3d_top.png) | ![Angled 3D Render](hardware_preview/pcb_3d_angled.png) | ![Bottom 3D Render](hardware_preview/pcb_3d_bottom.png) |
+
+## Future Scope: Custom 4-Channel STM32 Oscilloscope Integration
+This diagnostic suite is architected with modular input backends so it doubles as the host software for my custom 4-channel automotive & HVAC oscilloscope hardware (shown in the 3D PCB renders above):
+
+* **Host USB Adapter (`ui/stm32_backend.py`):** Select **Custom STM32 Scope (USB CDC)** in the UI `Input` dropdown to stream raw 12/16-bit interleaved ADC frames over `/dev/ttyACM*` straight into all existing diagnostic tools (CAN decoder, `.npz` reference auto-verify, 100k buffer pan, dual rulers, 720° crank markers, and math channels).
+* **Firmware Protocol Header (`fw/stm32_scope_protocol.h`):** Packed C structs (`stm32_scope_cmd_t` 16-byte host command packets for `vdiv`/`coupling`/sample-rate control and `stm32_scope_hdr_t` `"SCOP"` frame headers) ready for STM32CubeIDE / HAL USB CDC integration.
+* **Planned Hardware Milestones:**
+  * Companion STM32 DMA ADC + `CDC_Receive_FS` firmware reference implementation (`fw/`).
+  * Hardware-assisted trigger threshold DAC & external trigger input support.
+  * Integrated isolated CAN/LIN transceiver readout alongside analog channels.

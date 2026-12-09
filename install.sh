@@ -8,7 +8,7 @@ echo "=== 1. Installing system build & PyQt6 dependencies ==="
 sudo apt update
 sudo apt install -y build-essential autoconf automake libtool pkg-config \
   libglib2.0-dev libusb-1.0-0-dev libzip-dev libserialport-dev \
-  python3-pyqt6 python3-pyqtgraph python3-numpy
+  python3-pyqt6 python3-pyqtgraph python3-numpy python3-serial
 
 echo "=== 2. Building patched libsigrok (micsig-vto2004) ==="
 PREFIX="$PREFIX_DIR" bash "$REPO_DIR/scripts/build-libsigrok.sh"
