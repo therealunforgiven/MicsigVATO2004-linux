@@ -1,0 +1,28 @@
+{
+  "id": "alternator-diode-ripple",
+  "category": "Charging & Starting",
+  "subcategory": "Alternator",
+  "title": "Alternator Diode Ripple",
+  "channels": [
+    {"enabled": true, "vdiv": "1V", "coupling": "AC", "probe": "x1 (1:1)", "label": "B+ ripple"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""}
+  ],
+  "timebase": "1 ms/div",
+  "trigger": {"source": "CH1", "slope": "r", "level": 0.2, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "Off",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "RMS", "Freq.", "Max", "Min", "Mean"],
+  "panels": ["Channels & Probes", "Measurements", "Test Guide / Hookup", "Reference / Auto-Verify"],
+  "reference": "references/auto_alternator_ripple_known_good.npz",
+  "sim_signal": "alt_ripple",
+  "guide": {
+    "purpose": "Check the alternator rectifier under load. AC-couple B+ so the ripple is visible on top of charging voltage.",
+    "hookup": "Backprobe alternator B+ with CH1. Use a known-good ground at the battery negative. Switch on headlights and blower to load the alternator.",
+    "accessories": "1X or 10X voltage probe. AC coupling is selected for this test. Do not series-connect the probe.",
+    "waveform_notes": "A healthy 3-phase rectifier shows a small, even hum. The linked reference is a 14.35 V charging voltage with ripple under about 0.25 Vpp.",
+    "diagnosis": "One deep notch repeating at alternator speed indicates an open diode. A sharp spike or very large ripple indicates a shorted diode or a bad stator."
+  }
+}

@@ -1,222 +1,834 @@
+"""Diagnostic oscilloscope: menu bar, dockable panels, and guided tests."""
+
+from __future__ import annotations
+
+import csv
+import os
+import sys
 import tempfile
-import os, sys, time
+import time
+
+import numpy as np
+import pyqtgraph as pg
+from PyQt6.QtCore import QEvent, QSettings, Qt
+from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDockWidget,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
+    QTextEdit,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
 )
-from presets import GUIDED_PRESETS, PROBE_SCALES
+
+from guided_tests import (
+    CATEGORIES,
+    ChannelConfig,
+    GuideInfo,
+    GuidedTest,
+    PANEL_NAMES,
+    TestRegistry,
+    TriggerConfig,
+    _slug,
+    guide_html,
+    repo_root,
+)
+from reference_math import (
+    DISPLAY_VDIV_BY_LABEL,
+    DISPLAY_VDIV_STEPS,
+    MATH_MODES,
+    METRIC_NAMES,
+    PROBE_SCALES,
+    TIMEBASE_LABELS,
+    choose_display_vdiv,
+    suggest_hardware_scale,
+    suggest_timebase,
+    timebase_to_us,
+)
 from scope_backend import ScopeWorker
 from simulator import SimulatorWorker
-from waveform_view import CH_COLORS, WaveformView
+from stm32_backend import STM32Worker
+from waveform_view import CH_COLORS, GraphingMeterView, WaveformView
+
+pg.setConfigOptions(useOpenGL=False)
+
+SOURCES = ("Live USB VTO2004", "Custom STM32 USB CDC", "Simulator")
+RING_CHOICES = ("100k (Live Frame)", "1M (10x Disk/RAM)", "5M (50x Disk/RAM)")
+DECODER_CHOICES = (
+    ("Off", "Off", None),
+    ("CAN (auto 500k / 250k / 125k)", "CAN", None),
+    ("LIN auto", "LIN", None),
+    ("LIN 19.2 kbit/s", "LIN", 19200),
+    ("LIN 10.4 kbit/s", "LIN", 10400),
+    ("LIN 9.6 kbit/s", "LIN", 9600),
+    ("UART auto", "UART", None),
+    ("UART 115200", "UART", 115200),
+    ("UART 57600", "UART", 57600),
+    ("UART 38400", "UART", 38400),
+    ("UART 19200", "UART", 19200),
+    ("UART 9600", "UART", 9600),
+)
+
+_STYLE = """
+QMainWindow, QWidget { background-color: #181B20; color: #E6EDF3; font-size: 13px; }
+QMenuBar { background: #161B22; color: #E6EDF3; }
+QMenuBar::item:selected { background: #1F6FEB; }
+QMenu { background: #161B22; color: #E6EDF3; border: 1px solid #30363D; }
+QMenu::item:selected { background: #1F6FEB; }
+QToolBar { background: #161B22; border-bottom: 1px solid #30363D; spacing: 6px; padding: 2px; }
+QDockWidget { color: #E6EDF3; font-weight: bold; }
+QDockWidget::title { background: #21262D; padding: 6px; border: 1px solid #30363D; }
+QStatusBar { background: #0D1117; color: #C9D1D9; }
+QStatusBar QLabel { color: #C9D1D9; font-family: monospace; }
+QPushButton { background-color: #21262D; border: 1px solid #30363D; border-radius: 5px; padding: 6px 10px; }
+QPushButton:hover { background-color: #30363D; }
+QPushButton#runBtn { background-color: #1F6FEB; border-color: #388BFD; font-weight: bold; }
+QPushButton#stopBtn { background-color: #DA3633; border-color: #F85149; font-weight: bold; }
+QComboBox, QDoubleSpinBox, QLineEdit, QTextEdit, QPlainTextEdit, QListWidget, QTextBrowser {
+    background-color: #0D1117; color: #E6EDF3; border: 1px solid #30363D; border-radius: 4px; padding: 4px;
+}
+QTableWidget { background: #0D1117; color: #E6EDF3; gridline-color: #30363D; }
+QHeaderView::section { background: #21262D; color: #E6EDF3; padding: 4px; border: 0; }
+QSlider::groove:horizontal { height: 4px; background: #30363D; }
+QSlider::handle:horizontal { background: #58A6FF; width: 12px; margin: -5px 0; border-radius: 6px; }
+QScrollArea { border: 0; }
+"""
+
+_USER_GUIDE = """
+<h2>Diagnostic Oscilloscope</h2>
+<p>The window opens as a clean scope: Run / Stop, CH1–CH4, timebase, and trigger mode on the toolbar,
+the waveform in the center, and one status bar. Everything else is a dock.
+The toolbar channel buttons use the same colors as the traces and stay in step with Channels &amp; Probes.</p>
+<h3>View</h3>
+<p><b>Default Workspace</b> hides every dock and restores this layout.
+<b>View → Panels</b> toggles Controls, Channels &amp; Probes, Trigger, Measurements,
+the decoder table, reference / auto-verify, the graphing meter, and the test guide.
+Rulers, the grid, and the timebase + pan strip remember with the window.</p>
+<h3>Tests</h3>
+<p>The Tests menu is built from <code>tests_catalog/</code>. Choosing a test loads channel,
+timebase, trigger, math, and decoder settings, opens the panels that test asks for,
+and fills the Test Guide. <b>Save Current Setup as Test…</b> writes JSON to
+<code>~/.config/micsig-scope/my_tests/</code>, which shows under My Tests.</p>
+<h3>References</h3>
+<p>Drop a <code>.npz</code> known-good capture on the window. Auto-setup picks a timebase
+and a probe / V/div that can hold the waveform (a 10X probe for coil primary, for example)
+and arms CH1 vs REF. PASS is a match of 88% or better after a small time shift.</p>
+<h3>Input</h3>
+<p><b>Tools → Input Source</b> selects the live VTO2004, a custom STM32 USB CDC stream,
+or the built-in simulator. The ring buffer keeps 100k, 1M, or 5M samples; the pan
+slider scrubs that history.</p>
+"""
+
+
+def _capture_dir(settings):
+    path = settings.value("capture_dir", "")
+    if isinstance(path, str) and path:
+        return path
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "micsig-scope", "captures")
+
+
+def _decoder_token(proto, baud):
+    return f"{proto}|{'' if not baud else int(baud)}"
+
 
 class OscilloscopeWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, settings=None, user_test_dir=None):
         super().__init__()
-        self.setWindowTitle("Car & Computer Electric — Diagnostic Oscilloscope Suite (V2)")
+        self.setAcceptDrops(True)
+        self.setWindowTitle("Car & Computer Electric — Diagnostic Oscilloscope")
         self.resize(1360, 820)
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background-color: #181B20; color: #E6EDF3; font-size: 13px; }
-            QGroupBox { border: 1px solid #30363D; border-radius: 6px; margin-top: 8px; padding-top: 10px; font-weight: bold; }
-            QPushButton { background-color: #21262D; border: 1px solid #30363D; border-radius: 5px; padding: 6px 10px; }
-            QPushButton:hover { background-color: #30363D; }
-            QPushButton#runBtn { background-color: #1F6FEB; border-color: #388BFD; font-weight: bold; }
-            QPushButton#stopBtn { background-color: #DA3633; border-color: #F85149; font-weight: bold; }
-            QComboBox, QDoubleSpinBox { background-color: #0D1117; border: 1px solid #30363D; border-radius: 4px; padding: 4px; }
-        """)
+        self.setStyleSheet(_STYLE)
+        self.setDockNestingEnabled(True)
+        self._qs = settings if settings is not None else QSettings("micsig-scope", "DiagnosticOscilloscope")
+        self.registry = TestRegistry(user_dir=user_test_dir)
+        self._active_test = None
+        self._sim_signal = "cal"
+        self._math_mode = "Off"
+        self._decoder = "Off"
+        self._decoder_baud = None
+        self._pan_follow = True
+        self._last_traces = None
+        self._last_rate = 0.0
+        self._ring_buf = {}
+        self._ring_fill = {}
+        self._ring_dir = None
+        self._readout = "Ready — choose a test or press Run"
+        self._bus = "Decoder off"
+        self._rulers = "Rulers off"
+        self._status = "Idle"
+        self.session_notes = {
+            "customer": str(self._qs.value("notes_customer", "") or ""),
+            "vehicle": str(self._qs.value("notes_vehicle", "") or ""),
+            "vin": str(self._qs.value("notes_vin", "") or ""),
+            "notes": str(self._qs.value("notes_body", "") or ""),
+        }
+
         self.usb_worker = ScopeWorker()
         self.sim_worker = SimulatorWorker()
-        for w in (self.usb_worker, self.sim_worker):
-            w.frame_ready.connect(self.on_frame)
-            w.status_changed.connect(self.on_status)
-            w.error_occurred.connect(self.on_error)
+        self.stm_worker = STM32Worker()
+        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+            worker.frame_ready.connect(self.on_frame)
+            worker.status_changed.connect(self.on_status)
+            worker.error_occurred.connect(self.on_error)
 
-        central = QWidget(); self.setCentralWidget(central); root = QHBoxLayout(central)
-        left = QVBoxLayout()
+        self._docks = {}
+        self._build_central()
+        self._build_docks()
+        self._build_toolbar()
+        self._build_menus()
+        self._build_statusbar()
+        self._install_docks()
+        self._restore_layout()
+        self.push_settings()
+        notice = os.environ.get("MICSIG_UPDATE_NOTICE", "").strip()
+        if notice:
+            self._status = notice[:240]
+            self._refresh_status()
+
+    # ----- construction -------------------------------------------------
+    def _build_central(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(4, 4, 4, 0)
+        lay.setSpacing(4)
         self.view = WaveformView()
-        self.view.trigger_dragged.connect(self.on_trigger_line_dragged)
-        self.view.rulers_moved.connect(self.on_rulers_moved)
-        left.addWidget(self.view, stretch=1)
+        self.view.trigger_dragged.connect(self._on_trigger_dragged)
+        self.view.rulers_moved.connect(self._on_rulers_moved)
+        lay.addWidget(self.view, stretch=1)
 
-        self.ruler_label = QLabel("Rulers: Off (Toggle 'Show Dual Rulers' on right)")
-        self.ruler_label.setStyleSheet("padding: 5px; background: #121820; color: #40C4FF; border-radius: 4px; font-family: monospace;")
-        left.addWidget(self.ruler_label)
+        self.pan_bar = QWidget()
+        row = QHBoxLayout(self.pan_bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(QLabel("Timebase"))
+        self.tb_slider = QSlider(Qt.Orientation.Horizontal)
+        self.tb_slider.setRange(0, len(TIMEBASE_LABELS) - 1)
+        self.tb_slider.setValue(TIMEBASE_LABELS.index("1 ms/div"))
+        self.tb_slider.valueChanged.connect(self._on_tb_slider)
+        row.addWidget(self.tb_slider, stretch=1)
+        row.addWidget(QLabel("Pan"))
+        self.pan_slider = QSlider(Qt.Orientation.Horizontal)
+        self.pan_slider.setRange(0, 1000)
+        self.pan_slider.setValue(1000)
+        self.pan_slider.valueChanged.connect(self._on_pan)
+        row.addWidget(self.pan_slider, stretch=2)
+        self.pan_readout = QLabel("Live")
+        self.pan_readout.setMinimumWidth(64)
+        row.addWidget(self.pan_readout)
+        lay.addWidget(self.pan_bar)
 
-        self.guide_label = QLabel("Guide: Select a Preset or press Run.")
-        self.guide_label.setStyleSheet("padding: 5px; background: #161B22; color: #A5D6FF; border-radius: 4px;")
-        left.addWidget(self.guide_label)
-
-        self.readout_label = QLabel("Ready — Select Live USB or Simulator and press Run")
-        self.readout_label.setStyleSheet("padding: 6px; background: #0D1117; border-radius: 4px; font-family: monospace;")
-        left.addWidget(self.readout_label)
-        self.can_lbl = QLabel("Serial Bus Decoder: Off (select CAN, LIN, or UART under Analysis & Math)"); self.can_lbl.setStyleSheet("background: #0D1117; border: 1px solid #30363D; padding: 5px; font-family: monospace; color: #8B949E;"); left.addWidget(self.can_lbl)
-        root.addLayout(left, stretch=4)
-
-        right = QVBoxLayout()
-        src_box = QGroupBox("Hardware / Guided Presets"); src_lay = QVBoxLayout(src_box)
-        hw_row = QHBoxLayout(); hw_row.addWidget(QLabel("Input:"))
-        self.hw_cb = QComboBox(); self.hw_cb.addItems(["Micsig VTO2004 (Live USB)", "Automotive / HVAC Simulator"])
-        self.hw_cb.currentIndexChanged.connect(self.on_hw_changed)
-        hw_row.addWidget(self.hw_cb); src_lay.addLayout(hw_row)
-
-        pre_row = QHBoxLayout(); pre_row.addWidget(QLabel("Preset:"))
-        self.preset_cb = QComboBox(); self.preset_cb.addItems(list(GUIDED_PRESETS.keys()))
-        self.preset_cb.currentTextChanged.connect(self.apply_preset)
-        pre_row.addWidget(self.preset_cb); src_lay.addLayout(pre_row)
-        right.addWidget(src_box)
-
-        acq_box = QGroupBox("Acquisition"); acq_lay = QVBoxLayout(acq_box)
-        btn_row = QHBoxLayout()
-        self.run_btn = QPushButton("Run"); self.run_btn.setObjectName("runBtn"); self.run_btn.clicked.connect(self.start_acq)
-        self.stop_btn = QPushButton("Stop"); self.stop_btn.setObjectName("stopBtn"); self.stop_btn.clicked.connect(self.stop_acq)
-        btn_row.addWidget(self.run_btn); btn_row.addWidget(self.stop_btn); acq_lay.addLayout(btn_row)
-        tb_row = QHBoxLayout(); tb_row.addWidget(QLabel("Timebase:"))
+    def _build_toolbar(self):
+        self.toolbar = QToolBar("Main")
+        self.toolbar.setObjectName("MainToolbar")
+        self.toolbar.setMovable(False)
+        self.addToolBar(self.toolbar)
+        self.run_btn = QPushButton("Run")
+        self.run_btn.setObjectName("runBtn")
+        self.run_btn.clicked.connect(self.start_acq)
+        self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setObjectName("stopBtn")
+        self.stop_btn.clicked.connect(self.stop_acq)
+        self.toolbar.addWidget(self.run_btn)
+        self.toolbar.addWidget(self.stop_btn)
+        self.toolbar.addSeparator()
+        self.ch_tb = []
+        for i in range(4):
+            name = f"CH{i + 1}"
+            btn = QPushButton(name)
+            btn.setObjectName(f"chBtn{i + 1}")
+            btn.setCheckable(True)
+            btn.setChecked(self.ch_en[i].isChecked())
+            btn.setToolTip(f"Show or hide {name}")
+            self.ch_tb.append(btn)
+            self._paint_channel_button(i)
+            btn.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
+            self.toolbar.addWidget(btn)
+        self.toolbar.addSeparator()
+        self.toolbar.addWidget(QLabel(" Timebase "))
         self.tb_cb = QComboBox()
-        self.tb_cb.addItems(["10 us/div", "20 us/div", "50 us/div", "100 us/div", "200 us/div", "1 ms/div", "2 ms/div", "5 ms/div", "10 ms/div", "20 ms/div"])
-        self.tb_cb.setCurrentText("1 ms/div"); self.tb_cb.currentTextChanged.connect(self.push_settings)
-        tb_row.addWidget(self.tb_cb); acq_lay.addLayout(tb_row)
-        buf_row = QHBoxLayout(); buf_row.addWidget(QLabel("Ring Buffer:"))
+        self.tb_cb.addItems(list(TIMEBASE_LABELS))
+        self.tb_cb.setCurrentText("1 ms/div")
+        self.tb_cb.currentTextChanged.connect(self._on_tb_combo)
+        self.toolbar.addWidget(self.tb_cb)
+        self.toolbar.addSeparator()
+        self.toolbar.addWidget(QLabel(" Trigger "))
+        self.mode_cb = QComboBox()
+        self.mode_cb.addItems(["No Trigger (Free-Run)", "Auto", "Normal", "Single"])
+        self.mode_cb.setCurrentText("Auto")
+        self.mode_cb.currentTextChanged.connect(self.push_settings)
+        self.toolbar.addWidget(self.mode_cb)
+        self.toolbar.addSeparator()
+        self.auto_scale_btn = QPushButton("Auto-Scale")
+        self.auto_scale_btn.setToolTip("Fit the vertical grid to the enabled channels")
+        self.auto_scale_btn.clicked.connect(self.auto_scale)
+        self.toolbar.addWidget(self.auto_scale_btn)
+        self.toolbar.addWidget(QLabel(" V/div "))
+        self.screen_vdiv_cb = QComboBox()
+        self.screen_vdiv_cb.setToolTip("On-screen vertical zoom. Hardware V/div stays 1 V, 2 V, or 5 V.")
+        self.screen_vdiv_cb.addItem("Auto")
+        for _value, label in DISPLAY_VDIV_STEPS:
+            self.screen_vdiv_cb.addItem(label)
+        self.screen_vdiv_cb.setCurrentText("Auto")
+        self.screen_vdiv_cb.currentTextChanged.connect(self._on_screen_vdiv)
+        self.toolbar.addWidget(self.screen_vdiv_cb)
+        self._screen_vdiv = None
+
+    def _scroll(self, inner):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(inner)
+        return scroll
+
+    def _make_dock(self, title, inner):
+        dock = QDockWidget(title, self)
+        dock.setObjectName(title)
+        dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+        dock.setWidget(self._scroll(inner) if title != "Graphing Meter" else inner)
+        self._docks[title] = dock
+        return dock
+
+    def _build_docks(self):
+        self._build_controls_dock()
+        self._build_channel_dock()
+        self._build_trigger_dock()
+        self._build_measure_dock()
+        self._build_decoder_dock()
+        self._build_reference_dock()
+        self._build_meter_dock()
+        self._build_guide_dock()
+
+    def _build_controls_dock(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.addWidget(QLabel("Input"))
+        self.hw_cb = QComboBox()
+        self.hw_cb.blockSignals(True)
+        self.hw_cb.addItems(list(SOURCES))
+        self.hw_cb.setCurrentText("Simulator")
+        self.hw_cb.blockSignals(False)
+        self.hw_cb.currentTextChanged.connect(self._on_hw_changed)
+        lay.addWidget(self.hw_cb)
+        lay.addWidget(QLabel("Ring buffer"))
+        row = QHBoxLayout()
         self.buf_cb = QComboBox()
-        self.buf_cb.addItems(["100k (Live Frame)", "1M (10x Disk/RAM)", "5M (50x Disk/RAM)"])
+        self.buf_cb.blockSignals(True)
+        self.buf_cb.addItems(list(RING_CHOICES))
         self.buf_cb.setCurrentText("1M (10x Disk/RAM)")
-        self.buf_clr_btn = QPushButton("Clear")
+        self.buf_cb.blockSignals(False)
         self.buf_cb.currentTextChanged.connect(self._reset_ring_buffer)
-        self.buf_clr_btn.clicked.connect(self._reset_ring_buffer)
-        buf_row.addWidget(self.buf_cb); buf_row.addWidget(self.buf_clr_btn)
-        acq_lay.addLayout(buf_row)
-        self.save_btn = QPushButton("Save Screenshot (.png)"); self.save_btn.clicked.connect(self.save_png)
-        acq_lay.addWidget(self.save_btn); right.addWidget(acq_box)
-        trig_box = QGroupBox("Trigger"); trig_lay = QVBoxLayout(trig_box)
-        for lbl_txt, attr, items in [
-            ("Mode:", "mode_cb", ["No Trigger (Free-Run)", "Auto", "Normal", "Single"]),
-            ("Source:", "src_cb", ["CH1", "CH2", "CH3", "CH4"]),
-            ("Edge:", "edge_cb", ["Rising (r)", "Falling (f)", "Either (e)"]),
-        ]:
-            r = QHBoxLayout(); r.addWidget(QLabel(lbl_txt))
-            cb = QComboBox(); cb.addItems(items); cb.currentIndexChanged.connect(self.push_settings)
-            setattr(self, attr, cb); r.addWidget(cb); trig_lay.addLayout(r)
+        clear_btn = QPushButton("Clear")
+        clear_btn.clicked.connect(self._reset_ring_buffer)
+        row.addWidget(self.buf_cb, stretch=1)
+        row.addWidget(clear_btn)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        self._make_dock("Controls", inner)
 
-        lvl_row = QHBoxLayout(); lvl_row.addWidget(QLabel("Level:"))
-        self.lvl_spin = QDoubleSpinBox(); self.lvl_spin.setRange(-500.0, 500.0)
-        self.lvl_spin.setSingleStep(0.2); self.lvl_spin.setValue(1.0)
-        self.lvl_spin.valueChanged.connect(self.on_level_spin)
-        lvl_row.addWidget(self.lvl_spin); trig_lay.addLayout(lvl_row); right.addWidget(trig_box)
-
-        tools_box = QGroupBox("Analysis & Math"); tools_lay = QVBoxLayout(tools_box)
-        self.rulers_chk = QCheckBox("Show Dual Rulers (ΔV / Δt / Hz)")
-        self.rulers_chk.stateChanged.connect(self.on_toggle_rulers); tools_lay.addWidget(self.rulers_chk)
-        self.math_cb = QComboBox()
-        self.math_cb.addItems(["Off", "CH1 - CH2 (Diff)", "CH1 + CH2 (Sum)", "CH1 * CH2 (Power W)", "Invert CH2 (-CH2)", "CH1 Duty Cycle %", "CH1 vs REF (Auto-Verify)"])
-        tools_lay.addWidget(self.math_cb)
-        chk_row = QHBoxLayout()
-        self.lp_chk = QCheckBox("Low-Pass Filter")
-        self.bus_cb = QComboBox()
-        self.bus_cb.addItems(["Bus: Off", "CAN (500k/250k/125k)", "LIN (19.2k/10.4k/9.6k)", "UART (8N1 Auto)"])
-        self.bus_cb.setStyleSheet("color: #00E676; font-weight: bold;")
-        chk_row.addWidget(self.lp_chk)
-        chk_row.addWidget(self.bus_cb)
-        tools_lay.addLayout(chk_row)
-        ref_row = QHBoxLayout()
-        self.save_ref_btn = QPushButton("Save Ref (.npz)"); self.save_ref_btn.clicked.connect(self.save_ref_dialog)
-        self.load_ref_btn = QPushButton("Load Ref (.npz)"); self.load_ref_btn.clicked.connect(self.load_ref_dialog)
-        self.clr_ref_btn = QPushButton("Clear Ref"); self.clr_ref_btn.clicked.connect(self.view.clear_reference)
-        ref_row.addWidget(self.save_ref_btn); ref_row.addWidget(self.load_ref_btn); self.meas_menu_btn = QPushButton("Measure & View...")
-        self.meas_menu_btn.setStyleSheet("background: #21262D; color: #58A6FF; font-weight: bold;")
-        self.meas_menu_btn.clicked.connect(self.open_measure_popup)
-        ref_row.addWidget(self.clr_ref_btn)
-        tools_lay.addWidget(self.meas_menu_btn)
-        tools_lay.addLayout(ref_row)
-        right.addWidget(tools_box)
-
-        ch_box = QGroupBox("Channels & Probes"); ch_lay = QVBoxLayout(ch_box)
-        self.ch_en, self.ch_vdiv, self.ch_coup, self.ch_probe = [], [], [], []
+    def _build_channel_dock(self):
+        inner = QWidget()
+        grid = QGridLayout(inner)
+        headers = ("", "V/div", "Coup", "Probe", "Label")
+        for col, text in enumerate(headers):
+            grid.addWidget(QLabel(text), 0, col)
+        self.ch_en, self.ch_vdiv, self.ch_coup, self.ch_probe, self.ch_label = [], [], [], [], []
         for i in range(4):
-            name = f"CH{i + 1}"; row = QHBoxLayout()
-            cb = QCheckBox(name); cb.setChecked(i == 0)
+            name = f"CH{i + 1}"
+            cb = QCheckBox(name)
+            cb.setChecked(i == 0)
             cb.setStyleSheet(f"color: {CH_COLORS[name]}; font-weight: bold;")
-            cb.stateChanged.connect(self.push_settings)
-            vd = QComboBox(); vd.addItems(["1V", "2V", "5V"]); vd.currentTextChanged.connect(self.push_settings)
-            cp = QComboBox(); cp.addItems(["DC", "AC", "GND"]); cp.currentTextChanged.connect(self.push_settings)
-            pr = QComboBox(); pr.addItems(list(PROBE_SCALES.keys())); pr.setCurrentText("x10 (10:1)")
-            row.addWidget(cb); row.addWidget(vd); row.addWidget(cp); row.addWidget(pr)
-            ch_lay.addLayout(row)
-            self.ch_en.append(cb); self.ch_vdiv.append(vd); self.ch_coup.append(cp); self.ch_probe.append(pr)
-        right.addWidget(ch_box)
+            cb.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
+            vd = QComboBox()
+            vd.addItems(["1V", "2V", "5V"])
+            vd.currentTextChanged.connect(self.push_settings)
+            cp = QComboBox()
+            cp.addItems(["DC", "AC", "GND"])
+            cp.currentTextChanged.connect(self.push_settings)
+            pr = QComboBox()
+            pr.addItems(list(PROBE_SCALES.keys()))
+            pr.setCurrentText("x10 (10:1)")
+            pr.currentTextChanged.connect(self.push_settings)
+            label = QLineEdit()
+            label.setPlaceholderText("signal")
+            grid.addWidget(cb, i + 1, 0)
+            grid.addWidget(vd, i + 1, 1)
+            grid.addWidget(cp, i + 1, 2)
+            grid.addWidget(pr, i + 1, 3)
+            grid.addWidget(label, i + 1, 4)
+            self.ch_en.append(cb)
+            self.ch_vdiv.append(vd)
+            self.ch_coup.append(cp)
+            self.ch_probe.append(pr)
+            self.ch_label.append(label)
+        self._make_dock("Channels & Probes", inner)
 
-        self.status_lbl = QLabel("Status: Idle"); self.status_lbl.setStyleSheet("color: #8B949E; padding: 4px;")
-        right.addWidget(self.status_lbl); right.addStretch(1)
-        root.addLayout(right, stretch=2)
-        self.apply_preset(self.preset_cb.currentText())
+    def _build_trigger_dock(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        self.src_cb = QComboBox()
+        self.src_cb.addItems(["CH1", "CH2", "CH3", "CH4"])
+        self.src_cb.currentTextChanged.connect(self.push_settings)
+        self.edge_cb = QComboBox()
+        self.edge_cb.addItems(["Rising (r)", "Falling (f)", "Either (e)"])
+        self.edge_cb.currentTextChanged.connect(self.push_settings)
+        self.lvl_spin = QDoubleSpinBox()
+        self.lvl_spin.setRange(-500.0, 500.0)
+        self.lvl_spin.setSingleStep(0.2)
+        self.lvl_spin.setDecimals(3)
+        self.lvl_spin.setValue(1.0)
+        self.lvl_spin.valueChanged.connect(self._on_level_spin)
+        form = QFormLayout()
+        form.addRow("Source", self.src_cb)
+        form.addRow("Edge", self.edge_cb)
+        form.addRow("Level", self.lvl_spin)
+        lay.addLayout(form)
+        lay.addWidget(QLabel("Trigger mode is on the toolbar. Drag the orange line to change level."))
+        lay.addStretch(1)
+        self._make_dock("Trigger", inner)
 
+    def _build_measure_dock(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        grid = QGridLayout()
+        self.metric_checks = {}
+        active = set(self.view.enabled_metrics)
+        for index, name in enumerate(METRIC_NAMES):
+            box = QCheckBox(name)
+            box.setChecked(name in active)
+            box.toggled.connect(self._on_metrics_changed)
+            grid.addWidget(box, index // 3, index % 3)
+            self.metric_checks[name] = box
+        lay.addLayout(grid)
+        row = QHBoxLayout()
+        for label, handler in (
+            ("All", lambda: self._set_metric_checks(METRIC_NAMES)),
+            ("None", lambda: self._set_metric_checks(())),
+            ("Default", lambda: self._set_metric_checks(("Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"))),
+        ):
+            btn = QPushButton(label)
+            btn.clicked.connect(handler)
+            row.addWidget(btn)
+        lay.addLayout(row)
+        self._make_dock("Measurements", inner)
+
+    def _build_decoder_dock(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        self.decoder_table = QTableWidget(0, 6)
+        self.decoder_table.setHorizontalHeaderLabels(["Time", "Baud", "ID", "DLC", "Data", "Status"])
+        self.decoder_table.verticalHeader().setVisible(False)
+        self.decoder_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.decoder_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        lay.addWidget(self.decoder_table)
+        self._make_dock("Decoder Table", inner)
+
+    def _build_reference_dock(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        self.badge_word = QLabel("—")
+        self.badge_word.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.badge_detail = QLabel("No reference")
+        self.badge_detail.setWordWrap(True)
+        self.badge_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._paint_badge("—")
+        lay.addWidget(self.badge_word)
+        lay.addWidget(self.badge_detail)
+        row = QHBoxLayout()
+        for label, slot in (
+            ("Save Ref", self._save_ref_dialog),
+            ("Load Ref", self._load_ref_dialog),
+            ("Clear", self._clear_reference),
+            ("Verify", lambda: self._set_math("CH1 vs REF (Auto-Verify)")),
+        ):
+            btn = QPushButton(label)
+            btn.clicked.connect(slot)
+            row.addWidget(btn)
+        lay.addLayout(row)
+        self.ref_notes = QLabel("Drop a .npz file on the window to auto-setup and compare CH1.")
+        self.ref_notes.setWordWrap(True)
+        lay.addWidget(self.ref_notes)
+        lay.addStretch(1)
+        self._make_dock("Reference / Auto-Verify", inner)
+
+    def _build_meter_dock(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Trace"))
+        self.meter_param = QComboBox()
+        self.meter_param.addItems(["Mean", "RMS", "High", "Low", "Vpp", "Duty %"])
+        self.meter_param.currentTextChanged.connect(lambda _t: self.meter.reset_history())
+        row.addWidget(self.meter_param)
+        lay.addLayout(row)
+        self.meter = GraphingMeterView()
+        lay.addWidget(self.meter, stretch=1)
+        self.meter_readout = QLabel("Waiting for CH1")
+        lay.addWidget(self.meter_readout)
+        self._make_dock("Graphing Meter", inner)
+
+    def _build_guide_dock(self):
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        self.guide = QTextBrowser()
+        self.guide.setOpenExternalLinks(False)
+        self.guide.setHtml("<p>Select a test from the <b>Tests</b> menu. The hookup, accessories, and what to look for show up here.</p>")
+        lay.addWidget(self.guide)
+        self._make_dock("Test Guide / Hookup", inner)
+
+    def _install_docks(self):
+        right = ["Controls", "Channels & Probes", "Trigger", "Measurements", "Reference / Auto-Verify"]
+        bottom = ["Decoder Table", "Graphing Meter", "Test Guide / Hookup"]
+        for name in right:
+            self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._docks[name])
+        for name in right[1:]:
+            self.tabifyDockWidget(self._docks[right[0]], self._docks[name])
+        for name in bottom:
+            self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self._docks[name])
+        for name in bottom[1:]:
+            self.tabifyDockWidget(self._docks[bottom[0]], self._docks[name])
+        for dock in self._docks.values():
+            dock.setFloating(False)
+            dock.hide()
+
+    def _build_menus(self):
+        bar = self.menuBar()
+        self._build_file_menu(bar.addMenu("File"))
+        self._build_edit_menu(bar.addMenu("Edit"))
+        self._build_view_menu(bar.addMenu("View"))
+        self.tests_menu = bar.addMenu("Tests")
+        self._build_math_menu(bar.addMenu("Math && Decoders"))
+        self._build_tools_menu(bar.addMenu("Tools"))
+        self._build_help_menu(bar.addMenu("Help"))
+        self._rebuild_tests_menu()
+
+    def _build_file_menu(self, menu):
+        new_act = QAction("New Session", self)
+        new_act.setShortcut(QKeySequence.StandardKey.New)
+        new_act.triggered.connect(self.new_session)
+        open_act = QAction("Open Capture…", self)
+        open_act.setShortcut(QKeySequence.StandardKey.Open)
+        open_act.triggered.connect(self._open_capture)
+        save_act = QAction("Save Capture…", self)
+        save_act.setShortcut(QKeySequence.StandardKey.Save)
+        save_act.triggered.connect(self._save_capture)
+        shot_act = QAction("Save Screenshot…", self)
+        shot_act.triggered.connect(self._save_screenshot)
+        quit_act = QAction("Exit", self)
+        quit_act.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_act.triggered.connect(self.close)
+        menu.addAction(new_act)
+        menu.addAction(open_act)
+        menu.addAction(save_act)
+        menu.addAction(shot_act)
+        menu.addSeparator()
+        menu.addAction(quit_act)
+
+    def _build_edit_menu(self, menu):
+        copy_img = QAction("Copy Plot as Image", self)
+        copy_img.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        copy_img.triggered.connect(self._copy_plot)
+        copy_txt = QAction("Copy Data as Text", self)
+        copy_txt.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        copy_txt.triggered.connect(self._copy_data)
+        notes = QAction("Notes / Vehicle && Customer Details…", self)
+        notes.triggered.connect(self._edit_notes)
+        menu.addAction(copy_img)
+        menu.addAction(copy_txt)
+        menu.addSeparator()
+        menu.addAction(notes)
+
+    def _build_view_menu(self, menu):
+        reset = QAction("Default Workspace", self)
+        reset.triggered.connect(self.apply_default_workspace)
+        menu.addAction(reset)
+        panels = menu.addMenu("Panels")
+        for name in PANEL_NAMES:
+            panels.addAction(self._docks[name].toggleViewAction())
+        menu.addSeparator()
+        self.act_rulers = QAction("Rulers", self)
+        self.act_rulers.setCheckable(True)
+        self.act_rulers.toggled.connect(self._on_rulers_toggled)
+        self.act_grid = QAction("Grid", self)
+        self.act_grid.setCheckable(True)
+        self.act_grid.setChecked(True)
+        self.act_grid.toggled.connect(lambda on: self.view.showGrid(x=bool(on), y=bool(on), alpha=0.25))
+        self.act_pan = QAction("Timebase Slider + Pan", self)
+        self.act_pan.setCheckable(True)
+        self.act_pan.setChecked(True)
+        self.act_pan.toggled.connect(self.pan_bar.setVisible)
+        self.act_full = QAction("Full Screen", self)
+        self.act_full.setCheckable(True)
+        self.act_full.setShortcut(QKeySequence("F11"))
+        self.act_full.toggled.connect(self._toggle_fullscreen)
+        menu.addAction(self.act_rulers)
+        menu.addAction(self.act_grid)
+        menu.addAction(self.act_pan)
+        menu.addSeparator()
+        menu.addAction(self.act_full)
+
+    def _build_math_menu(self, menu):
+        math_menu = menu.addMenu("Math Channel")
+        self._math_group = QActionGroup(self)
+        self._math_group.setExclusive(True)
+        for mode in MATH_MODES:
+            act = QAction(mode, self)
+            act.setCheckable(True)
+            act.setData(mode)
+            act.setChecked(mode == "Off")
+            self._math_group.addAction(act)
+            math_menu.addAction(act)
+        self._math_group.triggered.connect(lambda act: self._set_math(str(act.data()), redisplay=True))
+        self.act_lp = QAction("Low-Pass Filter", self)
+        self.act_lp.setCheckable(True)
+        self.act_lp.toggled.connect(lambda _on: self._redisplay())
+        menu.addAction(self.act_lp)
+        menu.addSeparator()
+        dec_menu = menu.addMenu("Serial Decoding")
+        self._dec_group = QActionGroup(self)
+        self._dec_group.setExclusive(True)
+        submenus = {}
+        for label, proto, baud in DECODER_CHOICES:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setData(_decoder_token(proto, baud))
+            act.setChecked(proto == "Off")
+            self._dec_group.addAction(act)
+            if proto in ("LIN", "UART"):
+                if proto not in submenus:
+                    submenus[proto] = dec_menu.addMenu(proto)
+                submenus[proto].addAction(act)
+            else:
+                dec_menu.addAction(act)
+        self._dec_group.triggered.connect(self._on_decoder_action)
+
+    def _build_tools_menu(self, menu):
+        src = menu.addMenu("Input Source")
+        self._src_group = QActionGroup(self)
+        self._src_group.setExclusive(True)
+        for name in SOURCES:
+            act = QAction(name, self)
+            act.setCheckable(True)
+            act.setChecked(name == self.hw_cb.currentText())
+            self._src_group.addAction(act)
+            src.addAction(act)
+        self._src_group.triggered.connect(lambda act: self.hw_cb.setCurrentText(act.text()))
+
+        ring = menu.addMenu("Ring Buffer")
+        self._ring_group = QActionGroup(self)
+        self._ring_group.setExclusive(True)
+        for name in RING_CHOICES:
+            act = QAction(name, self)
+            act.setCheckable(True)
+            act.setChecked(name == self.buf_cb.currentText())
+            self._ring_group.addAction(act)
+            ring.addAction(act)
+        self._ring_group.triggered.connect(lambda act: self.buf_cb.setCurrentText(act.text()))
+        menu.addSeparator()
+        prefs = QAction("Preferences…", self)
+        prefs.triggered.connect(self._edit_preferences)
+        menu.addAction(prefs)
+
+    def _build_help_menu(self, menu):
+        guide = QAction("User Guide", self)
+        guide.triggered.connect(self._show_user_guide)
+        about = QAction("About", self)
+        about.triggered.connect(self._show_about)
+        menu.addAction(guide)
+        menu.addAction(about)
+
+    def _rebuild_tests_menu(self):
+        menu = self.tests_menu
+        menu.clear()
+        grouped = self.registry.by_category()
+        for category in CATEGORIES:
+            tests = grouped.get(category, [])
+            cat_menu = menu.addMenu(category)
+            if not tests:
+                empty = QAction("No tests yet", self)
+                empty.setEnabled(False)
+                cat_menu.addAction(empty)
+                continue
+            by_sub = {}
+            for test in tests:
+                by_sub.setdefault(test.subcategory or "", []).append(test)
+            nest = len(by_sub) > 1
+            for sub, items in by_sub.items():
+                parent = cat_menu.addMenu(sub) if nest and sub else cat_menu
+                for test in items:
+                    act = QAction(test.title, self)
+                    act.triggered.connect(lambda _checked=False, item=test: self.apply_guided_test(item))
+                    parent.addAction(act)
+        menu.addSeparator()
+        library = QAction("Test Library…", self)
+        library.triggered.connect(self._open_library)
+        self.act_guide = self._docks["Test Guide / Hookup"].toggleViewAction()
+        self.act_guide.setText("Show Test Guide")
+        save = QAction("Save Current Setup as Test…", self)
+        save.triggered.connect(self._save_setup_as_test)
+        menu.addAction(library)
+        menu.addAction(self.act_guide)
+        menu.addAction(save)
+
+    def _build_statusbar(self):
+        self.status_lbl = QLabel()
+        self.status_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.statusBar().addWidget(self.status_lbl, 1)
+        self._refresh_status()
+
+    def _restore_layout(self):
+        state = self._qs.value("windowState")
+        if state:
+            self.restoreGeometry(self._qs.value("geometry"))
+            self.restoreState(state)
+            self.pan_bar.setVisible(self._qs.value("panBar", True) in (True, "true", "1", 1))
+            self.act_pan.setChecked(self.pan_bar.isVisible())
+            grid_on = self._qs.value("grid", True) in (True, "true", "1", 1)
+            self.act_grid.setChecked(grid_on)
+            self.view.showGrid(x=grid_on, y=grid_on, alpha=0.25)
+            rulers = self._qs.value("rulers", False) in (True, "true", "1", 1)
+            self.act_rulers.setChecked(rulers)
+            self.view.set_rulers_visible(rulers)
+        else:
+            self.view.showGrid(x=True, y=True, alpha=0.25)
+
+    # ----- layout -------------------------------------------------------
+    def apply_default_workspace(self):
+        self._qs.remove("geometry")
+        self._qs.remove("windowState")
+        self._qs.remove("panBar")
+        self._qs.remove("grid")
+        self._qs.remove("rulers")
+        if self.isFullScreen():
+            self.act_full.setChecked(False)
+        self._install_docks()
+        self.toolbar.show()
+        self.menuBar().show()
+        self.pan_bar.setVisible(True)
+        self.act_pan.setChecked(True)
+        self.act_grid.setChecked(True)
+        self.view.showGrid(x=True, y=True, alpha=0.25)
+        self.act_rulers.setChecked(False)
+        self.view.set_rulers_visible(False)
+        self.resize(1360, 820)
+        self._status = "Default workspace"
+        self._refresh_status()
+
+    def _toggle_fullscreen(self, on):
+        if on and not self.isFullScreen():
+            self.showFullScreen()
+        elif not on and self.isFullScreen():
+            self.showNormal()
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "act_full"):
+            if self.act_full.isChecked() != self.isFullScreen():
+                self.act_full.blockSignals(True)
+                self.act_full.setChecked(self.isFullScreen())
+                self.act_full.blockSignals(False)
+        super().changeEvent(event)
+
+    def _save_layout(self):
+        self._qs.setValue("geometry", self.saveGeometry())
+        self._qs.setValue("windowState", self.saveState())
+        self._qs.setValue("panBar", self.pan_bar.isVisible())
+        self._qs.setValue("grid", self.act_grid.isChecked())
+        self._qs.setValue("rulers", self.act_rulers.isChecked())
+        for key, field in (("notes_customer", "customer"), ("notes_vehicle", "vehicle"), ("notes_vin", "vin"), ("notes_body", "notes")):
+            self._qs.setValue(key, self.session_notes.get(field, ""))
+        self._qs.sync()
+
+    # ----- acquisition --------------------------------------------------
     def active_worker(self):
-        return self.usb_worker if self.hw_cb.currentIndex() == 0 else self.sim_worker
+        name = self.hw_cb.currentText()
+        if name.startswith("Custom STM32"):
+            return self.stm_worker
+        if name.startswith("Simulator"):
+            return self.sim_worker
+        return self.usb_worker
 
-    def on_hw_changed(self):
-        was = self.usb_worker.isRunning() or self.sim_worker.isRunning()
-        self.stop_acq(); self.usb_worker.wait(1000); self.sim_worker.wait(1000)
-        if was: self.start_acq()
+    def _on_hw_changed(self, _text):
+        if hasattr(self, "_src_group"):
+            for act in self._src_group.actions():
+                act.setChecked(act.text() == self.hw_cb.currentText())
+        was = any(worker.isRunning() for worker in (self.usb_worker, self.sim_worker, self.stm_worker))
+        self.stop_acq()
+        self._wait_workers(1000)
+        if was:
+            self.start_acq()
 
-    def apply_preset(self, preset_name):
-        p = GUIDED_PRESETS.get(preset_name)
-        if not p: return
-        for i in range(4):
-            self.ch_en[i].setChecked(p["enabled"][i])
-            self.ch_vdiv[i].setCurrentText(p["vdiv"][i])
-            self.ch_coup[i].setCurrentText(p["coupling"][i])
-            self.ch_probe[i].setCurrentText(p["probes"][i])
-        self.src_cb.setCurrentText(p["triggersource"])
-        self.edge_cb.setCurrentIndex({"r": 0, "f": 1, "e": 2}.get(p["triggerslope"], 0))
-        self.lvl_spin.setValue(p["triggerlevel"])
-        self.math_cb.setCurrentText("CH1 - CH2 (Diff)" if p["math_diff"] else "Off")
-        self.guide_label.setText(f"Guide ({preset_name}): {p['notes']}")
-        self.push_settings()
-
-    def push_settings(self):
-        p = GUIDED_PRESETS.get(self.preset_cb.currentText(), {})
+    def push_settings(self, *_args):
+        slope_i = min(2, max(0, self.edge_cb.currentIndex()))
         cfg = {
-            "sim_signal": p.get("sim_signal", "cal"),
-            "vdiv": [w.currentText() for w in self.ch_vdiv],
-            "coupling": [w.currentText() for w in self.ch_coup],
-            "enabled": [w.isChecked() for w in self.ch_en],
+            "sim_signal": self._sim_signal,
+            "vdiv": [box.currentText() for box in self.ch_vdiv],
+            "coupling": [box.currentText() for box in self.ch_coup],
+            "enabled": [box.isChecked() for box in self.ch_en],
             "triggersource": self.src_cb.currentText(),
-            "triggerslope": ["r", "f", "e"][self.edge_cb.currentIndex()],
+            "triggerslope": ["r", "f", "e"][slope_i],
             "triggerlevel": self.lvl_spin.value(),
-            "device_mode": self.mode_cb.currentText(), "timebase": self.tb_cb.currentText().replace("/div", "").replace(" ", ""),
+            "device_mode": self.mode_cb.currentText(),
+            "timebase": self.tb_cb.currentText().replace("/div", "").replace(" ", ""),
         }
-        self.usb_worker.update_settings(cfg); self.sim_worker.update_settings(cfg)
-
-    def on_toggle_rulers(self, state):
-        vis = bool(state); self.view.set_rulers_visible(vis)
-        if not vis: self.ruler_label.setText("Rulers: Off")
-
-    def on_rulers_moved(self, dv, dt, hz):
-        self.ruler_label.setText(f"Rulers: ΔV = {dv:.3f}   |   Δt = {dt*1000:.3f} ms   |   Freq (1/Δt) = {hz:.1f} Hz")
-
-    def on_level_spin(self, val):
-        self.view.set_trigger_level(val); self.push_settings()
-
-    def on_trigger_line_dragged(self, val):
-        self.lvl_spin.blockSignals(True); self.lvl_spin.setValue(round(val, 2)); self.lvl_spin.blockSignals(False)
-        self.push_settings()
+        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+            worker.update_settings(cfg)
 
     def start_acq(self):
-        self.push_settings(); w = self.active_worker()
-        if not w.isRunning(): w.start()
+        self.push_settings()
+        worker = self.active_worker()
+        if not worker.isRunning():
+            worker.start()
 
     def stop_acq(self):
-        self.usb_worker.stop(); self.sim_worker.stop(); self.status_lbl.setText("Status: Stopping...")
+        self.usb_worker.stop()
+        self.sim_worker.stop()
+        self.stm_worker.stop()
+        self._status = "Stopping…"
+        self._refresh_status()
 
+    def _wait_workers(self, ms):
+        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+            if worker.isRunning():
+                worker.wait(ms)
 
-    def _reset_ring_buffer(self):
+    def _reset_ring_buffer(self, *_args):
+        if hasattr(self, "_ring_group"):
+            for act in self._ring_group.actions():
+                act.setChecked(act.text() == self.buf_cb.currentText())
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_dir = tempfile.mkdtemp(prefix="scope_ring_")
+        self._pan_follow = True
+        self.pan_slider.blockSignals(True)
+        self.pan_slider.setValue(1000)
+        self.pan_slider.blockSignals(False)
+        self.pan_readout.setText("Live")
 
     def _append_to_ring(self, traces):
-        mode_txt = self.buf_cb.currentText() if hasattr(self, "buf_cb") else "100k"
-        if mode_txt.startswith("100k"):
+        mode = self.buf_cb.currentText() if hasattr(self, "buf_cb") else "100k"
+        if mode.startswith("100k"):
             return traces
-        cap = 5_000_000 if mode_txt.startswith("5M") else 1_000_000
-        if not getattr(self, "_ring_dir", None):
+        cap = 5_000_000 if mode.startswith("5M") else 1_000_000
+        if not self._ring_dir:
             self._reset_ring_buffer()
         stitched = {}
         for ch, arr in traces.items():
@@ -231,12 +843,12 @@ class OscilloscopeWindow(QMainWindow):
                 mm[:] = arr32[-cap:]
                 cur_fill = cap
             elif cur_fill + n_new <= cap:
-                mm[cur_fill : cur_fill + n_new] = arr32
+                mm[cur_fill:cur_fill + n_new] = arr32
                 cur_fill += n_new
             else:
                 shift = (cur_fill + n_new) - cap
-                mm[: cap - shift] = mm[shift:cur_fill]
-                mm[cap - n_new : cap] = arr32
+                mm[:cap - shift] = mm[shift:cur_fill]
+                mm[cap - n_new:cap] = arr32
                 cur_fill = cap
             self._ring_fill[ch] = cur_fill
             stitched[ch] = mm[:cur_fill]
@@ -245,204 +857,910 @@ class OscilloscopeWindow(QMainWindow):
     def on_frame(self, traces, rate, from_pan=False):
         if not from_pan:
             traces = self._append_to_ring(traces)
-        enabled = [w.isChecked() for w in self.ch_en]
-        mults = [PROBE_SCALES[w.currentText()] for w in self.ch_probe]
-        stats = self.view.update_traces(traces, rate, enabled, mults,
-            math_mode=self.math_cb.currentText(), lowpass=self.lp_chk.isChecked(), timebase_us=float(self.tb_cb.currentText().split()[0]) * (1000.0 if "ms" in self.tb_cb.currentText() else 1.0))
+            self._last_traces = traces
+            self._last_rate = float(rate)
+            if self._pan_follow and self.pan_slider.value() != 1000:
+                self.pan_slider.blockSignals(True)
+                self.pan_slider.setValue(1000)
+                self.pan_slider.blockSignals(False)
+        enabled = [box.isChecked() for box in self.ch_en]
+        mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        tb_us = timebase_to_us(self.tb_cb.currentText())
+        pan = self.pan_slider.value() / 1000.0
+        stats = self.view.update_traces(
+            traces, rate, enabled, mults,
+            math_mode=self._math_mode,
+            lowpass=self.act_lp.isChecked(),
+            timebase_us=tb_us,
+            pan_pct=pan,
+            volts_per_div=self._display_volts_per_div(enabled, mults),
+            lock_vertical=self._screen_vdiv is not None,
+        )
+        self._readout = self._format_readout(stats)
+        frames = self.view.decode_and_show_bus(
+            traces, rate, enabled, mults,
+            timebase_us=tb_us, pan_pct=pan, proto=self._decoder, baud=self._decoder_baud,
+        )
+        self._bus = self._format_bus(frames)
+        self._fill_decoder_table(frames)
+        self._update_badge(stats)
+        self._update_meter(stats)
+        self._refresh_status()
+        return stats
+
+    def _display_volts_per_div(self, enabled, probe_mults):
+        """Screen volts per division.
+
+        ``Auto`` follows hardware V/div times the probe factor (1 V/div with a
+        10X probe is 10 V per division). A toolbar choice zooms the Y axis only
+        and does not change the 1 V / 2 V / 5 V setting sent to the scope.
+        """
+        if self._screen_vdiv is not None:
+            return self._screen_vdiv
+        scales = []
+        for index, on in enumerate(enabled):
+            if not on:
+                continue
+            text = self.ch_vdiv[index].currentText().upper().replace("V", "").strip()
+            try:
+                hw = float(text)
+            except ValueError:
+                hw = 1.0
+            scales.append(max(hw, 1e-6) * float(probe_mults[index]))
+        return max(scales) if scales else 1.0
+
+    def _on_screen_vdiv(self, text):
+        if text == "Auto" or text not in DISPLAY_VDIV_BY_LABEL:
+            self._screen_vdiv = None
+        else:
+            self._screen_vdiv = DISPLAY_VDIV_BY_LABEL[text]
+        self._redisplay()
+
+    def _reset_screen_vdiv(self):
+        self._screen_vdiv = None
+        if hasattr(self, "screen_vdiv_cb"):
+            self.screen_vdiv_cb.blockSignals(True)
+            self.screen_vdiv_cb.setCurrentText("Auto")
+            self.screen_vdiv_cb.blockSignals(False)
+
+    def auto_scale(self):
+        """Pick a display V/div so the enabled traces fill about half to three quarters of the grid."""
+        windows = getattr(self.view, "_channel_windows", {}) or {}
+        pieces = []
+        for index, name in enumerate(("CH1", "CH2", "CH3", "CH4")):
+            window = windows.get(name)
+            if window is None or len(window) == 0 or not self.ch_en[index].isChecked():
+                continue
+            pieces.append(np.asarray(window, dtype=np.float64))
+        if not pieces:
+            self._status = "Auto-Scale: no waveform yet"
+            self._refresh_status()
+            return
+        samples = np.concatenate(pieces)
+        chosen = choose_display_vdiv(float(np.max(samples) - np.min(samples)))
+        if chosen is None:
+            self._status = "Auto-Scale: no waveform yet"
+            self._refresh_status()
+            return
+        label = next(text for value, text in DISPLAY_VDIV_STEPS if value == chosen)
+        self._screen_vdiv = chosen
+        self.screen_vdiv_cb.blockSignals(True)
+        self.screen_vdiv_cb.setCurrentText(label)
+        self.screen_vdiv_cb.blockSignals(False)
+        self._redisplay()
+        self._status = f"Auto-Scale: {label}"
+        self._refresh_status()
+
+    def _format_readout(self, stats):
         parts = []
         for ch, val in stats.items():
-            if isinstance(val, dict):
-                f_txt = f"{val['freq']:.1f} Hz" if val['freq'] else "--- Hz"
-                parts.append(f"{ch}: Match {val['duty']:.1f}% | ErrRMS {val['vrms']:.2f} | MaxDev {val['vpp']:.2f}" if "verdict" in val else f"{ch}: {val['vpp']:.2f} Vpp | RMS {val['vrms']:.2f} | Duty {val['duty']:.1f}% | {f_txt}")
+            if not isinstance(val, dict):
+                continue
+            if "verdict" in val:
+                parts.append(f"{ch}: Match {val['duty']:.1f}% | ErrRMS {val['vrms']:.2f} | MaxDev {val['vpp']:.2f}")
             else:
-                freq, vpp = val
-                parts.append(f"{ch}: {vpp:.2f} pp | {f'{freq:.1f} Hz' if freq else '--- Hz'}")
-        pan_pct = (self.pan_slider.value() / 1000.0) if hasattr(self, "pan_slider") else 0.0
-        tb_us = float(self.tb_cb.currentText().split()[0]) * (1000.0 if "ms" in self.tb_cb.currentText() else 1.0)
-        bus_sel = self.bus_cb.currentText() if hasattr(self, "bus_cb") else "Bus: Off"
-        proto = "Off" if bus_sel.startswith("Bus:") else bus_sel.split()[0]
-        bus_items = self.view.decode_and_show_bus(traces, rate, enabled, mults, timebase_us=tb_us, pan_pct=pan_pct, proto=proto)
+                freq = f"{val['freq']:.1f} Hz" if val.get("freq") else "--- Hz"
+                parts.append(f"{ch}: {val['vpp']:.2f} Vpp | RMS {val['vrms']:.2f} | Duty {val['duty']:.1f}% | {freq}")
+        return "   ||   ".join(parts) if parts else "No active channels"
+
+    def _format_bus(self, frames):
+        proto = self._decoder
         if proto == "CAN":
-            if bus_items:
-                summary = "  ||  ".join([f"{fr['baud']//1000}k 0x{fr['id']:03X} [{fr['dlc']}] {' '.join(f'{b:02X}' for b in fr['data'])} ({'CRC OK' if fr['crc_ok'] else 'CRC ERR'})" for fr in bus_items[:3]])
-                self.can_lbl.setText(f"CAN ({len(bus_items)} frames): {summary}")
-            else:
-                self.can_lbl.setText("CAN: Scanning for SOF / 500k-250k-125k frames on CH1-CH2...")
+            if not frames:
+                return "CAN: scanning CH1−CH2 for 500k / 250k / 125k"
+            summary = "  ||  ".join(
+                f"{fr['baud'] // 1000}k 0x{fr['id']:03X} [{fr['dlc']}] "
+                f"{' '.join(f'{b:02X}' for b in fr['data'])} ({'CRC OK' if fr['crc_ok'] else 'CRC ERR'})"
+                for fr in frames[:3]
+            )
+            return f"CAN ({len(frames)}): {summary}"
+        if proto == "LIN":
+            if not frames:
+                return "LIN: scanning CH1 for break + 0x55"
+            summary = "  ||  ".join(
+                f"{fr['baud']} ID 0x{fr['id']:02X} {' '.join(f'{b:02X}' for b in fr['data'])} "
+                f"({'CS OK' if fr['cs_ok'] else 'CS ERR'})"
+                for fr in frames[:3]
+            )
+            return f"LIN ({len(frames)}): {summary}"
+        if proto == "UART":
+            if not frames:
+                return "UART: scanning CH1 for 8N1"
+            ascii_str = "".join(item["ascii"] for item in frames[:32])
+            return f"UART ({frames[0]['baud']} 8N1, {len(frames)} B): '{ascii_str}'"
+        return "Decoder off"
+
+    def _fill_decoder_table(self, frames):
+        table = self.decoder_table
+        proto = self._decoder
+        if proto == "CAN":
+            headers = ["Time (s)", "Baud", "ID", "DLC", "Data", "CRC"]
         elif proto == "LIN":
-            if bus_items:
-                summary = "  ||  ".join([f"{fr['baud']}bps ID:0x{fr['id']:02X} {' '.join(f'{b:02X}' for b in fr['data'])} ({'CS OK' if fr['cs_ok'] else 'CS ERR'})" for fr in bus_items[:3]])
-                self.can_lbl.setText(f"LIN ({len(bus_items)} frames): {summary}")
-            else:
-                self.can_lbl.setText("LIN: Scanning for 13-bit Break + 0x55 Sync on CH1...")
+            headers = ["Time (s)", "Baud", "ID", "PID", "Data", "Checksum"]
         elif proto == "UART":
-            if bus_items:
-                ascii_str = "".join(it["ascii"] for it in bus_items[:32])
-                hex_str = " ".join(f"{it['val']:02X}" for it in bus_items[:12])
-                self.can_lbl.setText(f"UART ({bus_items[0]['baud']} 8N1, {len(bus_items)}B): '{ascii_str}' [{hex_str}]")
-            else:
-                self.can_lbl.setText("UART: Scanning for 8N1 start/stop bytes on CH1...")
+            headers = ["Time (s)", "Baud", "Hex", "ASCII", "", ""]
         else:
-            self.can_lbl.setText("Serial Bus Decoder: Off (select CAN, LIN, or UART under Analysis & Math)")
-        self.readout_label.setText("   ||   ".join(parts) if parts else "No active channels")
+            headers = ["Time", "Baud", "ID", "DLC", "Data", "Status"]
+        table.setColumnCount(len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.setRowCount(len(frames) if proto != "Off" else 0)
+        if proto == "Off":
+            return
+        for row, fr in enumerate(frames):
+            if proto == "CAN":
+                values = [
+                    f"{fr['t_start']:.6f}", str(fr["baud"]), f"0x{fr['id']:03X}", str(fr["dlc"]),
+                    " ".join(f"{b:02X}" for b in fr["data"]), "OK" if fr["crc_ok"] else "ERR",
+                ]
+            elif proto == "LIN":
+                values = [
+                    f"{fr['t_start']:.6f}", str(fr["baud"]), f"0x{fr['id']:02X}", f"0x{fr['pid']:02X}",
+                    " ".join(f"{b:02X}" for b in fr["data"]), "OK" if fr["cs_ok"] else "ERR",
+                ]
+            else:
+                values = [f"{fr['t_start']:.6f}", str(fr["baud"]), f"0x{fr['val']:02X}", fr["ascii"], "", ""]
+            for col, text in enumerate(values):
+                table.setItem(row, col, QTableWidgetItem(text))
+        table.resizeColumnsToContents()
 
-    def on_status(self, msg): self.status_lbl.setText(f"Status: {msg}")
-    def on_error(self, msg): self.status_lbl.setText(f"Error: {msg}")
+    def _update_meter(self, stats):
+        ch1 = stats.get("CH1")
+        if not isinstance(ch1, dict) or "vmean" not in ch1:
+            return
+        mn, mx, avg, cur = self.meter.push_sample(time.monotonic(), ch1, self.meter_param.currentText())
+        self.meter_readout.setText(f"Now {cur:.3f}    min {mn:.3f}    max {mx:.3f}    avg {avg:.3f}")
 
+    def _redisplay(self):
+        if self._last_traces is not None and self._last_rate:
+            self.on_frame(self._last_traces, self._last_rate, from_pan=True)
 
-    def save_ref_dialog(self):
-        ref_dir = os.path.expanduser("~/micsig2004-driver-gemini/references")
-        os.makedirs(ref_dir, exist_ok=True)
-        path, _ = QFileDialog.getSaveFileName(self, "Save Known-Good Reference", os.path.join(ref_dir, f"ref_{int(time.time())}.npz"), "Waveform Reference (*.npz)")
+    def on_status(self, msg):
+        self._status = msg
+        self._refresh_status()
+
+    def on_error(self, msg):
+        self._status = f"Error: {msg}"
+        self._refresh_status()
+
+    def _refresh_status(self):
+        if not hasattr(self, "status_lbl"):
+            return
+        parts = [self._readout, self._bus, self._rulers, self._status]
+        self.status_lbl.setText("    |    ".join(part for part in parts if part))
+
+    # ----- view controls ------------------------------------------------
+    def _on_tb_slider(self, index):
+        self.tb_cb.setCurrentIndex(int(index))
+
+    def _on_tb_combo(self, _text):
+        self.tb_slider.blockSignals(True)
+        self.tb_slider.setValue(self.tb_cb.currentIndex())
+        self.tb_slider.blockSignals(False)
+        self.push_settings()
+        self._redisplay()
+
+    def _set_timebase(self, label):
+        index = self.tb_cb.findText(label)
+        if index < 0:
+            return
+        self.tb_cb.blockSignals(True)
+        self.tb_slider.blockSignals(True)
+        self.tb_cb.setCurrentIndex(index)
+        self.tb_slider.setValue(index)
+        self.tb_cb.blockSignals(False)
+        self.tb_slider.blockSignals(False)
+
+    def _on_pan(self, value):
+        self._pan_follow = value >= 990
+        self.pan_readout.setText("Live" if self._pan_follow else f"{value / 10:.1f}%")
+        self._redisplay()
+
+    def _on_level_spin(self, val):
+        self.view.set_trigger_level(val)
+        self.push_settings()
+
+    def _on_trigger_dragged(self, val):
+        self.lvl_spin.blockSignals(True)
+        self.lvl_spin.setValue(round(val, 2))
+        self.lvl_spin.blockSignals(False)
+        self.push_settings()
+
+    def _on_rulers_toggled(self, on):
+        self.view.set_rulers_visible(bool(on))
+        if not on:
+            self._rulers = "Rulers off"
+            self._refresh_status()
+
+    def _on_rulers_moved(self, dv, dt, hz):
+        self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
+        self._refresh_status()
+
+    def _on_metrics_changed(self, _checked=False):
+        self.view.enabled_metrics = [name for name in METRIC_NAMES if self.metric_checks[name].isChecked()]
+        self._redisplay()
+
+    def _set_metric_checks(self, names):
+        wanted = set(names)
+        for name, box in self.metric_checks.items():
+            box.blockSignals(True)
+            box.setChecked(name in wanted)
+            box.blockSignals(False)
+        self.view.enabled_metrics = [name for name in METRIC_NAMES if name in wanted]
+        self._redisplay()
+
+    def _set_math(self, mode, redisplay=True):
+        self._math_mode = mode if mode in MATH_MODES else "Off"
+        for act in self._math_group.actions():
+            act.blockSignals(True)
+            act.setChecked(act.data() == self._math_mode)
+            act.blockSignals(False)
+        if redisplay:
+            self._redisplay()
+
+    def _on_decoder_action(self, act):
+        proto, _, baud = str(act.data()).partition("|")
+        self._decoder = proto or "Off"
+        self._decoder_baud = int(baud) if baud else None
+        self._redisplay()
+
+    def _set_decoder(self, proto, baud):
+        self._decoder = proto if proto in ("Off", "CAN", "LIN", "UART") else "Off"
+        self._decoder_baud = int(baud) if baud else None
+        token = _decoder_token(self._decoder, self._decoder_baud)
+        fallback = None
+        for act in self._dec_group.actions():
+            act.blockSignals(True)
+            if act.data() == token:
+                act.setChecked(True)
+            elif act.data() == _decoder_token(self._decoder, None):
+                fallback = act
+            act.blockSignals(False)
+        if not any(act.isChecked() and act.data() == token for act in self._dec_group.actions()):
+            if fallback is not None:
+                fallback.setChecked(True)
+
+    # ----- guided tests -------------------------------------------------
+    def apply_guided_test(self, test: GuidedTest):
+        self._active_test = test
+        self._sim_signal = test.sim_signal
+        self._reset_screen_vdiv()
+        for index, ch in enumerate(test.channels):
+            self.ch_vdiv[index].blockSignals(True)
+            self.ch_coup[index].blockSignals(True)
+            self.ch_probe[index].blockSignals(True)
+            self._set_channel_enabled(index, ch.enabled, notify=False)
+            self._set_combo(self.ch_vdiv[index], ch.vdiv)
+            self._set_combo(self.ch_coup[index], ch.coupling)
+            self._set_combo(self.ch_probe[index], ch.probe)
+            self.ch_label[index].setText(ch.label)
+            self.ch_vdiv[index].blockSignals(False)
+            self.ch_coup[index].blockSignals(False)
+            self.ch_probe[index].blockSignals(False)
+        self._set_timebase(test.timebase)
+        self._set_combo(self.src_cb, test.trigger.source)
+        self.edge_cb.blockSignals(True)
+        self.edge_cb.setCurrentIndex({"r": 0, "f": 1, "e": 2}.get(test.trigger.slope, 0))
+        self.edge_cb.blockSignals(False)
+        self.lvl_spin.blockSignals(True)
+        self.lvl_spin.setValue(test.trigger.level)
+        self.lvl_spin.blockSignals(False)
+        self.view.set_trigger_level(test.trigger.level)
+        self._set_combo(self.mode_cb, test.trigger.mode)
+        self._set_math(test.math, redisplay=False)
+        self._set_decoder(test.decoder, test.decoder_baud)
+        self._set_metric_checks(test.measurements)
+        self.guide.setHtml(guide_html(test))
+        panels = list(test.panels)
+        if self._docks["Test Guide / Hookup"].isVisible() and "Test Guide / Hookup" not in panels:
+            panels.append("Test Guide / Hookup")
+        self._show_panels(panels)
+        ref = self.registry.resolve_reference(test)
+        if ref:
+            self._apply_reference_file(ref, auto_setup=False)
+        else:
+            self.view.clear_reference()
+            self.ref_notes.setText("This test has no linked reference.")
+        self.meter.reset_history()
+        self.push_settings()
+        self._status = f"Test: {test.title}"
+        self._refresh_status()
+        self._redisplay()
+
+    def _show_panels(self, names):
+        wanted = set(names)
+        for name, dock in self._docks.items():
+            dock.setVisible(name in wanted)
+        for name in names:
+            dock = self._docks.get(name)
+            if dock is not None:
+                dock.raise_()
+
+    def _open_library(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Test Library")
+        dlg.resize(780, 480)
+        lay = QVBoxLayout(dlg)
+        search = QLineEdit()
+        search.setPlaceholderText("Search title, category, hookup, or signal")
+        lay.addWidget(search)
+        body = QHBoxLayout()
+        listing = QListWidget()
+        detail = QTextBrowser()
+        body.addWidget(listing, stretch=1)
+        body.addWidget(detail, stretch=2)
+        lay.addLayout(body)
+
+        def refill():
+            listing.clear()
+            for test in self.registry.search(search.text()):
+                item = QListWidgetItem(f"{test.title}    —    {test.category}")
+                item.setData(Qt.ItemDataRole.UserRole, test.id)
+                listing.addItem(item)
+            if listing.count():
+                listing.setCurrentRow(0)
+
+        def show_current():
+            item = listing.currentItem()
+            test = self.registry.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
+            detail.setHtml(guide_html(test) if test else "<p>No matching tests.</p>")
+
+        search.textChanged.connect(lambda _t: refill())
+        listing.currentItemChanged.connect(lambda *_a: show_current())
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        apply_btn = buttons.addButton("Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.rejected.connect(dlg.reject)
+
+        def apply():
+            item = listing.currentItem()
+            test = self.registry.get(item.data(Qt.ItemDataRole.UserRole)) if item else None
+            if test:
+                self.apply_guided_test(test)
+                dlg.accept()
+
+        apply_btn.clicked.connect(apply)
+        listing.itemDoubleClicked.connect(lambda _item: apply())
+        lay.addWidget(buttons)
+        refill()
+        dlg.exec()
+
+    def _save_setup_as_test(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Save Current Setup as Test")
+        dlg.resize(520, 460)
+        form = QFormLayout(dlg)
+        title = QLineEdit(self._active_test.title if self._active_test else "")
+        sub = QLineEdit(self._active_test.subcategory if self._active_test else "")
+        fields = {}
+        form.addRow("Title", title)
+        form.addRow("Subcategory", sub)
+        for key, label in (
+            ("purpose", "Purpose"),
+            ("hookup", "Hookup"),
+            ("accessories", "Accessories"),
+            ("waveform_notes", "Waveform notes"),
+            ("diagnosis", "Diagnosis"),
+        ):
+            box = QTextEdit()
+            box.setFixedHeight(48)
+            if self._active_test:
+                box.setPlainText(getattr(self._active_test.guide, key))
+            fields[key] = box
+            form.addRow(label, box)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not title.text().strip():
+            return
+        channels = [
+            ChannelConfig(
+                enabled=self.ch_en[i].isChecked(),
+                vdiv=self.ch_vdiv[i].currentText(),
+                coupling=self.ch_coup[i].currentText(),
+                probe=self.ch_probe[i].currentText(),
+                label=self.ch_label[i].text().strip(),
+            )
+            for i in range(4)
+        ]
+        slope = ["r", "f", "e"][min(2, max(0, self.edge_cb.currentIndex()))]
+        test = GuidedTest(
+            id=_slug(title.text()),
+            category="My Tests",
+            subcategory=sub.text().strip(),
+            title=title.text().strip(),
+            channels=channels,
+            timebase=self.tb_cb.currentText(),
+            trigger=TriggerConfig(self.src_cb.currentText(), slope, self.lvl_spin.value(), self.mode_cb.currentText()),
+            math=self._math_mode,
+            decoder=self._decoder,
+            decoder_baud=self._decoder_baud,
+            measurements=[name for name in METRIC_NAMES if self.metric_checks[name].isChecked()],
+            panels=[name for name, dock in self._docks.items() if dock.isVisible()] or ["Test Guide / Hookup"],
+            sim_signal=self._sim_signal,
+            guide=GuideInfo(**{key: box.toPlainText().strip() for key, box in fields.items()}),
+        )
+        path = self.registry.save_user_test(test)
+        self._rebuild_tests_menu()
+        saved = self.registry.get(test.id)
+        if saved:
+            self.apply_guided_test(saved)
+        self._status = f"Saved test {os.path.basename(path)}"
+        self._refresh_status()
+
+    # ----- files, notes, reference -------------------------------------
+    def new_session(self):
+        self.stop_acq()
+        self._reset_ring_buffer()
+        self.view.clear_reference()
+        self.meter.reset_history()
+        self._active_test = None
+        self._sim_signal = "cal"
+        self._last_traces = None
+        self._last_rate = 0.0
+        self._set_math("Off", redisplay=False)
+        self._set_decoder("Off", None)
+        self.decoder_table.setRowCount(0)
+        for name in ("CH1", "CH2", "CH3", "CH4", "MATH", "REF"):
+            self.view.curves[name].setData([], [])
+        self.guide.setHtml("<p>New session. Select a test or press Run.</p>")
+        self.ref_notes.setText("No reference loaded.")
+        self._paint_badge("—", "No reference")
+        self._readout = "Ready"
+        self._bus = "Decoder off"
+        self._status = "New session"
+        self._refresh_status()
+        self.push_settings()
+
+    def _capture_start(self):
+        path = _capture_dir(self._qs)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def _open_capture(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Capture", self._capture_start(),
+            "Captures (*.npz *.csv);;NumPy (*.npz);;CSV (*.csv)",
+        )
         if path:
-            if not path.endswith(".npz"): path += ".npz"
-            meta = {
-                "title": os.path.splitext(os.path.basename(path))[0],
-                "notes": f"Captured at {self.tb_cb.currentText()}, CH1 {self.ch_vdiv[0].currentText()} {self.ch_coup[0].currentText()} ({self.ch_probe[0].currentText()})",
-                "timebase": self.tb_cb.currentText(),
-                "vdiv": self.ch_vdiv[0].currentText(),
-                "coupling": self.ch_coup[0].currentText(),
-                "probe": self.ch_probe[0].currentText(),
-                "triggerlevel": f"{self.trig_lvl.value():.3f}",
-            }
-            ok = self.view.save_reference_npz(path, meta=meta)
-            self.status_lbl.setText(f"Ref Saved: {os.path.basename(path)}" if ok else "Status: No CH1 Data")
+            self._load_capture(path)
 
-    def load_ref_dialog(self):
-        ref_dir = os.path.expanduser("~/micsig2004-driver-gemini/references")
-        os.makedirs(ref_dir, exist_ok=True)
-        path, _ = QFileDialog.getOpenFileName(self, "Load Known-Good Reference", ref_dir, "Waveform Reference (*.npz)")
+    def _load_capture(self, path):
+        self.stop_acq()
+        if path.lower().endswith(".csv"):
+            traces, rate = self._read_csv(path)
+            if not traces:
+                self._status = "Could not read CSV"
+                self._refresh_status()
+                return
+            self.on_frame(traces, rate)
+            self._status = f"Opened {os.path.basename(path)}"
+            self._refresh_status()
+            return
+        data = np.load(path, allow_pickle=False)
+        if any(name in data.files for name in ("CH1", "CH2", "CH3", "CH4")):
+            traces = {name: np.asarray(data[name], dtype=np.float64) for name in ("CH1", "CH2", "CH3", "CH4") if name in data.files}
+            rate = float(np.asarray(data["sample_rate"]).reshape(-1)[0]) if "sample_rate" in data.files else 1_000_000.0
+            if "timebase" in data.files:
+                label = str(np.asarray(data["timebase"]).reshape(-1)[0])
+                self._set_timebase(label)
+            self.on_frame(traces, rate)
+            self._status = f"Opened {os.path.basename(path)}"
+            self._refresh_status()
+            return
+        if "t" in data.files and "y" in data.files:
+            self._apply_reference_file(path, auto_setup=True)
+
+    def _read_csv(self, path):
+        with open(path, newline="", encoding="utf-8") as handle:
+            rows = [row for row in csv.reader(handle) if row and not row[0].startswith("#")]
+        if len(rows) < 2:
+            return {}, 0.0
+        header = [cell.strip() for cell in rows[0]]
+        index = {name: header.index(name) for name in header}
+        needed = [name for name in ("CH1", "CH2", "CH3", "CH4") if name in index]
+        if not needed or "time_s" not in index:
+            return {}, 0.0
+        cols = {name: [] for name in needed}
+        times = []
+        for row in rows[1:]:
+            if len(row) < len(header):
+                continue
+            times.append(float(row[index["time_s"]]))
+            for name in needed:
+                cols[name].append(float(row[index[name]]))
+        if len(times) < 2:
+            return {}, 0.0
+        dt = float(np.median(np.diff(times)))
+        rate = 1.0 / dt if dt > 0 else 1.0
+        traces = {name: np.asarray(values, dtype=np.float64) for name, values in cols.items()}
+        return traces, rate
+
+    def _save_capture(self):
+        if not self._last_traces:
+            self._status = "Nothing to save"
+            self._refresh_status()
+            return
+        path, selected = QFileDialog.getSaveFileName(
+            self, "Save Capture", os.path.join(self._capture_start(), f"capture_{int(time.time())}.npz"),
+            "NumPy (*.npz);;CSV (*.csv)",
+        )
+        if not path:
+            return
+        wants_csv = path.lower().endswith(".csv") or "CSV" in selected
+        if wants_csv:
+            if not path.lower().endswith(".csv"):
+                path += ".csv"
+            self._write_csv(path)
+        else:
+            if not path.lower().endswith(".npz"):
+                path += ".npz"
+            payload = {name: np.asarray(arr, dtype=np.float32) for name, arr in self._last_traces.items()}
+            payload["sample_rate"] = np.float64(self._last_rate)
+            payload["timebase"] = self.tb_cb.currentText()
+            payload["title"] = self._active_test.title if self._active_test else "capture"
+            np.savez_compressed(path, **payload)
+        self._status = f"Saved {os.path.basename(path)}"
+        self._refresh_status()
+
+    def _write_csv(self, path):
+        names = [name for name in ("CH1", "CH2", "CH3", "CH4") if name in self._last_traces]
+        n = min(len(self._last_traces[name]) for name in names)
+        dt = 1.0 / self._last_rate if self._last_rate else 0.0
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["time_s", *names])
+            for i in range(n):
+                writer.writerow([f"{i * dt:.9g}", *[f"{float(self._last_traces[name][i]):.6g}" for name in names]])
+
+    def _save_screenshot(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Screenshot", os.path.join(self._capture_start(), f"scope_{int(time.time())}.png"),
+            "PNG (*.png)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        self.grab().save(path)
+        self._status = f"Saved {os.path.basename(path)}"
+        self._refresh_status()
+
+    def _copy_plot(self):
+        QApplication.clipboard().setPixmap(self.view.grab())
+        self._status = "Plot copied"
+        self._refresh_status()
+
+    def _copy_data(self):
+        export = getattr(self.view, "_export", {})
+        if not export:
+            self._status = "No waveform to copy"
+            self._refresh_status()
+            return
+        names = [name for name in ("CH1", "CH2", "CH3", "CH4", "MATH") if name in export]
+        t = export[names[0]][0]
+        lines = ["time_s," + ",".join(names)]
+        limit = min(len(t), 2000)
+        for i in range(limit):
+            cells = [f"{float(t[i]):.9g}"]
+            for name in names:
+                series = export[name][1]
+                cells.append(f"{float(series[i]):.6g}" if i < len(series) else "")
+            lines.append(",".join(cells))
+        if len(t) > limit:
+            lines.append(f"# truncated {len(t) - limit} rows")
+        QApplication.clipboard().setText("\n".join(lines))
+        self._status = f"Copied {limit} rows"
+        self._refresh_status()
+
+    def _edit_notes(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Notes / Vehicle & Customer Details")
+        form = QFormLayout(dlg)
+        boxes = {}
+        for key, label in (("customer", "Customer"), ("vehicle", "Vehicle"), ("vin", "VIN / RO"), ("notes", "Notes")):
+            if key == "notes":
+                box = QTextEdit()
+                box.setPlainText(self.session_notes.get(key, ""))
+                box.setMinimumHeight(80)
+            else:
+                box = QLineEdit(self.session_notes.get(key, ""))
+            boxes[key] = box
+            form.addRow(label, box)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.session_notes = {
+            "customer": boxes["customer"].text().strip(),
+            "vehicle": boxes["vehicle"].text().strip(),
+            "vin": boxes["vin"].text().strip(),
+            "notes": boxes["notes"].toPlainText().strip(),
+        }
+        self._status = "Notes updated"
+        self._refresh_status()
+
+    def _edit_preferences(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Preferences")
+        form = QFormLayout(dlg)
+        cap = QLineEdit(_capture_dir(self._qs))
+        form.addRow("Capture folder", cap)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        form.addRow(buttons)
+        if dlg.exec() == QDialog.DialogCode.Accepted and cap.text().strip():
+            self._qs.setValue("capture_dir", cap.text().strip())
+            self._status = "Preferences saved"
+            self._refresh_status()
+
+    def _show_user_guide(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("User Guide")
+        dlg.resize(640, 480)
+        lay = QVBoxLayout(dlg)
+        browser = QTextBrowser()
+        browser.setHtml(_USER_GUIDE)
+        lay.addWidget(browser)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        dlg.exec()
+
+    def _show_about(self):
+        QMessageBox.about(
+            self,
+            "About",
+            "Car & Computer Electric — Diagnostic Oscilloscope\n\n"
+            "PyQt6 and PyQtGraph front end for a Micsig VTO2004, a custom STM32 USB CDC scope,\n"
+            "and a built-in automotive / HVAC simulator.\n\n"
+            "Guided tests load from tests_catalog/ and ~/.config/micsig-scope/my_tests/.",
+        )
+
+    def _save_ref_dialog(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Known-Good Reference",
+            os.path.join(self._ref_dir(), f"ref_{int(time.time())}.npz"),
+            "Waveform Reference (*.npz)",
+        )
+        if not path:
+            return
+        if not path.endswith(".npz"):
+            path += ".npz"
+        meta = {
+            "title": os.path.splitext(os.path.basename(path))[0],
+            "notes": self.session_notes.get("notes") or f"Captured at {self.tb_cb.currentText()}",
+            "timebase": self.tb_cb.currentText(),
+            "vdiv": self.ch_vdiv[0].currentText(),
+            "coupling": self.ch_coup[0].currentText(),
+            "probe": self.ch_probe[0].currentText(),
+            "triggerlevel": f"{self.lvl_spin.value():.3f}",
+            "customer": self.session_notes.get("customer", ""),
+            "vehicle": self.session_notes.get("vehicle", ""),
+            "vin": self.session_notes.get("vin", ""),
+        }
+        ok = self.view.save_reference_npz(path, meta=meta)
+        self._status = f"Reference saved: {os.path.basename(path)}" if ok else "No CH1 data to save"
+        self._refresh_status()
+
+    def _load_ref_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Known-Good Reference", self._ref_dir(), "Waveform Reference (*.npz)",
+        )
         if path:
             self._apply_reference_file(path, auto_setup=True)
 
+    def _clear_reference(self):
+        self.view.clear_reference()
+        self.ref_notes.setText("Reference cleared.")
+        self._paint_badge("—", "No reference")
+        self._redisplay()
+
+    def _ref_dir(self):
+        path = os.path.join(repo_root(), "references")
+        os.makedirs(path, exist_ok=True)
+        return path
+
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
-            for u in event.mimeData().urls():
-                if u.toLocalFile().lower().endswith(".npz"):
+            for url in event.mimeData().urls():
+                if url.toLocalFile().lower().endswith(".npz"):
                     event.acceptProposedAction()
                     return
         event.ignore()
 
     def dropEvent(self, event):
-        for u in event.mimeData().urls():
-            fp = u.toLocalFile()
-            if fp.lower().endswith(".npz") and os.path.isfile(fp):
-                self._apply_reference_file(fp, auto_setup=True)
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path.lower().endswith(".npz") and os.path.isfile(path):
+                self._apply_reference_file(path, auto_setup=True)
                 event.acceptProposedAction()
                 return
 
     def _apply_reference_file(self, path, auto_setup=True):
         meta = self.view.load_reference_npz(path)
         if not meta:
-            self.status_lbl.setText("Status: Invalid Reference File")
-            return
+            self._status = "Invalid reference file"
+            self._refresh_status()
+            return None
         if auto_setup:
-            tb_target = meta.get("timebase")
-            if not tb_target or self.tb_cb.findText(tb_target) < 0:
-                span_us = (meta.get("_span_s", 0.0) / 10.0) * 1e6
-                tb_opts = [
-                    (10.0, "10 us/div"), (20.0, "20 us/div"), (50.0, "50 us/div"),
-                    (100.0, "100 us/div"), (200.0, "200 us/div"), (1000.0, "1 ms/div"),
-                    (2000.0, "2 ms/div"), (5000.0, "5 ms/div"), (10000.0, "10 ms/div"), (20000.0, "20 ms/div")
-                ]
-                tb_target = min(tb_opts, key=lambda x: abs(x[0] - span_us))[1] if span_us > 0 else "1 ms/div"
-            idx_tb = self.tb_cb.findText(tb_target)
-            if idx_tb >= 0:
-                self.tb_cb.setCurrentIndex(idx_tb)
-
-            vdiv_target = meta.get("vdiv")
-            if not vdiv_target or self.ch_vdiv[0].findText(vdiv_target) < 0:
-                vmax = meta.get("_vmax", 1.0)
-                vdiv_target = "1V" if vmax <= 3.8 else ("2V" if vmax <= 7.8 else "5V")
-            idx_v = self.ch_vdiv[0].findText(vdiv_target)
-            if idx_v >= 0:
-                self.ch_vdiv[0].setCurrentIndex(idx_v)
-
-            if "coupling" in meta and self.ch_coup[0].findText(meta["coupling"]) >= 0:
-                self.ch_coup[0].setCurrentText(meta["coupling"])
-            if "probe" in meta and self.ch_probe[0].findText(meta["probe"]) >= 0:
-                self.ch_probe[0].setCurrentText(meta["probe"])
-            if "triggerlevel" in meta:
+            tb = meta.get("timebase")
+            if not tb or self.tb_cb.findText(str(tb)) < 0:
+                tb = suggest_timebase(float(meta.get("_span_s", 0.0)))
+            self._set_timebase(str(tb))
+            vdiv = str(meta.get("vdiv") or "")
+            probe = str(meta.get("probe") or "")
+            if self.ch_vdiv[0].findText(vdiv) < 0 or self.ch_probe[0].findText(probe) < 0:
+                vdiv, probe = suggest_hardware_scale(
+                    float(meta.get("_ymin", 0.0)),
+                    float(meta.get("_ymax", 1.0)),
+                    f"{meta.get('notes', '')} {meta.get('title', '')}",
+                )
+            self._set_combo(self.ch_vdiv[0], vdiv)
+            self._set_combo(self.ch_probe[0], probe)
+            coupling = str(meta.get("coupling") or "")
+            if coupling in ("DC", "AC", "GND"):
+                self._set_combo(self.ch_coup[0], coupling)
+            if meta.get("triggerlevel"):
                 try:
-                    self.trig_lvl.setValue(float(meta["triggerlevel"]))
-                except ValueError:
+                    self.lvl_spin.setValue(float(meta["triggerlevel"]))
+                except (TypeError, ValueError):
                     pass
-
-            self.ch_en[0].setChecked(True)
-            if hasattr(self, "pan_slider"):
-                self.pan_slider.setValue(0)
-            if self.math_cb.findText("CH1 vs REF (Auto-Verify)") >= 0:
-                self.math_cb.setCurrentText("CH1 vs REF (Auto-Verify)")
+            self._set_channel_enabled(0, True, notify=False)
+            self.pan_slider.setValue(0)
+            self._set_math("CH1 vs REF (Auto-Verify)", redisplay=False)
             self.push_settings()
-            if getattr(self, "_last_traces", None):
-                self.on_frame(self._last_traces, self._last_rate, from_pan=True)
-
+        span = timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0
+        enabled = [box.isChecked() for box in self.ch_en]
+        mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        ref_y = self.view._ref_data[1] if self.view._ref_data else None
+        self.view.apply_display_scale(span, self._display_volts_per_div(enabled, mults), ref_y)
         title = meta.get("title", os.path.basename(path))
-        notes = meta.get("notes", "Loaded known-good reference.")
-        self.status_lbl.setText(f"Auto-Setup Ref: {title} ({self.tb_cb.currentText()}, {self.ch_vdiv[0].currentText()})")
-        self.guide_label.setText(f"Reference ({title}): {notes}")
+        notes = meta.get("notes", "")
+        self.ref_notes.setText(f"{title}\n{notes}")
+        self._status = (
+            f"Reference: {title} ({self.tb_cb.currentText()}, "
+            f"{self.ch_vdiv[0].currentText()}, {self.ch_probe[0].currentText()})"
+        )
+        if self._active_test is None:
+            self.guide.setHtml(f"<h2>{title}</h2><p>{notes}</p>")
+        self._refresh_status()
+        self._redisplay()
+        return meta
 
-    def open_measure_popup(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Measurements & View Options")
-        dlg.setStyleSheet("background: #161B22; color: #E6EDF3;")
-        lay = QVBoxLayout(dlg)
+    def _set_channel_enabled(self, index, enabled, notify=True):
+        """Keep the toolbar button and the dock checkbox on the same state.
 
-        lay.addWidget(QLabel("<b>Select Active HUD Measurements:</b>"))
-        grid = QGridLayout()
-        all_items = [
-            "Period", "Freq.", "RiseTime", "FallTime", "Delay", "+Duty", "-Duty", "+Width", "-Width", "BurstW.", "ROV", "FOV",
-            "Phase", "PK-PK", "Amp.", "High", "Low", "Max", "Min", "RMS", "CRMS", "Mean", "CMean"
-        ]
-        chks = {}
-        cur = set(getattr(self.view, "enabled_metrics", []))
-        for idx, name in enumerate(all_items):
-            cb = QCheckBox(name)
-            cb.setChecked(name in cur)
-            grid.addWidget(cb, idx // 6, idx % 6)
-            chks[name] = cb
-        lay.addLayout(grid)
+        Both controls call this. Signals are blocked while the pair is written,
+        so the two toggled handlers cannot re-enter.
+        """
+        enabled = bool(enabled)
+        box = self.ch_en[index]
+        btn = self.ch_tb[index] if getattr(self, "ch_tb", None) else None
+        changed = box.isChecked() != enabled or (btn is not None and btn.isChecked() != enabled)
+        box.blockSignals(True)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(enabled)
+        box.setChecked(enabled)
+        box.blockSignals(False)
+        if btn is not None:
+            btn.blockSignals(False)
+            self._paint_channel_button(index)
+        if notify and changed:
+            self.push_settings()
+            self._redisplay()
 
-        lay.addWidget(QLabel("<b>View Toggles:</b>"))
-        v_row = QHBoxLayout()
-        grid_chk = QCheckBox("Show Grid Lines")
-        grid_chk.setChecked(True)
-        grid_chk.toggled.connect(lambda on: self.view.showGrid(x=on, y=on, alpha=0.25))
-        v_row.addWidget(grid_chk)
-        lay.addLayout(v_row)
+    def _paint_channel_button(self, index):
+        name = f"CH{index + 1}"
+        color = CH_COLORS[name]
+        btn = self.ch_tb[index]
+        if btn.isChecked():
+            btn.setStyleSheet(
+                "QPushButton {"
+                f"background: {color}; color: #121417; font-weight: bold;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                "}"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton {"
+                f"background: #0D1117; color: {color}; font-weight: bold;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                "}"
+                "QPushButton:hover { background: #21262D; }"
+            )
 
-        btn_row = QHBoxLayout()
-        all_btn = QPushButton("Select All")
-        none_btn = QPushButton("Clear All (Hide HUD)")
-        def_btn = QPushButton("Automotive Default")
-        close_btn = QPushButton("Apply & Close")
-        close_btn.setStyleSheet("background: #238636; color: white; font-weight: bold;")
+    def _set_combo(self, combo, text):
+        combo.blockSignals(True)
+        index = combo.findText(text)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+        combo.blockSignals(False)
 
-        all_btn.clicked.connect(lambda: [c.setChecked(True) for c in chks.values()])
-        none_btn.clicked.connect(lambda: [c.setChecked(False) for c in chks.values()])
-        def _set_def():
-            defs = {"Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"}
-            for k, c in chks.items():
-                c.setChecked(k in defs)
-        def_btn.clicked.connect(_set_def)
+    def _update_badge(self, stats):
+        verify = next((val for val in stats.values() if isinstance(val, dict) and "verdict" in val), None)
+        pf = self._active_test.pass_fail if self._active_test else None
+        if pf is None and verify is None:
+            if self.view._ref_data is not None:
+                self._paint_badge("REF", "Reference loaded — choose CH1 vs REF to score it")
+            else:
+                self._paint_badge("—", "No reference")
+            return
+        ok = True
+        detail = []
+        if verify is not None:
+            ok = verify["verdict"] == "PASS"
+            detail.append(f"match {verify['duty']:.1f}%")
+        if pf is not None and pf.min_match_pct is not None:
+            match = verify["duty"] if verify else -1
+            if match < pf.min_match_pct:
+                ok = False
+            detail.append(f"need ≥ {pf.min_match_pct:.0f}%")
+        ch = stats.get(pf.channel) if pf else None
+        if pf and any(getattr(pf, key) is not None for key in ("vpp_min", "vpp_max", "freq_min", "freq_max")):
+            if not isinstance(ch, dict):
+                ok = False
+            else:
+                vpp = ch.get("vpp")
+                freq = ch.get("freq") or 0.0
+                if pf.vpp_min is not None and (vpp is None or vpp < pf.vpp_min):
+                    ok = False
+                if pf.vpp_max is not None and (vpp is None or vpp > pf.vpp_max):
+                    ok = False
+                if pf.freq_min is not None and freq < pf.freq_min:
+                    ok = False
+                if pf.freq_max is not None and freq > pf.freq_max:
+                    ok = False
+                if isinstance(vpp, float):
+                    detail.append(f"{pf.channel} {vpp:.2f} Vpp @ {freq:.0f} Hz")
+        self._paint_badge("PASS" if ok else "FAIL", " | ".join(detail) or "Checked")
 
-        def _apply():
-            self.view.enabled_metrics = [k for k in all_items if chks[k].isChecked()]
-            if getattr(self, "_last_traces", None):
-                self.on_frame(self._last_traces, self._last_rate, from_pan=True)
-            dlg.accept()
-
-        close_btn.clicked.connect(_apply)
-        btn_row.addWidget(all_btn); btn_row.addWidget(none_btn); btn_row.addWidget(def_btn); btn_row.addWidget(close_btn)
-        lay.addLayout(btn_row)
-        dlg.exec()
-
-    def save_png(self):
-        path = os.path.join(os.path.expanduser("~/micsig2004-driver-gemini/captures"), f"scope_{int(time.time())}.png")
-        self.grab().save(path); self.status_lbl.setText(f"Saved: {os.path.basename(path)}")
+    def _paint_badge(self, word, detail=""):
+        colors = {"PASS": "#00E676", "FAIL": "#FF5252", "REF": "#58A6FF", "—": "#8B949E"}
+        self.badge_word.setText(word)
+        self.badge_word.setStyleSheet(
+            f"color: {colors.get(word, '#E6EDF3')}; font-size: 22px; font-weight: bold; background: transparent;"
+        )
+        if detail:
+            self.badge_detail.setText(detail)
 
     def closeEvent(self, event):
-        self.stop_acq(); self.usb_worker.wait(1500); self.sim_worker.wait(1500); event.accept()
+        self._save_layout()
+        self.stop_acq()
+        self._wait_workers(1500)
+        event.accept()
+
+
+def main():
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyle("Fusion")
+    win = OscilloscopeWindow()
+    win.show()
+    sys.exit(app.exec())
+
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    win = OscilloscopeWindow(); win.show(); sys.exit(app.exec())
+    main()

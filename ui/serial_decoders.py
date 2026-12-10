@@ -45,7 +45,7 @@ def _sample_uart_byte(high, start_idx, bit_samples):
         val |= (bit << i)
     return val
 
-def decode_lin_trace(t, y):
+def decode_lin_trace(t, y, baud=None):
     if len(y) < 128 or len(t) < 2:
         return []
     dt = float(t[1] - t[0])
@@ -80,7 +80,10 @@ def decode_lin_trace(t, y):
                     if len(edges) >= 8:
                         bit_samples = float(edges[7]) / 8.0
                         baud_est = 1.0 / (bit_samples * dt)
-                        baud = min([19200, 10400, 9600], key=lambda b: abs(b - baud_est))
+                        if baud:
+                            baud = int(baud)
+                        else:
+                            baud = min([19200, 10400, 9600], key=lambda b: abs(b - baud_est))
                         bit_samples = (1.0 / baud) / dt
                         sync_val = _sample_uart_byte(high, sync_start, bit_samples)
                         if sync_val == 0x55:
@@ -124,7 +127,7 @@ def decode_lin_trace(t, y):
         idx += 1
     return frames
 
-def decode_uart_trace(t, y):
+def decode_uart_trace(t, y, baud=None):
     if len(y) < 64 or len(t) < 2:
         return []
     dt = float(t[1] - t[0])
@@ -144,7 +147,10 @@ def decode_uart_trace(t, y):
         return []
     bit_t_est = float(np.percentile(valid_runs, 15))
     bauds = [115200, 57600, 38400, 19200, 9600]
-    baud = min(bauds, key=lambda b: abs((1.0 / b) - bit_t_est))
+    if baud:
+        baud = int(baud)
+    else:
+        baud = min(bauds, key=lambda b: abs((1.0 / b) - bit_t_est))
     bit_samples = (1.0 / baud) / dt
 
     bytes_out = []

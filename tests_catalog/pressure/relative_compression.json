@@ -1,0 +1,28 @@
+{
+  "id": "relative-compression-600a",
+  "category": "Pressure",
+  "subcategory": "Relative Compression",
+  "title": "Relative Compression (600A Cranking)",
+  "channels": [
+    {"enabled": true, "vdiv": "1V", "coupling": "AC", "probe": "600A Clamp (1mV/A)", "label": "Starter current"},
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "x1 (1:1)", "label": "Sync"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""}
+  ],
+  "timebase": "20 ms/div",
+  "trigger": {"source": "CH2", "slope": "r", "level": 2.0, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "Off",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "Max", "Min", "RMS", "Period", "Mean"],
+  "panels": ["Channels & Probes", "Measurements", "Test Guide / Hookup"],
+  "reference": null,
+  "sim_signal": "rel_comp",
+  "guide": {
+    "purpose": "Compare cylinder compression while cranking by watching starter-current peaks. Disable fuel so the engine does not start.",
+    "hookup": "CH1: 600 A clamp around the battery negative or the starter cable. CH2: a sync source such as an ignition or injector trigger so each peak can be tied to a cylinder.",
+    "accessories": "600 A (1 mV/A) clamp, zeroed with the jaw closed and no current. Keep the jaw away from the other battery cable.",
+    "waveform_notes": "Each compression stroke raises starter current. Peaks should be even. A sync pulse marks cylinder order so a low peak can be named.",
+    "diagnosis": "One peak clearly lower than the others is low mechanical compression on that cylinder. Even but very high current suggests a dragging starter or thick oil, not a single-cylinder fault."
+  }
+}

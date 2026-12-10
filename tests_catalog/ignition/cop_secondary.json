@@ -1,0 +1,28 @@
+{
+  "id": "cop-secondary-ignition",
+  "category": "Ignition",
+  "subcategory": "Coil",
+  "title": "COP Secondary Ignition",
+  "channels": [
+    {"enabled": true, "vdiv": "5V", "coupling": "DC", "probe": "x10 (10:1)", "label": "Secondary"},
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "20A Clamp (100mV/A)", "label": "Primary current"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""}
+  ],
+  "timebase": "1 ms/div",
+  "trigger": {"source": "CH1", "slope": "r", "level": 4.0, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "Off",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "Max", "+Width", "Freq.", "Period", "RiseTime"],
+  "panels": ["Channels & Probes", "Test Guide / Hookup", "Reference / Auto-Verify"],
+  "reference": "references/auto_cop_ignition_primary_known_good.npz",
+  "sim_signal": "ignition",
+  "guide": {
+    "purpose": "View the firing spike, spark burn, and coil ring-out, and compare a primary capture against the known-good COP primary reference.",
+    "hookup": "CH1: capacitive or 10X secondary probe on the coil output. CH2: 20 A clamp around the coil power feed, arrow toward the coil. Ground the voltage probe at the engine block.",
+    "accessories": "Secondary ignition probe or 10X attenuating probe, and a low-current clamp. Keep the clamp jaw closed.",
+    "waveform_notes": "Look for a firing spike, a burn line near 1.5 ms, then a decaying ring. The linked reference is a primary waveform: about 3 ms dwell, a ~315 V kick, and a 1.4 ms burn. Drag-and-drop auto-setup selects 5 V/div and a 10X probe so that kick fits.",
+    "diagnosis": "Low firing spike or a short burn points to a wide gap, lean mixture, or weak coil. No ring-out after burn suggests a shorted secondary. Compare CH1 with the reference using Math, CH1 vs REF."
+  }
+}
