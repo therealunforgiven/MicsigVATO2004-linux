@@ -68,16 +68,9 @@ static const uint64_t samplerates[] = {
 static int vdiv_find(GVariant *data)
 {
 	uint64_t p, q;
-	unsigned i;
 
 	g_variant_get(data, "(tt)", &p, &q);
-	for (i = 0; i < vto_vdiv_count(); i++) {
-		const struct vto_vdiv_info *d = vto_vdiv_get(i);
-
-		if (d && d->num == p && d->den == q)
-			return (int)i;
-	}
-	return -1;
+	return vto_vdiv_find(p, q);
 }
 
 static int timebase_find(GVariant *data)

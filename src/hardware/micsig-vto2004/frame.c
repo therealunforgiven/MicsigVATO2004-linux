@@ -131,7 +131,13 @@ static const struct vto_vdiv_info vto_vdivs[VTO_VDIV_COUNT] = {
 	{ 1, 1, 0x00, 1, 0x80 },
 	{ 2, 1, 0x04, 1, 0x80 },
 	{ 5, 1, 0x0c, 3, 0x80 },
-	{ 10, 1, 0x0c, 1, 0x80 },
+	/*
+	 * 10 V keeps the 5 V gain bits. Nibble 1 is the low nibble of the
+	 * LS08D1500 byte 0x81. On FX2 0x0105 that nibble, with the high-group
+	 * gain, wedged the FPGA until the cable was reseated. Nibble 3 is
+	 * the captured 5 V partner and is the value this driver sends.
+	 */
+	{ 10, 1, 0x0c, 3, 0x80 },
 };
 
 /*
@@ -178,6 +184,20 @@ SR_PRIV double vto_vdiv_volts(int vdiv_idx)
 	if (!d || !d->den)
 		return 1.0;
 	return (double)d->num / (double)d->den;
+}
+
+SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den)
+{
+	unsigned i;
+
+	if (!den)
+		return -1;
+	for (i = 0; i < VTO_VDIV_COUNT; i++) {
+		if (vto_vdivs[i].den &&
+				num * vto_vdivs[i].den == den * vto_vdivs[i].num)
+			return (int)i;
+	}
+	return -1;
 }
 
 SR_PRIV int vto_vdiv_relay_group(int vdiv_idx)
@@ -292,6 +312,79 @@ SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx)
 	return 0;
 }
 
+/* 1 V capture: high half 0x0917, EEPROM gain, low half is the CH1 trim. */
+static const double vto_r12_ref_gain = 2.2683544158935547;
+static const uint32_t vto_r12_ref_hi = 0x0917u;
+static const uint32_t vto_r12_ch1_lo = 0x91ccu;
+
+SR_PRIV uint32_t vto_ch1_r12_word(int vdiv_idx, float gain, int have_gain)
+{
+	uint32_t known;
+	double hi;
+
+	known = vto_ch1_r12_word0(vdiv_idx);
+	if (known)
+		return known;
+	if (!have_gain || !(gain > 0.5f) || !(gain < 8.0f))
+		return 0;
+	hi = (double)vto_r12_ref_hi * (double)gain / vto_r12_ref_gain + 0.5;
+	if (hi < 1.0)
+		hi = 1.0;
+	if (hi > 65535.0)
+		hi = 65535.0;
+	return ((uint32_t)hi << 16) | vto_r12_ch1_lo;
+}
+
+SR_PRIV int vto_r164_in_range(uint16_t code)
+{
+	/* Captured centre-screen codes are 0x68a1..0x7b34. */
+	return code >= 0x4000 && code <= 0xc000;
+}
+
+SR_PRIV unsigned vto_depth_commit_steps(uint32_t depth, uint32_t r7,
+		struct vto_reg_step *steps, unsigned cap)
+{
+	uint32_t div, r11;
+
+	if (!steps || cap < 6 || !depth)
+		return 0;
+	div = r7 ? r7 : 1u;
+	r11 = vto_r11_for_depth(depth);
+	steps[0].reg = 3;
+	steps[0].nwords = 1;
+	steps[0].w[0] = depth;
+	steps[0].w[1] = 0;
+	steps[0].w[2] = 0;
+	steps[1].reg = 10;
+	steps[1].nwords = 1;
+	steps[1].w[0] = 0;
+	steps[1].w[1] = 0;
+	steps[1].w[2] = 0;
+	steps[2].reg = 4;
+	steps[2].nwords = 3;
+	steps[2].w[0] = depth / 2u;
+	steps[2].w[1] = depth / 2u;
+	steps[2].w[2] = 0;
+	steps[3].reg = 16;
+	steps[3].nwords = 3;
+	steps[3].w[0] = 0;
+	steps[3].w[1] = 0;
+	steps[3].w[2] = 0;
+	steps[4].reg = 11;
+	steps[4].nwords = 1;
+	steps[4].w[0] = r11;
+	steps[4].w[1] = 0;
+	steps[4].w[2] = 0;
+	/* R7 last. The init replay writes it after R3/R10/R4, and a new
+	 * depth is ignored while R7 keeps the value it had at 500k. */
+	steps[5].reg = 7;
+	steps[5].nwords = 2;
+	steps[5].w[0] = div;
+	steps[5].w[1] = div;
+	steps[5].w[2] = 0;
+	return 6;
+}
+
 SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth)
 {
 	/*
@@ -307,8 +400,24 @@ SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth)
 SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 		uint32_t wave_len)
 {
+	uint64_t rate;
+	uint32_t expect;
+
 	if (!acq_hz || !depth || !wave_len)
 		return 0;
+	/*
+	 * A committed depth decimates to depth/5 samples. The 0x0105 unit
+	 * kept wave_len at 100000 for the short depths, and
+	 * acq * 100000 / depth then reported 500 MHz, 1 GHz and 10 GHz.
+	 * Never report a rate above the acquisition clock in that case.
+	 */
+	expect = depth / 5u;
+	if (!expect || wave_len > expect) {
+		if (wave_len >= depth)
+			return acq_hz;
+		rate = acq_hz * (uint64_t)wave_len / (uint64_t)depth;
+		return rate > acq_hz ? acq_hz : rate;
+	}
 	return acq_hz * (uint64_t)wave_len / (uint64_t)depth;
 }
 
@@ -551,4 +660,123 @@ SR_PRIV float vto_cal_gain(const struct vto_cal *cal, int ch, int vdiv_idx,
 	if (ok)
 		*ok = 1;
 	return cal->ch[ch][range].gain;
+}
+
+static int cal_block_ready(const struct vto_cal *cal)
+{
+	int ch, range, n;
+
+	if (!cal || cal->source == VTO_CAL_NONE)
+		return 0;
+	n = 0;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		for (range = 0; range < VTO_CAL_RANGES; range++) {
+			if (cal->ch[ch][range].valid)
+				n++;
+		}
+	}
+	return n == VTO_CHANNELS * VTO_CAL_RANGES;
+}
+
+static int coef_near(float a, float b)
+{
+	float d;
+
+	d = a - b;
+	if (d < 0.0f)
+		d = -d;
+	return d < 0.02f;
+}
+
+static int zero_near(float a, float b)
+{
+	float d;
+
+	d = a - b;
+	if (d < 0.0f)
+		d = -d;
+	return d < 1.0f;
+}
+
+/* Most common coef, and how many cells share it (within coef_near). */
+static void coef_mode(const struct vto_cal *cal, float *mode, int *count)
+{
+	int ch, range, ch2, range2, best;
+	float best_c;
+
+	best = 0;
+	best_c = 0.0f;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		for (range = 0; range < VTO_CAL_RANGES; range++) {
+			float c = cal->ch[ch][range].coef;
+			int n = 0;
+
+			for (ch2 = 0; ch2 < VTO_CHANNELS; ch2++) {
+				for (range2 = 0; range2 < VTO_CAL_RANGES; range2++) {
+					if (coef_near(cal->ch[ch2][range2].coef, c))
+						n++;
+				}
+			}
+			if (n > best) {
+				best = n;
+				best_c = c;
+			}
+		}
+	}
+	*mode = best_c;
+	*count = best;
+}
+
+SR_PRIV void vto_cal_merge(struct vto_cal *dst, const struct vto_cal *factory,
+		const struct vto_cal *user)
+{
+	struct vto_cal out;
+	float mode;
+	int mode_n, ch, range, used_user;
+	int f_ok, u_ok;
+
+	if (!dst)
+		return;
+	f_ok = cal_block_ready(factory);
+	u_ok = cal_block_ready(user);
+	if (!f_ok && !u_ok)
+		return;
+	if (f_ok && !u_ok) {
+		*dst = *factory;
+		return;
+	}
+	if (!f_ok && u_ok) {
+		*dst = *user;
+		return;
+	}
+	coef_mode(user, &mode, &mode_n);
+	out = *factory;
+	used_user = 0;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		for (range = 0; range < VTO_CAL_RANGES; range++) {
+			const struct vto_cal_point *u = &user->ch[ch][range];
+			const struct vto_cal_point *f = &factory->ch[ch][range];
+			int filler;
+			float gd;
+
+			/*
+			 * Eight or more identical coefs is the filler a
+			 * CRC-valid user block uses on ranges nobody
+			 * calibrated. Those cells keep the factory coef.
+			 */
+			filler = mode_n >= 8 && coef_near(u->coef, mode);
+			if (filler && (!coef_near(f->coef, mode) ||
+					!zero_near(f->zero, u->zero)))
+				continue;
+			gd = u->gain - f->gain;
+			if (gd < 0.0f)
+				gd = -gd;
+			if (!coef_near(u->coef, f->coef) || !zero_near(u->zero, f->zero) ||
+					gd >= 0.001f)
+				used_user++;
+			out.ch[ch][range] = *u;
+		}
+	}
+	out.source = used_user ? VTO_CAL_USER : factory->source;
+	*dst = out;
 }

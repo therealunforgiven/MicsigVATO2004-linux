@@ -511,8 +511,8 @@ static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
 {
 	uint8_t info[64];
 	uint8_t *block;
-	struct vto_cal parsed;
-	int n;
+	struct vto_cal parsed, factory, user;
+	int n, got_factory, got_user;
 
 	n = ctrl_in(hdl, 0xb5, 0x0000, 0x56b0, info, sizeof(info));
 	if (n > 0) {
@@ -534,10 +534,15 @@ static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
 	block = g_malloc(VTO_CAL_BYTES);
 	if (!block)
 		return;
+	got_factory = 0;
+	got_user = 0;
+	vto_cal_init_defaults(&factory);
+	vto_cal_init_defaults(&user);
 	if (read_cal_block(hdl, VTO_EEPROM_FACTORY, block) == SR_OK &&
 			vto_cal_parse(&parsed, block, VTO_CAL_BYTES,
 				VTO_CAL_FACTORY)) {
-		devc->cal = parsed;
+		factory = parsed;
+		got_factory = 1;
 		sr_info("Factory calibration EEPROM accepted.");
 	} else {
 		sr_warn("Factory calibration EEPROM is absent or not a "
@@ -546,13 +551,24 @@ static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
 	if (read_cal_block(hdl, VTO_EEPROM_USER, block) == SR_OK &&
 			vto_cal_parse(&parsed, block, VTO_CAL_BYTES,
 				VTO_CAL_USER)) {
-		devc->cal = parsed;
+		user = parsed;
+		got_user = 1;
 		sr_info("User calibration EEPROM accepted.");
 	} else {
 		sr_warn("User calibration EEPROM is absent or not a "
 			"valid block.");
 	}
 	g_free(block);
+	if (!got_factory && !got_user)
+		return;
+	vto_cal_merge(&devc->cal, got_factory ? &factory : NULL,
+			got_user ? &user : NULL);
+	if (devc->cal.source == VTO_CAL_FACTORY)
+		sr_info("Calibration in use: factory. A flat user block "
+			"does not replace per-range factory coefs.");
+	else if (devc->cal.source == VTO_CAL_USER)
+		sr_info("Calibration in use: user cells that have their "
+			"own coef; filler cells keep factory.");
 }
 
 static void release_usb(struct sr_dev_inst *sdi, int claimed)
@@ -784,14 +800,24 @@ static int prog_ch1_offset(const struct sr_dev_inst *sdi)
 	uint32_t r164[2], r12[4];
 	uint16_t dac;
 	uint32_t word0;
-	int ok, ret;
+	float gain;
+	int ok, gain_ok, ret;
 
 	devc = sdi->priv;
 	if (devc->want[0].vdiv_idx == devc->prog[0].vdiv_idx)
 		return SR_OK;
 	dac = vto_cal_r164(&devc->cal, 0, devc->want[0].vdiv_idx, &ok);
-	if (!ok) {
-		sr_warn("No offset DAC for this V/div. Leaving R164 as set.");
+	gain = vto_cal_gain(&devc->cal, 0, devc->want[0].vdiv_idx, &gain_ok);
+	word0 = vto_ch1_r12_word(devc->want[0].vdiv_idx, gain, gain_ok);
+	/*
+	 * R164 and R12 are one pair. Writing the 200 mV EEPROM code while
+	 * R12 stayed at the 1 V word moved the trace by about 3.6 divisions
+	 * (samples near -200) even though the pixel span scaled with the
+	 * attenuator. Ranges without both a plausible DAC code and an R12
+	 * word keep the last pair.
+	 */
+	if (!ok || !word0 || !vto_r164_in_range(dac)) {
+		sr_warn("No offset/gain pair for this V/div. Leaving R164 and R12.");
 		return SR_OK;
 	}
 	/* Word 0 and the low half of word 1 are the captured CH1 packing. */
@@ -800,14 +826,6 @@ static int prog_ch1_offset(const struct sr_dev_inst *sdi)
 	ret = send_fpga(sdi, 164, r164, 2);
 	if (ret != SR_OK)
 		return ret;
-	/*
-	 * R12 word 0 is confirmed only for 1 V / 2 V / 5 V. Other ranges
-	 * keep the last verified word; their gain factor is still parsed
-	 * from EEPROM for the record.
-	 */
-	word0 = vto_ch1_r12_word0(devc->want[0].vdiv_idx);
-	if (!word0)
-		return SR_OK;
 	r12[0] = word0;
 	r12[1] = 0x09140940u;
 	r12[2] = 0x090c184du;
@@ -835,49 +853,56 @@ static int prog_r0(const struct sr_dev_inst *sdi)
 }
 
 
-static int prog_timebase(const struct sr_dev_inst *sdi)
-{
-	struct dev_context *devc = sdi->priv;
-	const struct vto_tb_step *step;
-	uint32_t div, r7[2];
-
-	step = vto_timebase_get((unsigned)devc->tb_idx);
-	div = step ? step->r7 : 1u;
-	if (div == devc->r7_div_prog)
-		return SR_OK;
-	r7[0] = div;
-	r7[1] = div;
-	if (send_fpga(sdi, 7, r7, 2) != SR_OK)
-		return SR_ERR_IO;
-	devc->r7_div_prog = div;
-	sr_info("Timebase divider R7 = {%u, %u} (effective sample clock %llu Hz).",
-		div, div, (unsigned long long)(VTO_ACQ_HZ / div));
-	return SR_OK;
-}
-
-static int prog_depth(const struct sr_dev_inst *sdi)
+/*
+ * Depth is committed only when R7 is written after R3/R10/R4/R16/R11.
+ * The 465-command init leaves depth 500k and R7 = {1, 1}. Fast timebases
+ * keep that divider and shorten the depth; skipping R7 left wave_len at
+ * 100000. Register 1 is not part of this sequence.
+ */
+static int prog_acquisition(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	uint32_t r3, r4[3], r11;
-	uint32_t depth;
-	int ret;
+	const struct vto_tb_step *step;
+	struct vto_reg_step steps[6];
+	unsigned nsteps, i;
+	uint32_t div;
+	int depth_changed;
 
 	devc = sdi->priv;
-	if (devc->depth_want == devc->depth_prog)
+	step = vto_timebase_get((unsigned)devc->tb_idx);
+	div = step ? step->r7 : 1u;
+	depth_changed = devc->depth_want != devc->depth_prog;
+	if (!depth_changed && div == devc->r7_div_prog)
 		return SR_OK;
-	depth = (uint32_t)devc->depth_want;
-	r3 = depth;
-	r4[0] = depth / 2u;
-	r4[1] = depth / 2u;
-	r4[2] = 0;
-	r11 = vto_r11_for_depth(depth);
-	ret = send_fpga(sdi, 3, &r3, 1);
-	if (ret != SR_OK)
-		return ret;
-	ret = send_fpga(sdi, 4, r4, 3);
-	if (ret != SR_OK)
-		return ret;
-	return send_fpga(sdi, 11, &r11, 1);
+	if (depth_changed) {
+		nsteps = vto_depth_commit_steps((uint32_t)devc->depth_want,
+				div, steps, 6);
+		if (nsteps != 6)
+			return SR_ERR_ARG;
+		for (i = 0; i < nsteps; i++) {
+			if (steps[i].reg == 1)
+				return SR_ERR_ARG;
+			if (send_fpga(sdi, steps[i].reg, steps[i].w,
+					steps[i].nwords) != SR_OK)
+				return SR_ERR_IO;
+		}
+		sr_info("Depth commit R3=%u R10=0 R4=%u R16=0 R11=%u, "
+			"then R7={%u,%u}.",
+			steps[0].w[0], steps[2].w[0], steps[4].w[0],
+			div, div);
+	} else {
+		uint32_t r7[2];
+
+		r7[0] = div;
+		r7[1] = div;
+		if (send_fpga(sdi, 7, r7, 2) != SR_OK)
+			return SR_ERR_IO;
+		sr_info("Timebase divider R7 = {%u, %u} "
+			"(effective sample clock %llu Hz).",
+			div, div, (unsigned long long)(VTO_ACQ_HZ / div));
+	}
+	devc->r7_div_prog = div;
+	return SR_OK;
 }
 
 static int prog_trigger(const struct sr_dev_inst *sdi)
@@ -938,10 +963,7 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 	int ch, ret;
 
 	devc = sdi->priv;
-	ret = prog_timebase(sdi);
-	if (ret != SR_OK)
-		return ret;
-	ret = prog_depth(sdi);
+	ret = prog_acquisition(sdi);
 	if (ret != SR_OK)
 		return ret;
 	ret = prog_ch1_offset(sdi);

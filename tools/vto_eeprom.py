@@ -59,6 +59,85 @@ def r164_code(zero, coef, position=YPOS_CENTER):
     return int(round(zero + coef * position)) & 0xFFFF
 
 
+# 1 V capture: R12 high half, its EEPROM gain, and the CH1 low-half trim.
+R12_REF_HI = 0x0917
+R12_REF_GAIN = 2.2683544158935547
+R12_CH1_LO = 0x91CC
+# Captured CH1 words. These win over the gain-ratio packing.
+R12_CAPTURED = {
+    "1 V": 0x091791CC,
+    "2 V": 0x090B913B,
+    "5 V": 0x09079125,
+}
+
+
+def ch1_r12_word(range_name, gain=None):
+    """CH1 R12 word 0. None when this range has no captured word and no gain."""
+    captured = R12_CAPTURED.get(range_name)
+    if captured:
+        return captured
+    if gain is None or not 0.5 < gain < 8.0:
+        return None
+    hi = int(R12_REF_HI * float(gain) / R12_REF_GAIN + 0.5)
+    if hi < 1:
+        hi = 1
+    if hi > 65535:
+        hi = 65535
+    return (hi << 16) | R12_CH1_LO
+
+
+def _coef_near(a, b):
+    return abs(a - b) < 0.02
+
+
+def _zero_near(a, b):
+    return abs(a - b) < 1.0
+
+
+def merge_cal(factory, user):
+    """Prefer per-range user coefs. A repeated filler coef keeps factory.
+
+    factory and user are parse_cal() results, or None. Returns a new dict
+    or None when both are missing. The active source is "factory" when no
+    user cell actually changes a value.
+    """
+    if not factory and not user:
+        return None
+    if factory and not user:
+        return factory
+    if user and not factory:
+        return user
+    counts = {}
+    for rows in user["channels"]:
+        for row in rows:
+            key = round(row["coef"], 2)
+            counts[key] = counts.get(key, 0) + 1
+    mode = max(counts, key=counts.get)
+    mode_n = counts[mode]
+    channels = []
+    changed = False
+    for ch in range(CHANNELS):
+        rows = []
+        for rng in range(RANGES):
+            u = user["channels"][ch][rng]
+            f = factory["channels"][ch][rng]
+            filler = mode_n >= 8 and _coef_near(u["coef"], mode)
+            if filler and (not _coef_near(f["coef"], mode) or
+                           not _zero_near(f["zero"], u["zero"])):
+                rows.append(dict(f))
+                continue
+            if (not _coef_near(u["coef"], f["coef"]) or
+                    not _zero_near(u["zero"], f["zero"]) or
+                    abs(u["gain"] - f["gain"]) >= 0.001):
+                changed = True
+            rows.append(dict(u))
+        channels.append(rows)
+    out = dict(factory)
+    out["channels"] = channels
+    out["source"] = "user" if changed else factory.get("source", "factory")
+    return out
+
+
 def parse_cal(buf):
     """Return a dict, or None when the block is absent or not this layout."""
     if buf is None or len(buf) < CAL_BYTES:

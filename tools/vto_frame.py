@@ -75,6 +75,25 @@ def sample_to_volts(sample, vdiv, probe, px_per_div=PX_PER_DIV):
     return sample * float(vdiv) * float(probe) / float(px_per_div)
 
 
+def delivered_hz(acq_hz, depth, wave_len):
+    """Samples/s reported for one frame.
+
+    A committed depth decimates to depth/5 samples. If the FPGA ignored a
+    shorter depth and left wave_len longer than that, the rate is capped at
+    the acquisition clock. 1 µs at depth 2500 with wave_len 100000 used to
+    report 10 GHz.
+    """
+    if not acq_hz or not depth or not wave_len:
+        return 0
+    expect = depth // 5
+    if not expect or wave_len > expect:
+        if wave_len >= depth:
+            return acq_hz
+        rate = acq_hz * wave_len // depth
+        return acq_hz if rate > acq_hz else rate
+    return acq_hz * wave_len // depth
+
+
 def flags_for_channels(n_ch, wave_valid=True, bitmap_valid=False):
     flags = 0
     if bitmap_valid:
