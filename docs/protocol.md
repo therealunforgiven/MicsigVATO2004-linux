@@ -227,42 +227,38 @@ On the older ADC (FX2 `0x0105`, the unit this driver supports) each channel byte
 
 `relay_bits | DC (0x20) | off (0x02) | gain_bits`
 
-The idle value always has **both** relay bits set (`0xC0`). The relay-selected byte
-below is the single group bit ORed with the gain bits; that is what the app pulses.
-ADC register `0x2A` (42) is one nibble per channel, CH1 in the low nibble.
+The idle value always has **both** relay bits set (`0xC0`). The pulse on the wire
+is the group bit alone (`0x40` or `0x80`), with no gain and no coupling. ADC
+register `0x2A` (42) is one nibble per channel, CH1 in the low nibble.
 
 | V/div | Group | Gain | Relay pulse | Idle byte, DC, on | ADC `0x2A` nibble |
 |---|---|---|---|---|---|
 | 5 mV | low `0x40` | `0x00` | `0x40` | `0xE0` | 5 |
 | 10 mV | low | `0x00` | `0x40` | `0xE0` | 3 |
 | 20 mV | low | `0x00` | `0x40` | `0xE0` | 1 |
-| 50 mV | low | `0x08` | `0x48` | `0xE8` | 1 |
-| 100 mV | low | `0x0C` | `0x4C` | `0xEC` | 3 |
-| 200 mV | low | `0x0C` | `0x4C` | `0xEC` | 1 |
+| 50 mV | low | `0x08` | `0x40` | `0xE8` | 1 |
+| 100 mV | low | `0x0C` | `0x40` | `0xEC` | 3 |
+| 200 mV | low | `0x0C` | `0x40` | `0xEC` | 1 |
 | 500 mV | high `0x80` | `0x00` | `0x80` | `0xE0` | 3 |
 | 1 V | high | `0x00` | `0x80` | `0xE0` | 1 |
-| 2 V | high | `0x04` | `0x84` | `0xE4` | 1 |
-| 5 V | high | `0x0C` | `0x8C` | `0xEC` | 3 |
-| 10 V | high | `0x0C` | `0x8C` | `0xEC` | 3 |
+| 2 V | high | `0x04` | `0x80` | `0xE4` | 1 |
+| 5 V | high | `0x0C` | `0x80` | `0xEC` | 3 |
+| 10 V | high | `0x0C` | `0x80` | `0xEC` | 1 |
 
 1 V, 2 V and 5 V are the steps checked on hardware (`0xE0` / `0xE4` / `0xEC`, ADC
-nibble 1 / 1 / 3). The datasheet starts at 5 mV/div, so 0.5–2 mV stay out of the
-driver list. Sub-5 mV shift bytes in the old app table are the low-group `0x40`
-pulse with gain `0x00`.
+nibble 1 / 1 / 3). The Dec 2026 capture (section 19) confirms the same bytes for
+10 mV through 2 V, including 50 mV `0xE8` / nibble 1, 100 mV `0xEC` / nibble 3,
+200 mV `0xEC` / nibble 1 and 500 mV `0xE0` / nibble 3. The datasheet starts at
+5 mV/div, so 0.5–2 mV stay out of the driver list. Sub-5 mV shift bytes in the
+old app table are the low-group `0x40` pulse with gain `0x00`.
 
-10 V/div on FX2 `0x0105` does **not** use ADC nibble 1. That nibble is the low
-nibble of the LS08D1500 shift byte `0x81`, and it is the wrong value for this
-older ADC. 10 V has the same gain bits as 5 V (`0x0C`, idle byte `0xEC`). The
-only captured high-group partner for those bits is nibble 3 (`0x3333` when the
-other channels are also nibble 3). Writing nibble 1 with that high-group gain
-wedged the FPGA on the live unit: `sigrok-cli -c vdiv=10v` returned no frames,
-and every later capture, including plain 1 V/div, received a single settle
-frame and then timed out until the USB cable was unplugged. The shift byte
-itself is the same `0xEC` already proven at 5 V, and there is no relay pulse
-(10 V and 5 V are both the high group). The driver therefore sends nibble 3.
-The analogue gain of that encoding matches 5 V/div, so a 10 V/div trace is
-about twice as tall as a true 10 V range until a capture shows a safe nibble
-that is actually 10 V.
+Each relay group repeats five steps: `0xE0`/3, `0xE0`/1, a gain bit with nibble 1,
+`0xEC`/3, `0xEC`/1. 10 V is the last high-group step, so it mirrors 200 mV:
+shift `0xEC`, ADC nibble 1. An earlier 10 V trial wrote that nibble with no
+R240 `0x220c` / `0x220a` bracket and the FPGA stopped returning frames until the
+cable was reseated. The same nibble is what the official app sends at 20 mV,
+200 mV and 1 V, inside that bracket (section 19). 10 V itself was not one of
+those eight steps. The shift byte stays `0xEC`, which is not the LS08 byte `0x81`.
 
 LS08D1500 (FX2 low byte ≥ 6), byte as sent by that app, not used by this driver:
 
@@ -274,13 +270,26 @@ LS08D1500 (FX2 low byte ≥ 6), byte as sent by that app, not used by this drive
 and 5 V (`0x90`).
 
 When a channel moves between the low group (5–200 mV) and the high group
-(500 mV–10 V), the app sends the relay-only bits (`0x40` or `0x80`), waits about
-2.4 ms, then sends the idle byte with both relay bits set (`0xC0` plus gain,
-coupling and enable). A change that stays inside one group does not pulse. The
-1 V → 2 V → 5 V capture is entirely inside the high group, which is why those
-steps sent no pulse. The mask the app checks is `0xC0C0C0C0` on the older ADC
-and `0xD1D1D1D1` on LS08D1500. After the shift register it updates ADC register
-`0x2A`.
+(500 mV–10 V), the app sends relay-only bits (`0x40` or `0x80` in every channel
+byte, no gain and no coupling), waits 3 ms, then sends the idle byte with both
+relay bits set (`0xC0` plus gain, coupling and enable). A CH1 low-to-high pulse
+with the other channels still in the low group is `80 40 40 40`. A change that
+stays inside one group does not pulse. The 1 V → 2 V → 5 V capture is entirely
+inside the high group, which is why those steps sent no pulse. The mask the app
+checks is `0xC0C0C0C0` on the older ADC and `0xD1D1D1D1` on LS08D1500.
+
+The Dec 2026 capture wraps that shift write, and ADC `0x2A` when the nibble
+word changes, in register 240 command `0x22`:
+
+1. R164, when the CH1 offset DAC changes.
+2. R240 = `0x80<seq>220c`.
+3. Relay pulse and 3 ms, only when a channel crosses groups.
+4. Idle shift bytes.
+5. ADC `0x2A` (`2a 33 3<nibble> 00` with the other channels at nibble 3), only when the nibble word changes.
+6. R240 = `0x80<seq+1>220a`, then R240 = `0x80<seq+2>220c`.
+7. About 20 ms later, R241 for the steps in section 19, then R240 command `0x33` (refresh).
+
+Register 12 is not part of this sequence. See section 19.
 
 ## 7. Timebase / sample rate
 
@@ -500,7 +509,7 @@ Frames read straight from the scope with PyUSB (FPGA upload + replay of the app'
   The same signal gives the same volts at 5 V/div and 1 V/div (0.18 / 0.22 V p-p, within one step). The bitmap trace
   matches the samples (r = −0.995).
 - ✅ CH1 V/div = SHIFT byte 0 bits 0x0C (0x0C = 5 V, 0x04 = 2 V, 0x00 = 1 V); ADC reg 0x2A 0x3333 (5 V) → 0x3331 (2 V, 1 V);
-  R164 word 1 high half = CH1 offset DAC (0x68a1 / 0x769a / 0x7b34); R12 word 0 follows. Live V/div changes send no relay pulse.
+  R164 word 1 high half = CH1 offset DAC (0x68a1 / 0x769a / 0x7b34). Those three steps also wrote R12 about 20 ms later (`0x09079125` / `0x090b913b` / `0x091791cc`). They stay inside the high relay group, so there is no relay pulse. The Dec 2026 capture (section 19) does not rewrite R12 on a V/div change.
 - ✅ Volts vs the old automotive (current-clamp) setup: R0 bits 21–22 (CH1/CH2 ground/AC) cleared, SHIFT `ecececec`, R243
   table not sent, R244 = `00001111`. The grounded CH1 caused the flat trace in the earlier replays.
 - ✅ Probe ratio is not sent to the scope (host-side scaling).
@@ -523,22 +532,19 @@ only the follow-ups below. They do not write the EEPROM and do not send
 
 - Shift-register bytes for 5 mV/div through 10 V/div on the older ADC. The
   idle byte is `0xC0 | gain | DC | off`. Crossing the low group (5–200 mV) and
-  the high group (500 mV–10 V) sends the relay-only byte (`0x40` or `0x80`),
-  waits 3 ms, then sends the idle byte. 1 V / 2 V / 5 V stay inside the high
-  group, so those steps are still a single write of `0xE0` / `0xE4` / `0xEC`.
-- ADC register `0x2A`, one nibble per channel, from the table in section 6.
-  The captured all-5 V word `0x3333` and the CH1 1 V / 2 V word `0x3331` are
-  unchanged. 10 V/div also sends nibble 3 (see section 6); nibble 1 wedged
-  the FPGA. CH1 R164 and R12 are written as a pair. The three captured R12
-  words are kept for 1 V / 2 V / 5 V. Other ranges build R12's high half from
-  the EEPROM gain relative to the 1 V capture (`0x0917` at gain ≈ 2.26835)
-  and keep that capture's CH1 low half `0x91CC`. A DAC code outside
-  `0x4000..0xC000` is not written, and neither register is written unless
-  both halves of the pair exist. Writing R164 alone, with R12 left at the
-  1 V word, is what shifted the 200 mV trace to about −7 V while the
-  peak-to-peak voltage stayed near the real 2.9 V: the pixel span did grow
-  with the attenuator (about 16 counts at 1 V to about 77 counts at 200 mV,
-  probe ×10), and `sample × V/div × probe / 55` was already the right scale.
+  the high group (500 mV–10 V) sends relay-only bytes (`0x40` or `0x80` for
+  every channel), waits 3 ms, then sends the idle byte. 1 V / 2 V / 5 V stay
+  inside the high group, so those steps do not pulse.
+- The front-end write is the section 19 handshake: R164, R240 `0x22/0x0c`,
+  the optional pulse, the idle shift, ADC `0x2A` when the nibble word changes,
+  R240 `0x22/0x0a`, R240 `0x22/0x0c`. A V/div change then waits 20 ms, writes
+  the captured R241 words when this step has them, and sends R240 command
+  `0x33`. Register 12 is not written. The gain-ratio R12 word (1 V high half
+  `0x0917` times EEPROM gain / 2.26835, low half `0x91CC`) railed a 500 mV/div
+  trace to about −102 V and a 10 V/div trace to about −371 V. The init replay
+  still contains its own 1 V / 2 V / 5 V R12 words; a later V/div change leaves
+  them alone. A DAC code outside `0x4000..0xC000` is not written. 10 V/div
+  sends ADC nibble 1, the 200 mV mirror (section 6).
 - Depth: register 3, then 10 (0), 4 `{depth/2, depth/2, 0}`, 16 (0), 11, and
   register 7 last. Register 11 is 50000 at 500k and depth/20 otherwise.
   Register 1 is not written. The reported rate cannot exceed `250 MHz / R7`.
@@ -582,7 +588,16 @@ vendor vertical-position code at mid-screen. For this unit's CH1 that is:
 | 2 V | 32691.502 | −9.317744 | `0x769a` |
 | 5 V | 32622.498 | −23.351734 | `0x68a1` |
 
-Those three codes are the ones already measured on the wire. If the CRC, the
+Those three codes are the centre-screen measurement (vertical position 250).
+The Dec 2026 capture's 1 V word `0x7cbd` and 2 V word `0x79b2` are the same
+cells at position 165, not a different scale index and not position 0
+(`round(zero)` is `0x7fb8` at 1 V). The other six captured codes (`0x7e40`,
+`0x7cbe`, `0x7845`, `0x7095`, `0x61b6`, `0x7e42`) are what that formula has to
+produce from scales 4, 5, 6, 7, 8 and 9 at the same position. Those floats are
+not in this tree, so only the 1 V and 2 V cells are checked here. The scale map is unchanged: driver index 0 is
+EEPROM scale 3 (5 mV), 10 mV is scale 4, 50 mV is scale 6, 200 mV is scale 8,
+500 mV is scale 9, 1 V is scale 10 and 2 V is scale 11. The driver keeps
+writing position 250 so a parsed block still centres the trace. If the CRC, the
 length, the channel count or the tag does not match, or a float is out of
 range, the driver ignores the block and keeps those three codes. `tools/dump_eeprom.py`
 prints the same tables and does not write.
@@ -594,3 +609,72 @@ coef therefore does not wipe the factory 200 mV / 500 mV / 50 mV / 10 V codes.
 A user cell with its own coef does replace factory. Driver index 0 is EEPROM
 scale 3 (5 mV); 200 mV is scale 8, 500 mV is scale 9, 50 mV is scale 6 and
 10 V is scale 13.
+
+## 19. Live V/div and 20 µs → 10 µs capture (FX2 0x0105)
+
+USB capture of the official app on Kenny's VTO2004 (`04b4:1004`, FX2 `0x0105`),
+170 EP2 OUT packets. CH1 was stepped 10 mV/div through 2 V/div (bursts 1–8),
+then the timebase from 20 µs/div to 10 µs/div (burst 9). CH2–CH4 idle bytes
+stayed `0xEC`.
+
+### V/div handshake
+
+Every V/div step is:
+
+1. R164 (`0xA4`), 2 words: `0x84488e71`, then `<CH1 DAC><CH2 DAC>`.
+2. R240 (`0xF0`): `0x80<seq>220c` (command `0x22`, parameter `0x0c`).
+3. On a low/high relay crossing only: shift `80 40 40 40` when CH1 goes
+   low→high and the others stay low (`40` in the CH1 byte for high→low), then 3 ms.
+4. Shift `<CH1 idle> ec ec ec`.
+5. ADC `0x2A` when the nibble changes: `2a 33 3<CH1 nibble> 00`.
+6. R240 `0x80<seq+1>220a`, then `0x80<seq+2>220c`.
+7. About 20 ms later: R55, R128, R99, R98, R112, R241, R244, R21, and
+   R240 command `0x33` (`0x80..3300`). **R12 is not written.**
+
+R164 word 0 is CH4/CH3 (`0x8448` / `0x8e71`) in every burst. CH1's DAC is the
+high half of word 1. The low half stayed `0x7ab1` because CH2 was not stepped;
+the init replay this driver performs leaves CH2 at `0x8187` (5 V). A CH1-only
+update keeps that init lane so CH2 is not pulled off the 5 V code.
+
+| Burst | Step | R164 CH1 | Shift | ADC nibble | R55 word 0 | R241 |
+|---|---|---|---|---|---|---|
+| 1 | 10 mV | `0x7e40` | `0xE0` | 3 | `0x4faa522a` | `0x10`, `0x016d`, `0xfffefde3` |
+| 2 | 20 mV | `0x7cbe` | `0xE0` | 1 | `0x4fbb523b` | `0x10`, `0x00b6`, `0xffff8cf2` |
+| 3 | 50 mV | `0x7845` | `0xE8` | 1 (unchanged) | `0x4fae522e` | `0x10`, `0x0049`, `0xffffe261` |
+| 4 | 100 mV | `0x7095` | `0xEC` | 3 | `0x50195219` | `0x10`, `0x0024`, `0xffffff31` |
+| 5 | 200 mV | `0x61b6` | `0xEC` | 1 | `0x502f522f` | `0x10`, `0x0012`, `0x00000d58` |
+| 6 | 500 mV | `0x7e42` | `0x80` for 3 ms, then `0xE0` | 3 | `0x50235223` | `0x12`, `0x0007`, `0x000015f0` |
+| 7 | 1 V | `0x7cbd` | `0xE0` | 1 | `0x502f522f` | `0x12`, `0x0004`, `0x00001878` |
+| 8 | 2 V | `0x79b2` | `0xE4` | 1 (unchanged) | `0x50475247` | `0x12`, `0x0002`, `0x000019fc` |
+
+R241's first word is `0x10` on the low group and `0x12` from 500 mV up. The
+driver writes these eight triples. 5 mV, 5 V and 10 V were not in the capture,
+so their R241 words stay as the init replay left them. R55 word 0 moves by tens
+of counts, not with the attenuator ratio; it is this session's trigger level,
+and the driver does not paste it in over `triggerlevel`.
+
+`0x7e42`, `0x7cbd` and `0x79b2` sit near `0x8000` minus 446, 835 and 1614.
+`0x61b6` (200 mV) is not in the `0x7xxx` band: the coefficient is large enough
+that position 165 already lands there. Position 0 does not produce any of these
+codes. Position 250 produces the earlier centre-screen codes `0x7b34` /
+`0x769a` / `0x68a1`, not `0x7cbd` / `0x79b2`.
+
+### Horizontal zoom, 20 µs/div → 10 µs/div
+
+Burst 9 does not touch the depth registers. It rewrites the display-zoom block
+and finishes with R240 command `0x33` (counter `0x83`, word `0x80833300`).
+
+| Register | 20 µs/div | 10 µs/div |
+|---|---|---|
+| R128 (`0x80`), 3 words | `0x00132b47`, `0x000030d4`, `0x0000000c` | `0x001343b1`, `0x000061a8`, `0x00000019` |
+| R99 (`0x63`), 8 words | `0x0025f4cc`, `0`, `0x19`, `0`, `0x28f5`, `0x61a8`, `1`, `0x03e70000` | `0x0025c3f8`, `0`, `0x32`, `0`, `0x147a`, `0xc350`, `1`, `0x03e70000` |
+| R112 (`0x70`), 2 words | `0x186a0001`, `0x0025f4cc` | `0x30d40001`, `0x0025c3f8` |
+| R240 | | `0x80833300` |
+
+R112's second word is R99's first word at both settings. Halving the timebase
+doubles R128 word 1 (`0x30D4` = 12500 → `0x61A8` = 25000), R99 word 2
+(25 → 50), R99 word 5 (`0x61A8` → `0xC350` = 50000) and the high half of R112
+word 0 (`0x186A` = 6250 → `0x30D4` = 12500). R99 word 4 halves
+(`0x28F5` = 10485 → `0x147A` = 5242). The driver still commits the acquisition
+record with R3 / R10 / R4 / R16 / R11 / R7 (section 7). It does not yet write
+this display-zoom block; one step is not enough to generalise it.

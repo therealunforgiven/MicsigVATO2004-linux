@@ -58,16 +58,17 @@ was written: there was no scope attached.
    is 250 MSa/s per channel; the frame is decimated.
 
 7. **CH2–CH4 vertical scale.** The 1 V / 2 V / 5 V shift-register bits were
-   observed on CH1 only. The driver now sends the full 5 mV–10 V table from
-   section 6 on every channel byte, and pulses the relay only when a channel
-   crosses the low and high groups. ADC `0x2A` nibbles follow that table.
-   CH1's R164 code comes from the calibration EEPROM when the block parses
-   (`round(zero + coef * 250)`), which matches the captured `0x7b34` /
-   `0x769a` / `0x68a1`. R12 is written in the same step: the three captured
-   words for 1 V / 2 V / 5 V, and a gain-ratio word for the other ranges.
-   10 V/div sends ADC nibble 3, not 1. CH2–CH4 offset registers are parsed
-   but not rewritten. The steps other than 1 V / 2 V / 5 V still need a
-   scope check after the live offset and 10 V faults.
+   observed on CH1 only. The Dec 2026 capture confirms the CH1 bytes from
+   10 mV through 2 V, and the driver sends that table on every channel.
+   It pulses relay-only bytes when a channel crosses the low and high
+   groups, inside the R240 `0x220c` / `0x220a` / `0x220c` bracket. ADC
+   `0x2A` follows the table, including nibble 1 at 10 V (the 200 mV
+   mirror). CH1's centre-screen R164 code is `round(zero + coef * 250)`.
+   The same 1 V / 2 V cells at position 165 are the capture's `0x7cbd` /
+   `0x79b2`. R12 is not rewritten on a V/div change. R241 is written for
+   the eight captured steps. CH2–CH4 offset lanes stay at the init-replay
+   value. 5 mV, 5 V and 10 V still need a live R241 check, and 10 V needs
+   a frame check now that nibble 1 is bracketed.
 
 8. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
    and clear for AC and GND. Register 0 bits 21–24 are set only for GND
@@ -100,11 +101,11 @@ was written: there was no scope attached.
     (temperature, battery, keys) are not decoded.
 
 13. **Per-unit calibration.** A valid factory or user EEPROM block replaces
-    the CH1 offset DAC for every offered V/div. The R12 FPGA words for
-    1 V / 2 V / 5 V are still the three values from this capture. The gain
-    floats are parsed. How the app packs those floats into R12 for the other
-    ranges, and for CH2–CH4, is not confirmed, so those registers are left
-    as the init sequence wrote them.
+    the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
+    The Dec 2026 app does not write R12 when V/div changes, and scaling R12
+    from the EEPROM gain railed 500 mV and 10 V, so the driver leaves R12 at
+    the init replay. The gain floats are still parsed. R241 words are known
+    for 10 mV through 2 V only. CH2–CH4 offset DACs are parsed and not rewritten.
 
 14. **Header words 14 and 18–31**, register 244's coefficient sets, and the
     xingka frame size (1,979,392 bytes) are still undescribed.

@@ -132,12 +132,14 @@ static const struct vto_vdiv_info vto_vdivs[VTO_VDIV_COUNT] = {
 	{ 2, 1, 0x04, 1, 0x80 },
 	{ 5, 1, 0x0c, 3, 0x80 },
 	/*
-	 * 10 V keeps the 5 V gain bits. Nibble 1 is the low nibble of the
-	 * LS08D1500 byte 0x81. On FX2 0x0105 that nibble, with the high-group
-	 * gain, wedged the FPGA until the cable was reseated. Nibble 3 is
-	 * the captured 5 V partner and is the value this driver sends.
+	 * 10 V keeps the 5 V gain bits (idle 0xEC) and the 200 mV ADC nibble.
+	 * Inside each relay group the app repeats the same five steps:
+	 * 0xE0/3, 0xE0/1, gain/1, 0xEC/3, 0xEC/1. 10 V is the last of those.
+	 * An earlier 10 V trial wrote nibble 1 with no R240 0x220c/0x220a
+	 * bracket and the FPGA stopped returning frames. The Dec 2026
+	 * capture sends nibble 1 at 20 mV, 200 mV and 1 V inside that bracket.
 	 */
-	{ 10, 1, 0x0c, 3, 0x80 },
+	{ 10, 1, 0x0c, 1, 0x80 },
 };
 
 /*
@@ -273,8 +275,9 @@ SR_PRIV uint16_t vto_adc_2a(const int vdiv_idx[4])
 	int ch;
 
 	/*
-	 * One nibble per channel, CH1 in the low nibble. The 5 V capture
-	 * was 0x3333; CH1 leaving 5 V for 1 V or 2 V became 0x3331.
+	 * One nibble per channel, CH1 in the low nibble. The wire byte is
+	 * 0x3<nibble> when the other channel in that byte stays at 3, so
+	 * CH1 nibble 1 with the others at 3 is 0x3331.
 	 */
 	v = 0;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
@@ -303,6 +306,7 @@ SR_PRIV uint16_t vto_ch1_offset_hi(int vdiv_idx)
 
 SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx)
 {
+	/* Init-replay words only. The live path does not write register 12. */
 	if (vdiv_idx == VTO_VDIV_1)
 		return 0x091791ccu;
 	if (vdiv_idx == VTO_VDIV_2)
@@ -312,33 +316,197 @@ SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx)
 	return 0;
 }
 
-/* 1 V capture: high half 0x0917, EEPROM gain, low half is the CH1 trim. */
-static const double vto_r12_ref_gain = 2.2683544158935547;
-static const uint32_t vto_r12_ref_hi = 0x0917u;
-static const uint32_t vto_r12_ch1_lo = 0x91ccu;
-
 SR_PRIV uint32_t vto_ch1_r12_word(int vdiv_idx, float gain, int have_gain)
 {
-	uint32_t known;
-	double hi;
-
-	known = vto_ch1_r12_word0(vdiv_idx);
-	if (known)
-		return known;
-	if (!have_gain || !(gain > 0.5f) || !(gain < 8.0f))
-		return 0;
-	hi = (double)vto_r12_ref_hi * (double)gain / vto_r12_ref_gain + 0.5;
-	if (hi < 1.0)
-		hi = 1.0;
-	if (hi > 65535.0)
-		hi = 65535.0;
-	return ((uint32_t)hi << 16) | vto_r12_ch1_lo;
+	(void)vdiv_idx;
+	(void)gain;
+	(void)have_gain;
+	return 0;
 }
 
 SR_PRIV int vto_r164_in_range(uint16_t code)
 {
-	/* Captured centre-screen codes are 0x68a1..0x7b34. */
+	/*
+	 * Centre-screen codes from the earlier capture are 0x68a1..0x7b34.
+	 * The Dec 2026 capture, at vertical position 165, spans 0x61b6
+	 * (200 mV) through 0x7e42 (500 mV). Both sit in this band.
+	 */
 	return code >= 0x4000 && code <= 0xc000;
+}
+
+SR_PRIV void vto_r164_pack(uint16_t ch1, uint32_t out[2])
+{
+	/*
+	 * Word 0 is CH4 (0x8448) and CH3 (0x8e71). Word 1 is CH1 in the
+	 * high half. The low half is the CH2 code the 1 V init replay
+	 * leaves behind (0x8187), not the 0x7ab1 lane from the later
+	 * capture (that session's CH2 was in the low relay group).
+	 */
+	out[0] = 0x84488e71u;
+	out[1] = 0x00008187u | ((uint32_t)ch1 << 16);
+}
+
+SR_PRIV int vto_r241_ch1(int vdiv_idx, uint32_t w[3])
+{
+	/*
+	 * Register 241, three words, from the Dec 2026 CH1 steps. The first
+	 * word is 0x10 on the low relay group and 0x12 on the high group.
+	 * 5 mV, 5 V and 10 V were not in that capture.
+	 */
+	static const struct {
+		int vdiv;
+		uint32_t w0, w1, w2;
+	} table[] = {
+		{ VTO_VDIV_10MV, 0x00000010u, 0x0000016du, 0xfffefde3u },
+		{ VTO_VDIV_20MV, 0x00000010u, 0x000000b6u, 0xffff8cf2u },
+		{ VTO_VDIV_50MV, 0x00000010u, 0x00000049u, 0xffffe261u },
+		{ VTO_VDIV_100MV, 0x00000010u, 0x00000024u, 0xffffff31u },
+		{ VTO_VDIV_200MV, 0x00000010u, 0x00000012u, 0x00000d58u },
+		{ VTO_VDIV_500MV, 0x00000012u, 0x00000007u, 0x000015f0u },
+		{ VTO_VDIV_1, 0x00000012u, 0x00000004u, 0x00001878u },
+		{ VTO_VDIV_2, 0x00000012u, 0x00000002u, 0x000019fcu },
+	};
+	unsigned i;
+
+	if (!w)
+		return 0;
+	for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		if (table[i].vdiv != vdiv_idx)
+			continue;
+		w[0] = table[i].w0;
+		w[1] = table[i].w1;
+		w[2] = table[i].w2;
+		return 1;
+	}
+	return 0;
+}
+
+static int step_begin(struct vto_io_step *steps, unsigned cap, unsigned *n)
+{
+	if (*n >= cap)
+		return 0;
+	memset(&steps[*n], 0, sizeof(steps[*n]));
+	return 1;
+}
+
+static int step_fpga(struct vto_io_step *steps, unsigned cap, unsigned *n,
+		uint16_t reg, unsigned nwords, const uint32_t *w)
+{
+	unsigned i;
+
+	if (!step_begin(steps, cap, n))
+		return 0;
+	steps[*n].kind = VTO_STEP_FPGA;
+	steps[*n].reg = reg;
+	steps[*n].nwords = (uint8_t)nwords;
+	for (i = 0; i < nwords && i < 3; i++)
+		steps[*n].w[i] = w[i];
+	(*n)++;
+	return 1;
+}
+
+static int step_bytes(struct vto_io_step *steps, unsigned cap, unsigned *n,
+		uint32_t cmd, const uint8_t raw[4])
+{
+	if (!step_begin(steps, cap, n))
+		return 0;
+	steps[*n].kind = VTO_STEP_BYTES;
+	steps[*n].aux = cmd;
+	steps[*n].nwords = 4;
+	memcpy(steps[*n].raw, raw, 4);
+	(*n)++;
+	return 1;
+}
+
+static int step_wait(struct vto_io_step *steps, unsigned cap, unsigned *n,
+		uint32_t usec)
+{
+	if (!step_begin(steps, cap, n))
+		return 0;
+	steps[*n].kind = VTO_STEP_WAIT;
+	steps[*n].aux = usec;
+	(*n)++;
+	return 1;
+}
+
+SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
+		const uint8_t shift_from[4], const uint8_t shift_to[4],
+		uint16_t ch1_dac, int have_ch1_dac, unsigned r240_counter,
+		struct vto_io_step *steps, unsigned cap)
+{
+	unsigned n, ch, seq;
+	int cross, shift_diff, vdiv_diff, ch1_diff;
+	uint16_t adc_from, adc_to;
+	uint8_t pulse[4], adc_raw[4];
+	uint32_t word, r241[3];
+
+	if (!from_idx || !to_idx || !shift_from || !shift_to || !steps || !cap)
+		return 0;
+
+	adc_from = vto_adc_2a(from_idx);
+	adc_to = vto_adc_2a(to_idx);
+	cross = 0;
+	shift_diff = 0;
+	vdiv_diff = 0;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		if (from_idx[ch] != to_idx[ch])
+			vdiv_diff = 1;
+		if (shift_from[ch] != shift_to[ch])
+			shift_diff = 1;
+		if (vto_vdiv_relay_cross(from_idx[ch], to_idx[ch]))
+			cross = 1;
+		pulse[ch] = vto_relay_pulse_byte(to_idx[ch]);
+	}
+	ch1_diff = from_idx[0] != to_idx[0];
+	if (!vdiv_diff && !shift_diff && adc_from == adc_to && !cross)
+		return 0;
+
+	n = 0;
+	seq = r240_counter;
+	if (ch1_diff && have_ch1_dac && vto_r164_in_range(ch1_dac)) {
+		uint32_t r164[2];
+
+		vto_r164_pack(ch1_dac, r164);
+		if (!step_fpga(steps, cap, &n, 164, 2, r164))
+			return 0;
+	}
+	word = vto_r240_pack(seq++, 0x22, 0x0c);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	if (cross) {
+		if (!step_bytes(steps, cap, &n, VTO_CMD_SHIFT, pulse))
+			return 0;
+		if (!step_wait(steps, cap, &n, 3000))
+			return 0;
+	}
+	if (!step_bytes(steps, cap, &n, VTO_CMD_SHIFT, shift_to))
+		return 0;
+	if (adc_from != adc_to) {
+		adc_raw[0] = 0x2a;
+		adc_raw[1] = (uint8_t)(adc_to >> 8);
+		adc_raw[2] = (uint8_t)adc_to;
+		adc_raw[3] = 0;
+		if (!step_bytes(steps, cap, &n, VTO_CMD_ADC, adc_raw))
+			return 0;
+	}
+	word = vto_r240_pack(seq++, 0x22, 0x0a);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	word = vto_r240_pack(seq++, 0x22, 0x0c);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	if (vdiv_diff) {
+		if (!step_wait(steps, cap, &n, 20000))
+			return 0;
+		if (ch1_diff && vto_r241_ch1(to_idx[0], r241)) {
+			if (!step_fpga(steps, cap, &n, 241, 3, r241))
+				return 0;
+		}
+		word = vto_r240_pack(seq++, 0x33, 0);
+		if (!step_fpga(steps, cap, &n, 240, 1, &word))
+			return 0;
+	}
+	return n;
 }
 
 SR_PRIV unsigned vto_depth_commit_steps(uint32_t depth, uint32_t r7,
@@ -552,7 +720,9 @@ SR_PRIV void vto_cal_init_defaults(struct vto_cal *cal)
  *
  * Scale order is 0.5 mV .. 10 V. Centre-screen R164 high half is
  * round(zero + coef * 250). That reproduces the captured CH1 codes
- * 0x7b34 / 0x769a / 0x68a1 at 1 V / 2 V / 5 V.
+ * 0x7b34 / 0x769a / 0x68a1 at 1 V / 2 V / 5 V. The same cells at
+ * position 165 reproduce the Dec 2026 1 V / 2 V codes 0x7cbd / 0x79b2.
+ * Driver index 0 is scale 3, so 1 V is scale 10 and 2 V is scale 11.
  */
 SR_PRIV int vto_cal_parse(struct vto_cal *cal, const uint8_t *buf, size_t len,
 		int source)
@@ -605,8 +775,8 @@ SR_PRIV int vto_cal_parse(struct vto_cal *cal, const uint8_t *buf, size_t len,
 	return 1;
 }
 
-SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
-		int *ok)
+SR_PRIV uint16_t vto_cal_r164_pos(const struct vto_cal *cal, int ch,
+		int vdiv_idx, int position, int *ok)
 {
 	int range;
 	const struct vto_cal_point *pt;
@@ -622,7 +792,7 @@ SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
 		pt = &cal->ch[ch][range];
 		if (pt->valid) {
 			code = cal_round((double)pt->zero +
-					(double)pt->coef * (double)VTO_YPOS_CENTER);
+					(double)pt->coef * (double)position);
 			if (code < 0)
 				code = 0;
 			if (code > 65535)
@@ -632,7 +802,8 @@ SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
 			return (uint16_t)code;
 		}
 	}
-	if (ch == 0) {
+	/* The three stored codes are the centre-screen measurement. */
+	if (ch == 0 && position == VTO_YPOS_CENTER) {
 		hard = vto_ch1_offset_hi(vdiv_idx);
 		if (hard) {
 			if (ok)
@@ -641,6 +812,12 @@ SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
 		}
 	}
 	return 0;
+}
+
+SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
+		int *ok)
+{
+	return vto_cal_r164_pos(cal, ch, vdiv_idx, VTO_YPOS_CENTER, ok);
 }
 
 SR_PRIV float vto_cal_gain(const struct vto_cal *cal, int ch, int vdiv_idx,

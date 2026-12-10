@@ -59,11 +59,8 @@ def r164_code(zero, coef, position=YPOS_CENTER):
     return int(round(zero + coef * position)) & 0xFFFF
 
 
-# 1 V capture: R12 high half, its EEPROM gain, and the CH1 low-half trim.
-R12_REF_HI = 0x0917
-R12_REF_GAIN = 2.2683544158935547
-R12_CH1_LO = 0x91CC
-# Captured CH1 words. These win over the gain-ratio packing.
+# Historical init-replay words. The live V/div path does not send R12.
+# Scaling the 1 V high half by EEPROM gain / 2.26835 railed the 0x0105 unit.
 R12_CAPTURED = {
     "1 V": 0x091791CC,
     "2 V": 0x090B913B,
@@ -72,18 +69,13 @@ R12_CAPTURED = {
 
 
 def ch1_r12_word(range_name, gain=None):
-    """CH1 R12 word 0. None when this range has no captured word and no gain."""
-    captured = R12_CAPTURED.get(range_name)
-    if captured:
-        return captured
-    if gain is None or not 0.5 < gain < 8.0:
-        return None
-    hi = int(R12_REF_HI * float(gain) / R12_REF_GAIN + 0.5)
-    if hi < 1:
-        hi = 1
-    if hi > 65535:
-        hi = 65535
-    return (hi << 16) | R12_CH1_LO
+    """Historical CH1 R12 word, or None. gain is ignored.
+
+    The official app does not rewrite R12 when V/div changes, so there is
+    no gain-ratio packing for the ranges without one of these three words.
+    """
+    del gain
+    return R12_CAPTURED.get(range_name)
 
 
 def _coef_near(a, b):
