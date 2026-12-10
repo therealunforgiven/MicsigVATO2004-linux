@@ -198,6 +198,10 @@ class OscilloscopeWindow(QMainWindow):
         self._install_docks()
         self._restore_layout()
         self.push_settings()
+        notice = os.environ.get("MICSIG_UPDATE_NOTICE", "").strip()
+        if notice:
+            self._status = notice[:240]
+            self._refresh_status()
 
     # ----- construction -------------------------------------------------
     def _build_central(self):
