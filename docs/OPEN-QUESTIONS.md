@@ -56,13 +56,14 @@ was written: there was no scope attached.
    is 250 MSa/s per channel; the frame is decimated.
 
 7. **CH2–CH4 vertical scale.** The 1 V / 2 V / 5 V shift-register bits were
-   observed on CH1 only (`0x00`, `0x04`, `0x0C` in the low nibble, with
-   `0xC0` relay bits and `0x20` for DC). ADC register `0x2A` changed from
-   `0x3333` to `0x3331` when only CH1 left 5 V, so the driver treats each
-   nibble as one channel (3 = 5 V, 1 = 1 V or 2 V). The CH1 offset DAC
-   (R164 word 1 high half) and R12 word 0 are updated only for CH1, using
-   the three recorded values. Other V/div steps from section 6 of the
-   protocol notes are not sent.
+   observed on CH1 only. The driver now sends the full 5 mV–10 V table from
+   section 6 on every channel byte, and pulses the relay only when a channel
+   crosses the low and high groups. ADC `0x2A` nibbles follow that table.
+   CH1's R164 code comes from the calibration EEPROM when the block parses
+   (`round(zero + coef * 250)`), which matches the captured `0x7b34` /
+   `0x769a` / `0x68a1`. R12 word 0 is still rewritten only for 1 V / 2 V /
+   5 V. CH2–CH4 offset registers are parsed but not rewritten. The steps
+   other than 1 V / 2 V / 5 V have not been re-checked on a scope.
 
 8. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
    and clear for AC and GND. Register 0 bits 21–24 are set only for GND
@@ -70,10 +71,12 @@ was written: there was no scope attached.
    "ground/AC", so AC might also need those bits. DC (the recorded state)
    clears them.
 
-9. **Other sample rates.** Register 7 = {500, 200} was seen at 2 MSa/s on
-   a different startup. The driver only programs the confirmed {1, 1}
-   profile. Time/div other than the 200 µs that falls out of 500k points
-   at 250 MSa/s is not programmed; register 1 was never written by the app.
+9. **Other sample rates.** The driver programs register 7 from
+   `R7 = 2.5e9 * (time/div) / depth` for 1 µs/div through 100 ms/div.
+   200 µs–20 ms at 500k depth are the steps checked on hardware. Faster
+   steps shorten the depth so R7 stays an integer; 50 ms and 100 ms use
+   R7 = 250 and 500 at 500k. Register 1 is still never written. Register 7
+   = {500, 200} from a different startup is not what these steps send.
 
 10. **Frame sync.** Header word 0 is described as the register 240 counter.
     The driver logs a mismatch and still uses a frame whose waveform-valid
@@ -89,9 +92,12 @@ was written: there was no scope attached.
     The driver discards them so the endpoint does not stall. The fields
     (temperature, battery, keys) are not decoded.
 
-13. **Per-unit calibration.** The init sequence contains this capture's
-    offset DAC values. EEPROM user calibration is read and not interpreted.
-    Another scope may want different R164/R12 numbers for a centred trace.
+13. **Per-unit calibration.** A valid factory or user EEPROM block replaces
+    the CH1 offset DAC for every offered V/div. The R12 FPGA words for
+    1 V / 2 V / 5 V are still the three values from this capture. The gain
+    floats are parsed. How the app packs those floats into R12 for the other
+    ranges, and for CH2–CH4, is not confirmed, so those registers are left
+    as the init sequence wrote them.
 
 14. **Header words 14 and 18–31**, register 244's coefficient sets, and the
     xingka frame size (1,979,392 bytes) are still undescribed.

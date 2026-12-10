@@ -55,10 +55,39 @@
 /* Register 0 value left by that capture (GND/AC bits clear). */
 #define VTO_R0_BASE		0x00081000u
 
+/*
+ * Driver V/div list for the FX2 0x0105 front end. Sub-5 mV steps exist in
+ * the EEPROM tables but are not offered: the datasheet starts at 5 mV/div.
+ * Index order is the SR_CONF_VDIV order.
+ */
 enum {
-	VTO_VDIV_1 = 0,
-	VTO_VDIV_2 = 1,
-	VTO_VDIV_5 = 2,
+	VTO_VDIV_5MV = 0,
+	VTO_VDIV_10MV,
+	VTO_VDIV_20MV,
+	VTO_VDIV_50MV,
+	VTO_VDIV_100MV,
+	VTO_VDIV_200MV,
+	VTO_VDIV_500MV,
+	VTO_VDIV_1,
+	VTO_VDIV_2,
+	VTO_VDIV_5,
+	VTO_VDIV_10,
+	VTO_VDIV_COUNT
+};
+
+/* EEPROM scale IDs 0..13 are 0.5 mV .. 10 V. Driver index 0 is scale 3. */
+#define VTO_CAL_RANGES		14
+#define VTO_CAL_BYTES		4096u
+#define VTO_CAL_DRIVER_BASE	3
+/* Vendor vertical-position code at screen centre. dac = zero + coef * pos. */
+#define VTO_YPOS_CENTER		250
+#define VTO_EEPROM_FACTORY	0x1000u
+#define VTO_EEPROM_USER		0x2000u
+
+enum {
+	VTO_CAL_NONE = 0,
+	VTO_CAL_FACTORY = 1,
+	VTO_CAL_USER = 2,
 };
 
 enum {
@@ -85,12 +114,69 @@ SR_PRIV int16_t vto_frame_sample(const uint8_t *buf, int slot, uint32_t index);
 SR_PRIV double vto_sample_to_volts(int16_t sample, double volts_per_div,
 		double probe);
 
-/* Front-end shift byte. vdiv_idx is VTO_VDIV_*. */
+struct vto_vdiv_info {
+	uint64_t num;
+	uint64_t den;
+	uint8_t gain_bits;
+	uint8_t adc_nibble;
+	uint8_t relay; /* 0x40 low group, 0x80 high group */
+};
+
+struct vto_tb_step {
+	uint64_t num;
+	uint64_t den;
+	uint32_t r7;
+	uint32_t depth;
+};
+
+struct vto_cal_point {
+	float zero;
+	float coef;
+	float gain;
+	int valid;
+};
+
+struct vto_cal {
+	int source;
+	struct vto_cal_point ch[VTO_CHANNELS][VTO_CAL_RANGES];
+};
+
+SR_PRIV unsigned vto_vdiv_count(void);
+SR_PRIV const struct vto_vdiv_info *vto_vdiv_get(unsigned idx);
+SR_PRIV double vto_vdiv_volts(int vdiv_idx);
+/* 0 = low relay group (5–200 mV), 1 = high (500 mV–10 V). */
+SR_PRIV int vto_vdiv_relay_group(int vdiv_idx);
+SR_PRIV int vto_vdiv_relay_cross(int from_idx, int to_idx);
+/* Relay-only pulse byte: 0x40 or 0x80, no gain and no coupling bits. */
+SR_PRIV uint8_t vto_relay_pulse_byte(int vdiv_idx);
+
+SR_PRIV unsigned vto_timebase_count(void);
+SR_PRIV const struct vto_tb_step *vto_timebase_get(unsigned idx);
+SR_PRIV int vto_timebase_find(uint64_t num, uint64_t den);
+
+/* Front-end shift byte. vdiv_idx is VTO_VDIV_*. Both relay bits are set. */
 SR_PRIV uint8_t vto_shift_byte(int vdiv_idx, int coupling, int enabled);
 /* ADC register 0x2A, one nibble per channel, CH1 in the low nibble. */
 SR_PRIV uint16_t vto_adc_2a(const int vdiv_idx[4]);
 SR_PRIV uint16_t vto_ch1_offset_hi(int vdiv_idx);
 SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx);
+
+/*
+ * Read one waveform sample. Returns 0 and writes *out, or -1 if the index
+ * is outside wave_len / the slot, or the byte would fall outside len.
+ */
+SR_PRIV int vto_frame_read_sample(const uint8_t *buf, size_t len, int slot,
+		uint32_t index, uint32_t wave_len, int16_t *out);
+
+SR_PRIV void vto_cal_init_defaults(struct vto_cal *cal);
+/* 1 if buf is a valid 4096-byte factory/user block and was stored. */
+SR_PRIV int vto_cal_parse(struct vto_cal *cal, const uint8_t *buf, size_t len,
+		int source);
+/* Centre-screen R164 high half. *ok is 0 when this range has no value. */
+SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
+		int *ok);
+SR_PRIV float vto_cal_gain(const struct vto_cal *cal, int ch, int vdiv_idx,
+		int *ok);
 SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth);
 SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 		uint32_t wave_len);

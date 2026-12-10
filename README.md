@@ -12,7 +12,7 @@ cd ~/micsig2004-driver-gemini
 
 ## Repository Architecture
 * **`src/hardware/micsig-vto2004/`**: C driver for `libsigrok`:
-  * `api.c`: Channel groups (`CH1`–`CH4`), V/div (`1V`, `2V`, `5V`), coupling (`DC`, `AC`, `GND`), timebases (`200 µs/div` – `20 ms/div`), and trigger edges (`r`, `f`, `e`).
+  * `api.c`: Channel groups (`CH1`–`CH4`), V/div (`5 mV`–`10 V`), coupling (`DC`, `AC`, `GND`), timebases (`1 µs/div`–`100 ms/div`), and trigger edges (`r`, `f`, `e`).
   * `protocol.c` / `protocol.h`: FX2 USB control, smart `B3` FPGA-already-configured fast-open check, `R7` hardware clock dividers, `R55` calibrated trigger thresholds (`0x80` hysteresis), and 3-frame settling drop.
   * `frame.c` / `frame.h`: Packet framing and `vto_r55_level_code()` linear trigger scaling.
 * **`ui/`**: PyQt6 Diagnostic Oscilloscope Suite:
@@ -28,7 +28,7 @@ cd ~/micsig2004-driver-gemini
 ## Contributing & Help Wanted
 Contributions, testing, and pull requests are welcome! Areas where community help is especially appreciated:
 * **Additional Hardware Support:** Captures and register verification for the newer `0x0106` (`LS08D1500` ADC) hardware revision.
-* **Extended Vertical & Timebase Ranges:** Verifying millivolt (`20 mV`–`500 mV/div`) attenuator steps and ultra-slow scroll/roll registers (`R0` / `R10` / `R16`).
+* **Extended Vertical & Timebase Ranges:** The `0x0105` driver now offers `5 mV`–`10 V/div` and `1 µs`–`100 ms/div`. Hardware confirmation of the new steps, and the scroll/roll registers (`R0` / `R10` / `R16`), is still welcome.
 * **UI & Protocol Decoders:** Adding CAN/LIN/UART protocol decoding, deeper sample-buffer panning, and automated measurement badges to the PyQt6 suite.
 
 ## Submit Known-Good Waveforms (Community Library)

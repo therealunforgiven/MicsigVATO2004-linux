@@ -65,21 +65,60 @@ static const uint64_t samplerates[] = {
 	SR_MHZ(50),
 };
 
-/* Only the combination exercised on hardware is settable. */
-static const uint64_t timebases[][2] = {
-	{ 200, 1000000 },
-	{ 1, 1000 },
-	{ 2, 1000 },
-	{ 5, 1000 },
-	{ 10, 1000 },
-	{ 20, 1000 },
-};
+static int vdiv_find(GVariant *data)
+{
+	uint64_t p, q;
+	unsigned i;
 
-static const uint64_t vdivs[][2] = {
-	{ 1, 1 },
-	{ 2, 1 },
-	{ 5, 1 },
-};
+	g_variant_get(data, "(tt)", &p, &q);
+	for (i = 0; i < vto_vdiv_count(); i++) {
+		const struct vto_vdiv_info *d = vto_vdiv_get(i);
+
+		if (d && d->num == p && d->den == q)
+			return (int)i;
+	}
+	return -1;
+}
+
+static int timebase_find(GVariant *data)
+{
+	uint64_t p, q;
+
+	g_variant_get(data, "(tt)", &p, &q);
+	return vto_timebase_find(p, q);
+}
+
+static GVariant *vdiv_list(void)
+{
+	uint64_t table[VTO_VDIV_COUNT][2];
+	unsigned i, n;
+
+	n = vto_vdiv_count();
+	for (i = 0; i < n; i++) {
+		const struct vto_vdiv_info *d = vto_vdiv_get(i);
+
+		table[i][0] = d->num;
+		table[i][1] = d->den;
+	}
+	return std_gvar_tuple_array(table, n);
+}
+
+static GVariant *timebase_list(void)
+{
+	uint64_t table[16][2];
+	unsigned i, n;
+
+	n = vto_timebase_count();
+	if (n > 16)
+		n = 16;
+	for (i = 0; i < n; i++) {
+		const struct vto_tb_step *s = vto_timebase_get(i);
+
+		table[i][0] = s->num;
+		table[i][1] = s->den;
+	}
+	return std_gvar_tuple_array(table, n);
+}
 
 static const uint64_t depths[] = {
 	1000, 2500, 5000, 10000, 25000, 50000, 100000, 500000,
@@ -240,11 +279,15 @@ static int config_get(uint32_t key, GVariant **data,
 		if (idx < 0 || idx >= VTO_CHANNELS)
 			return SR_ERR_ARG;
 		switch (key) {
-		case SR_CONF_VDIV:
-			*data = g_variant_new("(tt)",
-					vdivs[devc->want[idx].vdiv_idx][0],
-					vdivs[devc->want[idx].vdiv_idx][1]);
+		case SR_CONF_VDIV: {
+			const struct vto_vdiv_info *d;
+
+			d = vto_vdiv_get((unsigned)devc->want[idx].vdiv_idx);
+			if (!d)
+				return SR_ERR_ARG;
+			*data = g_variant_new("(tt)", d->num, d->den);
 			break;
+		}
 		case SR_CONF_COUPLING:
 			*data = g_variant_new_string(
 					couplings[devc->want[idx].coupling]);
@@ -269,10 +312,12 @@ static int config_get(uint32_t key, GVariant **data,
 	case SR_CONF_SAMPLERATE:
 		*data = g_variant_new_uint64(devc->reported_rate);
 		break;
-	case SR_CONF_TIMEBASE:
-		if (devc->tb_idx >= 0 && devc->tb_idx < (int)ARRAY_SIZE(timebases)) {
-			*data = g_variant_new("(tt)",
-					timebases[devc->tb_idx][0], timebases[devc->tb_idx][1]);
+	case SR_CONF_TIMEBASE: {
+		const struct vto_tb_step *step;
+
+		step = vto_timebase_get((unsigned)devc->tb_idx);
+		if (step) {
+			*data = g_variant_new("(tt)", step->num, step->den);
 		} else {
 			uint64_t p = devc->depth_want;
 			uint64_t q = VTO_ACQ_HZ * 10ull;
@@ -281,6 +326,7 @@ static int config_get(uint32_t key, GVariant **data,
 			*data = g_variant_new("(tt)", p / g, q / g);
 		}
 		break;
+	}
 	case SR_CONF_NUM_HDIV:
 	case SR_CONF_NUM_VDIV:
 		*data = g_variant_new_int32(10);
@@ -332,8 +378,7 @@ static int config_set(uint32_t key, GVariant *data,
 			if (idx < 0)
 				return SR_ERR_ARG;
 			{
-				int v = std_u64_tuple_idx(data,
-						ARRAY_AND_SIZE(vdivs));
+				int v = vdiv_find(data);
 
 				if (v < 0)
 					return SR_ERR_ARG;
@@ -375,13 +420,17 @@ static int config_set(uint32_t key, GVariant *data,
 			return SR_ERR_ARG;
 		devc->reported_rate = samplerates[0];
 		break;
-	case SR_CONF_TIMEBASE:
-		idx = std_u64_tuple_idx(data, ARRAY_AND_SIZE(timebases));
+	case SR_CONF_TIMEBASE: {
+		const struct vto_tb_step *step;
+
+		idx = timebase_find(data);
 		if (idx < 0)
 			return SR_ERR_ARG;
+		step = vto_timebase_get((unsigned)idx);
 		devc->tb_idx = idx;
-		devc->depth_want = VTO_DEPTH_CONFIRMED;
+		devc->depth_want = step->depth;
 		break;
+	}
 	case SR_CONF_BUFFERSIZE:
 		idx = std_u64_idx(data, ARRAY_AND_SIZE(depths));
 		if (idx < 0)
@@ -425,7 +474,7 @@ static int config_list(uint32_t key, GVariant **data,
 			*data = std_gvar_array_u32(ARRAY_AND_SIZE(devopts_cg));
 			break;
 		case SR_CONF_VDIV:
-			*data = std_gvar_tuple_array(ARRAY_AND_SIZE(vdivs));
+			*data = vdiv_list();
 			break;
 		case SR_CONF_COUPLING:
 			*data = g_variant_new_strv(ARRAY_AND_SIZE(couplings));
@@ -448,7 +497,7 @@ static int config_list(uint32_t key, GVariant **data,
 		*data = std_gvar_samplerates(ARRAY_AND_SIZE(samplerates));
 		break;
 	case SR_CONF_TIMEBASE:
-		*data = std_gvar_tuple_array(ARRAY_AND_SIZE(timebases));
+		*data = timebase_list();
 		break;
 	case SR_CONF_BUFFERSIZE:
 		*data = std_gvar_array_u64(ARRAY_AND_SIZE(depths));

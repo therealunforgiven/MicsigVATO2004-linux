@@ -56,6 +56,20 @@ already in volts.
 `vto_capture.py` is the same USB replay, saving raw `frame_XX.bin` files.
 `decode_frame.py` prints the header and per-slot sample range of one frame.
 
+## dump_eeprom.py
+
+Reads the factory (`0x1000`) and user (`0x2000`) calibration EEPROM with
+control **IN** `0xB5` and prints each channel's offset zero, coefficient,
+R12 gain factor, and the centre-screen R164 code. It never sends a control
+OUT. `--hexdump` and `--bin` parse a dump offline. A block that fails the
+CRC or the layout check is reported and skipped; the driver then keeps the
+verified 1 V / 2 V / 5 V defaults.
+
+```
+python3 tools/dump_eeprom.py
+python3 tools/dump_eeprom.py --hexdump factory.txt
+```
+
 ## init_steps_1v.json
 
 Recorded vendor-app EP2 commands for the 1 V/div, 200 µs/div startup.
