@@ -79,6 +79,68 @@ class ViewStabilityTests(unittest.TestCase):
         # 1 V/div and a 10X probe is 10 V/div, eight divisions.
         self.assertAlmostEqual(y_spans[60], 80.0, delta=1.0)
 
+    def test_auto_scale_fits_calibration_square(self):
+        win = self._window()
+        win.auto_scale()
+        self._app.processEvents()
+        self.assertIn("no waveform", win._status.lower())
+        self.assertEqual(win.screen_vdiv_cb.currentText(), "Auto")
+        self.assertIsNone(win._screen_vdiv)
+
+        win.apply_guided_test(win.registry.get("cal-square-1khz"))
+        self.assertEqual(win.ch_vdiv[0].currentText(), "1V")
+        self.assertEqual(win.ch_probe[0].currentText(), "x10 (10:1)")
+        traces, rate = win.sim_worker._generate_frame()
+        win.on_frame(traces, rate)
+        self._app.processEvents()
+        _x0, y0 = win.view.viewRange()
+        self.assertAlmostEqual(y0[1] - y0[0], 80.0, delta=1.0)
+
+        win.auto_scale_btn.click()
+        self._app.processEvents()
+        self.assertEqual(win.ch_vdiv[0].currentText(), "1V")
+        self.assertEqual(win.screen_vdiv_cb.currentText(), "500 mV/div")
+        self.assertEqual(win._screen_vdiv, 0.5)
+        _xr, yr = win.view.viewRange()
+        y_span = yr[1] - yr[0]
+        self.assertAlmostEqual(y_span, 4.0, delta=0.05)
+        _t, y = win.view._export["CH1"]
+        pp = float(y.max() - y.min())
+        self.assertGreaterEqual(float(y.min()), yr[0] - 1e-6)
+        self.assertLessEqual(float(y.max()), yr[1] + 1e-6)
+        self.assertGreaterEqual(pp / y_span, 0.50)
+        self.assertLessEqual(pp / y_span, 0.75)
+
+        for _frame in range(15):
+            traces, rate = win.sim_worker._generate_frame()
+            win.on_frame(traces, rate)
+        self._app.processEvents()
+        _xr2, yr2 = win.view.viewRange()
+        self.assertAlmostEqual(yr2[1] - yr2[0], y_span, delta=0.05)
+        self.assertAlmostEqual(_xr2[1] - _xr2[0], 0.010, delta=0.001)
+        _t2, y2 = win.view._export["CH1"]
+        self.assertGreater(len(_t2), 16)
+        self.assertGreaterEqual(float(y2.min()), yr2[0] - 1e-6)
+        self.assertLessEqual(float(y2.max()), yr2[1] + 1e-6)
+
+    def test_toolbar_vertical_scale_does_not_change_hardware(self):
+        win = self._window()
+        win.apply_guided_test(win.registry.get("cal-square-1khz"))
+        traces, rate = win.sim_worker._generate_frame()
+        win.on_frame(traces, rate)
+        win.screen_vdiv_cb.setCurrentText("1 V/div")
+        self._app.processEvents()
+        self.assertEqual(win.ch_vdiv[0].currentText(), "1V")
+        self.assertEqual(win._screen_vdiv, 1.0)
+        _xr, yr = win.view.viewRange()
+        self.assertAlmostEqual(yr[1] - yr[0], 8.0, delta=0.05)
+        win.screen_vdiv_cb.setCurrentText("Auto")
+        self._app.processEvents()
+        self.assertIsNone(win._screen_vdiv)
+        self.assertEqual(win.ch_vdiv[0].currentText(), "1V")
+        _xr, yr = win.view.viewRange()
+        self.assertAlmostEqual(yr[1] - yr[0], 80.0, delta=1.0)
+
     def test_crank_and_100k_buffer_also_hold_the_grid(self):
         win = self._window()
         win.buf_cb.setCurrentText("100k (Live Frame)")

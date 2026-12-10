@@ -152,7 +152,7 @@ class WaveformView(pg.PlotWidget):
         pad = max(0.0, (float(span) - data_span) / 2.0)
         return t + pad
 
-    def apply_display_scale(self, time_span, volts_per_div, y_values=None):
+    def apply_display_scale(self, time_span, volts_per_div, y_values=None, lock_vertical=False):
         """Lock the grid to the timebase and V/div so the trace cannot walk away.
 
         X is exactly ten divisions. Y is eight divisions of ``volts_per_div``,
@@ -170,7 +170,7 @@ class WaveformView(pg.PlotWidget):
             if not np.isfinite(lo) or not np.isfinite(hi):
                 lo, hi = -full / 2.0, full / 2.0
             mid = 0.5 * (lo + hi)
-            if (hi - lo) <= full:
+            if lock_vertical or (hi - lo) <= full:
                 y0, y1 = mid - full / 2.0, mid + full / 2.0
             else:
                 pad = 0.08 * max(hi - lo, vdiv)
@@ -182,13 +182,14 @@ class WaveformView(pg.PlotWidget):
         self.setXRange(0.0, span, padding=0)
         self.setYRange(y0, y1, padding=0)
 
-    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0):
+    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False):
         stats = {}
         scaled = {}
         export = {}
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
         span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
         self._screen_span = span
+        self._channel_windows = {}
         view = self.getViewBox()
         view.enableAutoRange(x=False, y=False)
 
@@ -206,6 +207,7 @@ class WaveformView(pg.PlotWidget):
                 continue
 
             y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
+            self._channel_windows[name] = y_win
             step = max(1, len(y_win) // 4000)
             y_vis = y_win[::step]
             t = self._display_time(len(y_vis), dt, step, span)
@@ -248,14 +250,16 @@ class WaveformView(pg.PlotWidget):
             self.curves["MATH"].setData([], [])
 
         self._export = export
-        y_lock = []
-        for series in export.values():
-            if len(series[1]):
-                y_lock.append(np.asarray(series[1], dtype=np.float64))
-        ref_x, ref_y = self.curves["REF"].getData()
-        if ref_y is not None and len(ref_y):
-            y_lock.append(np.asarray(ref_y, dtype=np.float64))
-        self.apply_display_scale(span, volts_per_div, np.concatenate(y_lock) if y_lock else None)
+        y_lock = [np.asarray(window, dtype=np.float64) for window in self._channel_windows.values() if len(window)]
+        if not lock_vertical:
+            _ref_x, ref_y = self.curves["REF"].getData()
+            if ref_y is not None and len(ref_y):
+                y_lock.append(np.asarray(ref_y, dtype=np.float64))
+        self.apply_display_scale(
+            span, volts_per_div,
+            np.concatenate(y_lock) if y_lock else None,
+            lock_vertical=lock_vertical,
+        )
         self._update_hud(stats)
         return stats
 

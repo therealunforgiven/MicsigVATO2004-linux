@@ -10,6 +10,7 @@ import numpy as np
 
 from reference_math import (  # noqa: E402
     apply_probe,
+    choose_display_vdiv,
     compare_waveforms,
     load_reference_arrays,
     suggest_hardware_scale,
@@ -18,6 +19,19 @@ from reference_math import (  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 REFS = os.path.join(ROOT, "references")
+
+
+class DisplayScaleTests(unittest.TestCase):
+    def test_two_volt_square_lands_on_500_mv(self):
+        for pp in (2.2, 2.29):
+            self.assertEqual(choose_display_vdiv(pp), 0.5)
+            fill = pp / (8.0 * 0.5)
+            self.assertGreaterEqual(fill, 0.50)
+            self.assertLessEqual(fill, 0.75)
+
+    def test_no_signal_does_not_pick_a_scale(self):
+        self.assertIsNone(choose_display_vdiv(0.0))
+        self.assertIsNone(choose_display_vdiv(float("nan")))
 
 
 class ProbeScaleTests(unittest.TestCase):

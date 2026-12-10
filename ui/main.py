@@ -55,10 +55,13 @@ from guided_tests import (
     repo_root,
 )
 from reference_math import (
+    DISPLAY_VDIV_BY_LABEL,
+    DISPLAY_VDIV_STEPS,
     MATH_MODES,
     METRIC_NAMES,
     PROBE_SCALES,
     TIMEBASE_LABELS,
+    choose_display_vdiv,
     suggest_hardware_scale,
     suggest_timebase,
     timebase_to_us,
@@ -275,6 +278,21 @@ class OscilloscopeWindow(QMainWindow):
         self.mode_cb.setCurrentText("Auto")
         self.mode_cb.currentTextChanged.connect(self.push_settings)
         self.toolbar.addWidget(self.mode_cb)
+        self.toolbar.addSeparator()
+        self.auto_scale_btn = QPushButton("Auto-Scale")
+        self.auto_scale_btn.setToolTip("Fit the vertical grid to the enabled channels")
+        self.auto_scale_btn.clicked.connect(self.auto_scale)
+        self.toolbar.addWidget(self.auto_scale_btn)
+        self.toolbar.addWidget(QLabel(" V/div "))
+        self.screen_vdiv_cb = QComboBox()
+        self.screen_vdiv_cb.setToolTip("On-screen vertical zoom. Hardware V/div stays 1 V, 2 V, or 5 V.")
+        self.screen_vdiv_cb.addItem("Auto")
+        for _value, label in DISPLAY_VDIV_STEPS:
+            self.screen_vdiv_cb.addItem(label)
+        self.screen_vdiv_cb.setCurrentText("Auto")
+        self.screen_vdiv_cb.currentTextChanged.connect(self._on_screen_vdiv)
+        self.toolbar.addWidget(self.screen_vdiv_cb)
+        self._screen_vdiv = None
 
     def _scroll(self, inner):
         scroll = QScrollArea()
@@ -856,6 +874,7 @@ class OscilloscopeWindow(QMainWindow):
             timebase_us=tb_us,
             pan_pct=pan,
             volts_per_div=self._display_volts_per_div(enabled, mults),
+            lock_vertical=self._screen_vdiv is not None,
         )
         self._readout = self._format_readout(stats)
         frames = self.view.decode_and_show_bus(
@@ -870,11 +889,14 @@ class OscilloscopeWindow(QMainWindow):
         return stats
 
     def _display_volts_per_div(self, enabled, probe_mults):
-        """Screen volts per division: hardware V/div times the probe factor.
+        """Screen volts per division.
 
-        Channels share one vertical axis, so the coarsest enabled channel sets
-        the grid. A 1 V/div setting with a 10X probe is 10 V per division.
+        ``Auto`` follows hardware V/div times the probe factor (1 V/div with a
+        10X probe is 10 V per division). A toolbar choice zooms the Y axis only
+        and does not change the 1 V / 2 V / 5 V setting sent to the scope.
         """
+        if self._screen_vdiv is not None:
+            return self._screen_vdiv
         scales = []
         for index, on in enumerate(enabled):
             if not on:
@@ -886,6 +908,48 @@ class OscilloscopeWindow(QMainWindow):
                 hw = 1.0
             scales.append(max(hw, 1e-6) * float(probe_mults[index]))
         return max(scales) if scales else 1.0
+
+    def _on_screen_vdiv(self, text):
+        if text == "Auto" or text not in DISPLAY_VDIV_BY_LABEL:
+            self._screen_vdiv = None
+        else:
+            self._screen_vdiv = DISPLAY_VDIV_BY_LABEL[text]
+        self._redisplay()
+
+    def _reset_screen_vdiv(self):
+        self._screen_vdiv = None
+        if hasattr(self, "screen_vdiv_cb"):
+            self.screen_vdiv_cb.blockSignals(True)
+            self.screen_vdiv_cb.setCurrentText("Auto")
+            self.screen_vdiv_cb.blockSignals(False)
+
+    def auto_scale(self):
+        """Pick a display V/div so the enabled traces fill about half to three quarters of the grid."""
+        windows = getattr(self.view, "_channel_windows", {}) or {}
+        pieces = []
+        for index, name in enumerate(("CH1", "CH2", "CH3", "CH4")):
+            window = windows.get(name)
+            if window is None or len(window) == 0 or not self.ch_en[index].isChecked():
+                continue
+            pieces.append(np.asarray(window, dtype=np.float64))
+        if not pieces:
+            self._status = "Auto-Scale: no waveform yet"
+            self._refresh_status()
+            return
+        samples = np.concatenate(pieces)
+        chosen = choose_display_vdiv(float(np.max(samples) - np.min(samples)))
+        if chosen is None:
+            self._status = "Auto-Scale: no waveform yet"
+            self._refresh_status()
+            return
+        label = next(text for value, text in DISPLAY_VDIV_STEPS if value == chosen)
+        self._screen_vdiv = chosen
+        self.screen_vdiv_cb.blockSignals(True)
+        self.screen_vdiv_cb.setCurrentText(label)
+        self.screen_vdiv_cb.blockSignals(False)
+        self._redisplay()
+        self._status = f"Auto-Scale: {label}"
+        self._refresh_status()
 
     def _format_readout(self, stats):
         parts = []
@@ -1079,6 +1143,7 @@ class OscilloscopeWindow(QMainWindow):
     def apply_guided_test(self, test: GuidedTest):
         self._active_test = test
         self._sim_signal = test.sim_signal
+        self._reset_screen_vdiv()
         for index, ch in enumerate(test.channels):
             self.ch_vdiv[index].blockSignals(True)
             self.ch_coup[index].blockSignals(True)

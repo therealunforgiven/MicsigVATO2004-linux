@@ -23,6 +23,20 @@ PROBE_SCALES = {
 
 VDIV_STEPS = (("1V", 1.0), ("2V", 2.0), ("5V", 5.0))
 
+# On-screen vertical zoom. Independent of the VTO2004's 1 V / 2 V / 5 V hardware steps.
+DISPLAY_VDIV_STEPS = (
+    (0.1, "100 mV/div"),
+    (0.2, "200 mV/div"),
+    (0.5, "500 mV/div"),
+    (1.0, "1 V/div"),
+    (2.0, "2 V/div"),
+    (5.0, "5 V/div"),
+    (10.0, "10 V/div"),
+    (20.0, "20 V/div"),
+    (50.0, "50 V/div"),
+)
+DISPLAY_VDIV_BY_LABEL = {label: value for value, label in DISPLAY_VDIV_STEPS}
+
 TIMEBASES = (
     (10.0, "10 us/div"),
     (20.0, "20 us/div"),
@@ -63,6 +77,27 @@ VDIV_LABELS = tuple(label for label, _ in VDIV_STEPS)
 def apply_probe(samples, probe_mult):
     """Scale BNC volts into engineering units. A 1X probe is unity gain."""
     return np.asarray(samples, dtype=np.float64) * float(probe_mult)
+
+
+def choose_display_vdiv(peak_to_peak, steps=None):
+    """Pick a display V/div so ``peak_to_peak`` fills about half to three quarters of 8 divisions.
+
+    Returns the volts-per-division value, or ``None`` when there is no signal.
+    """
+    values = [value for value, _label in (steps or DISPLAY_VDIV_STEPS)]
+    pp = float(peak_to_peak)
+    if not np.isfinite(pp) or pp <= 1e-9:
+        return None
+    # 8 divisions. 75% fill → pp = 6*vdiv. 50% fill → pp = 4*vdiv.
+    fine = pp / 6.0
+    coarse = pp / 4.0
+    in_band = [step for step in values if fine <= step <= coarse]
+    if in_band:
+        return min(in_band)
+    fitting = [step for step in values if 8.0 * step + 1e-9 >= pp]
+    if fitting:
+        return min(fitting)
+    return values[-1]
 
 
 def timebase_to_us(label):
