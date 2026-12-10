@@ -81,7 +81,14 @@ class STM32Worker(QThread):
                     if not payload: continue
                     raw = np.frombuffer(payload[:-2], dtype="<u2").reshape(n_samp, len(chs))
                     mid, uvs = float(1 << (adc_bits - 1)), [uv0, uv1, uv2, uv3]
-                    traces = {f"CH{c+1}": ((raw[:, i].astype(np.float64) - mid) * ((uvs[c]*1e-6) if uvs[c]>0 else (10.0/mid)) * 10.0).astype(np.float32) for i, c in enumerate(chs)}
+                    # Volts at the BNC. The UI multiplies by the probe factor.
+                    traces = {
+                        f"CH{c+1}": (
+                            (raw[:, i].astype(np.float64) - mid)
+                            * ((uvs[c] * 1e-6) if uvs[c] > 0 else (10.0 / mid))
+                        ).astype(np.float32)
+                        for i, c in enumerate(chs)
+                    }
                     self.frame_ready.emit(traces, float(rate))
                     if self.settings.get("device_mode") == "Single":
                         self.running = False; self.status_changed.emit("STM32 Triggered (Single)"); break

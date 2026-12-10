@@ -39,7 +39,7 @@ def build_can_frame_bits(arb_id, payload_bytes):
     stuffed += [1, 0, 1] + [1] * 7
     return stuffed
 
-def decode_can_trace(t, y, is_diff=True):
+def decode_can_trace(t, y, is_diff=True, baud=None):
     if len(y) < 64 or len(t) < 2:
         return []
     dt = float(t[1] - t[0])
@@ -55,11 +55,15 @@ def decode_can_trace(t, y, is_diff=True):
     if len(valid_runs) == 0:
         return []
     bit_t_est = float(np.percentile(valid_runs, 15))
-    # Snap to standard automotive baud rates (500k, 250k, 125k)
+    # Snap to standard automotive baud rates (500k, 250k, 125k) unless forced.
     candidates = [(500_000, 2.0e-6), (250_000, 4.0e-6), (125_000, 8.0e-6)]
-    baud, bit_t = min(candidates, key=lambda c: abs(c[1] - bit_t_est))
-    if abs(bit_t - bit_t_est) > 0.45 * bit_t:
-        return []
+    if baud:
+        baud = int(baud)
+        bit_t = 1.0 / float(baud)
+    else:
+        baud, bit_t = min(candidates, key=lambda c: abs(c[1] - bit_t_est))
+        if abs(bit_t - bit_t_est) > 0.45 * bit_t:
+            return []
 
     frames = []
     idx = 0
@@ -68,8 +72,11 @@ def decode_can_trace(t, y, is_diff=True):
         # Look for idle recessive (dom==0) -> SOF dominant (dom==1)
         if dom[idx] == 1 and (idx == 0 or dom[idx - 1] == 0):
             start_t = float(t[idx])
-            raw_bits = []
-            run_val, run_len = 0, 1  # SOF is logic 0 (dominant)
+            # SOF is dominant (logic 0) and is part of the destuffed frame.
+            # The sampler below starts at the next bit, so SOF has to be stored
+            # up front. Leaving it out shifts the ID, DLC, and CRC by one bit.
+            raw_bits = [0]
+            run_val, run_len = 0, 1
             b_idx = 1
             ok_frame = False
             while b_idx < 160:
@@ -96,6 +103,8 @@ def decode_can_trace(t, y, is_diff=True):
                         if len(raw_bits) == total_needed:
                             ok_frame = True
                             break
+                    else:
+                        break
                 b_idx += 1
             if ok_frame:
                 arb_id = 0

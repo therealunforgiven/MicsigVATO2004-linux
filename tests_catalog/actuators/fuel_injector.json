@@ -1,0 +1,28 @@
+{
+  "id": "fuel-injector-voltage-current",
+  "category": "Actuators",
+  "subcategory": "Fuel",
+  "title": "Fuel Injector (Voltage + 20A Clamp)",
+  "channels": [
+    {"enabled": true, "vdiv": "5V", "coupling": "DC", "probe": "x10 (10:1)", "label": "Injector voltage"},
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "20A Clamp (100mV/A)", "label": "Injector current"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""}
+  ],
+  "timebase": "2 ms/div",
+  "trigger": {"source": "CH1", "slope": "f", "level": 6.0, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "Off",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "Max", "+Width", "Freq.", "RiseTime", "FallTime"],
+  "panels": ["Channels & Probes", "Measurements", "Test Guide / Hookup", "Reference / Auto-Verify"],
+  "reference": "references/auto_fuel_injector_14v_known_good.npz",
+  "sim_signal": "injector",
+  "guide": {
+    "purpose": "See the injector turn-on drop, the inductive kick when the pintle closes, and the current ramp.",
+    "hookup": "CH1 backprobes the injector control wire. CH2 clamp surrounds that same wire. Battery voltage on the supply side is the off-state level.",
+    "accessories": "10X voltage probe and a 20 A (100 mV/A) low-current clamp. Zero the clamp before connecting.",
+    "waveform_notes": "Off state sits near charging voltage. On state pulls the wire down, current ramps, and turn-off produces a pintle kick of several tens of volts. The linked reference is a 14.2 V saturated injector with a ~58 V spike.",
+    "diagnosis": "No kick means the driver may still be on, the coil is open, or the probe missed the control wire. A current that never ramps indicates an open injector or a clamp that is not closed. Compare against the reference with CH1 vs REF."
+  }
+}

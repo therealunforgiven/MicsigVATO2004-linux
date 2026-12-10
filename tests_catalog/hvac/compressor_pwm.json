@@ -1,0 +1,28 @@
+{
+  "id": "hvac-compressor-pwm",
+  "category": "HVAC",
+  "subcategory": "Compressor",
+  "title": "HVAC Compressor & PWM Blower",
+  "channels": [
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "60A Clamp (10mV/A)", "label": "Compressor amps"},
+    {"enabled": true, "vdiv": "5V", "coupling": "AC", "probe": "x10 (10:1)", "label": "Clutch coil"},
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "x1 (1:1)", "label": "Blower PWM"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""}
+  ],
+  "timebase": "20 ms/div",
+  "trigger": {"source": "CH1", "slope": "r", "level": 12.0, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "Off",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "Max", "RMS", "Freq.", "+Duty", "Mean"],
+  "panels": ["Channels & Probes", "Graphing Meter", "Test Guide / Hookup", "Reference / Auto-Verify"],
+  "reference": "references/hvac_compressor_inrush_known_good.npz",
+  "sim_signal": "hvac",
+  "guide": {
+    "purpose": "Capture compressor inrush and running current, the clutch-coil voltage, and the blower PWM command on one screen.",
+    "hookup": "CH1 clamp on the compressor feed. CH2 across the clutch coil (AC coupled if you only want the 24 V AC component). CH3 on the blower-module PWM command.",
+    "accessories": "60 A (10 mV/A) clamp, 10X probe, and a 1X backprobe. The Graphing Meter dock plots current over the last 30 seconds.",
+    "waveform_notes": "Inrush is several times running current and should decay within a few cycles. The linked reference is a 60 Hz start surge settling near 14.5 A peak. Blower PWM duty tracks the requested speed.",
+    "diagnosis": "Inrush that never falls means a locked compressor. No clutch voltage with a command present is a relay, fuse, or pressure-switch fault. A PWM signal that does not change with the fan switch is a control-side fault, not the motor."
+  }
+}

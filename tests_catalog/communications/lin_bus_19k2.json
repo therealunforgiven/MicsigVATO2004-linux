@@ -1,0 +1,28 @@
+{
+  "id": "lin-bus-19k2",
+  "category": "Communications",
+  "subcategory": "LIN",
+  "title": "LIN Bus (19.2 kbps)",
+  "channels": [
+    {"enabled": true, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": "LIN"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""}
+  ],
+  "timebase": "1 ms/div",
+  "trigger": {"source": "CH1", "slope": "f", "level": 6.0, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "LIN",
+  "decoder_baud": 19200,
+  "measurements": ["PK-PK", "High", "Low", "Mean", "+Width"],
+  "panels": ["Channels & Probes", "Decoder Table", "Test Guide / Hookup"],
+  "reference": null,
+  "sim_signal": "lin_bus",
+  "guide": {
+    "purpose": "Decode a LIN 2.x frame at 19.2 kbit/s: break, 0x55 sync, protected identifier, data, and checksum.",
+    "hookup": "CH1 backprobes the single LIN wire. Ground the probe at the module ground or battery negative. The master pulls the line low for the break; slaves answer on the same wire.",
+    "accessories": "1X backprobe. Select LIN 19.2 kbit/s under Math & Decoders if the decoder was changed. 10.4 kbit/s and 9.6 kbit/s are in the same menu.",
+    "waveform_notes": "Idle (recessive) sits near battery voltage. The break is a long dominant low, longer than a 0x00 byte, followed by a high delimiter and the 0x55 sync byte.",
+    "diagnosis": "No break means the master is asleep or the wire is open. A break with no 0x55 means the baud is wrong or the edge is too slow. Checksum errors point at a noisy ground or a slave transmitting over the response."
+  }
+}

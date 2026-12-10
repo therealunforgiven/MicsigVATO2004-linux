@@ -1,0 +1,29 @@
+{
+  "id": "cal-square-1khz",
+  "category": "Calibration",
+  "subcategory": "Probe Compensation",
+  "title": "Calibration Square (1 kHz)",
+  "channels": [
+    {"enabled": true, "vdiv": "1V", "coupling": "DC", "probe": "x10 (10:1)", "label": "Calibrator"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x10 (10:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x10 (10:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x10 (10:1)", "label": ""}
+  ],
+  "timebase": "1 ms/div",
+  "trigger": {"source": "CH1", "slope": "r", "level": 1.0, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "Off",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "Freq.", "Period", "+Duty", "RiseTime", "Mean"],
+  "panels": ["Channels & Probes", "Trigger", "Measurements", "Test Guide / Hookup"],
+  "reference": null,
+  "sim_signal": "cal",
+  "guide": {
+    "purpose": "Confirm probe compensation and that a 1 kHz square is about 2.2 V peak to peak before any vehicle test.",
+    "hookup": "Clip the 10X probe tip to the scope calibrator (or a function-generator 1 kHz square) and the ground lead to calibrator ground.",
+    "accessories": "10X passive probe. Compensate the trimmer until the tops are flat.",
+    "waveform_notes": "Expect a clean square near 2.2 Vpp at 1 kHz with about 50% duty. Overshoot means the probe is under-compensated.",
+    "diagnosis": "Rounded edges: increase compensation. A spike on each edge: decrease compensation. Wrong amplitude: confirm the probe is set to 10X in Channels & Probes."
+  },
+  "pass_fail": {"channel": "CH1", "vpp_min": 1.6, "vpp_max": 3.0, "freq_min": 900, "freq_max": 1100}
+}

@@ -1,0 +1,28 @@
+{
+  "id": "can-high-500kbps",
+  "category": "Communications",
+  "subcategory": "CAN",
+  "title": "High-Speed CAN Bus (500 kbps)",
+  "channels": [
+    {"enabled": true, "vdiv": "1V", "coupling": "DC", "probe": "x1 (1:1)", "label": "CAN-H"},
+    {"enabled": true, "vdiv": "1V", "coupling": "DC", "probe": "x1 (1:1)", "label": "CAN-L"},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""},
+    {"enabled": false, "vdiv": "5V", "coupling": "DC", "probe": "x1 (1:1)", "label": ""}
+  ],
+  "timebase": "50 us/div",
+  "trigger": {"source": "CH1", "slope": "r", "level": 3.0, "mode": "Auto"},
+  "math": "CH1 - CH2 (Diff)",
+  "decoder": "CAN",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "High", "Low", "Freq.", "Mean"],
+  "panels": ["Channels & Probes", "Decoder Table", "Test Guide / Hookup", "Reference / Auto-Verify"],
+  "reference": "references/auto_can_high_500kbps_known_good.npz",
+  "sim_signal": "can_bus",
+  "guide": {
+    "purpose": "Check a high-speed CAN pair and decode 11-bit frames at 500, 250, or 125 kbit/s.",
+    "hookup": "CH1 on CAN-H (pin 6 at the DLC) and CH2 on CAN-L (pin 14). Ground both probes at pin 4 or pin 5, not at chassis if the module is isolated.",
+    "accessories": "Two 1X backprobes. Math CH1-CH2 shows the differential pair. Leave the bus terminated; do not add a resistor unless the network is open.",
+    "waveform_notes": "Recessive is about 2.5 V on both wires. Dominant drives CAN-H near 3.5 V and CAN-L near 1.5 V, about 2 V differential. The linked reference is a known-good CAN-H edge at 500 kbit/s.",
+    "diagnosis": "Both wires stuck together near 2.5 V means no transmitter or an open bus. Both near 0 V or battery voltage means a short. CRC errors in the decoder table mean noise, a bad ground, or the wrong baud."
+  }
+}
