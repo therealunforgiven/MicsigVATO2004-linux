@@ -1,0 +1,28 @@
+{
+  "id": "crank-cam-60-2",
+  "category": "System / Correlation",
+  "subcategory": "Crank and Cam",
+  "title": "Crank + Cam Correlation (60-2)",
+  "channels": [
+    {"enabled": true, "vdiv": "5V", "coupling": "AC", "probe": "x1 (1:1)", "label": "Crank VR"},
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "x1 (1:1)", "label": "Cam intake"},
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "x1 (1:1)", "label": "Cam exhaust"},
+    {"enabled": true, "vdiv": "2V", "coupling": "DC", "probe": "x1 (1:1)", "label": "Sync"}
+  ],
+  "timebase": "5 ms/div",
+  "trigger": {"source": "CH1", "slope": "r", "level": 2.0, "mode": "Auto"},
+  "math": "Off",
+  "decoder": "Off",
+  "decoder_baud": null,
+  "measurements": ["PK-PK", "Freq.", "Period", "Max", "Min", "Delay"],
+  "panels": ["Channels & Probes", "Trigger", "Test Guide / Hookup", "Reference / Auto-Verify"],
+  "reference": "references/auto_crank_60_2_known_good.npz",
+  "sim_signal": "crank_cam",
+  "guide": {
+    "purpose": "Confirm crank and cam sensor correlation and that the 60-2 missing-tooth gap is clean.",
+    "hookup": "CH1 across the crank VR sensor (AC coupled). CH2 and CH3 on the intake and exhaust cam Hall signals. CH4 on the sync or cam reference if the engine provides one.",
+    "accessories": "1X backprobes and a piercing probe only if the connector cannot be backprobed. Enable dual rulers from the View menu.",
+    "waveform_notes": "The crank trace is an AC sine that collapses across the two missing teeth. Cam edges should fall in the same place relative to that gap on every revolution. The linked reference is a healthy ~4.2 Vpk 60-2 wheel.",
+    "diagnosis": "Use the time rulers across the missing-tooth gap. A gap that is not two tooth-periods wide, or cam edges that walk relative to the gap, means a slipped tone wheel, incorrect timing, or a failing sensor."
+  }
+}
