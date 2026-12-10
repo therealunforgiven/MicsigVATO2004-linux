@@ -223,29 +223,86 @@ The other bits are the attenuator/gain setting for volts/div. Volts/div scale ID
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | V/div | 0.5 mV | 1 mV | 2 mV | 5 mV | 10 mV | 20 mV | 50 mV | 100 mV | 200 mV | 500 mV | 1 V | 2 V | 5 V | 10 V |
 
-| Scale ID (V/div) | Older ADC byte | LS08D1500 byte |
-|---|---|---|
-| 0–2 (0.5–2 mV) | `0x40` | `0x00` |
-| 3–4 (5–10 mV) | `0x40` | `0x5C` |
-| 5 (20 mV) | `0x40` | `0x58` |
-| 6 (50 mV) | `0x48` | `0x54` |
-| 7–8 (100–200 mV) | `0x4C` | `0x50` |
-| 9 (500 mV) | `0x80` | `0x9C` |
-| 10 (1 V) | `0x80` | `0x98` |
-| 11 (2 V) | `0x84` | `0x94` |
-| 12–13 (5–10 V) | `0x8C` | `0x90` |
+On the older ADC (FX2 `0x0105`, the unit this driver supports) each channel byte is:
 
-When volts/div changes, the app checks a mask (`0xC0C0C0C0` older ADC, `0xD1D1D1D1`
-LS08D1500). If the masked bits changed, it first sends one value, waits 2.4 ms, then sends
-the final value, and then updates the ADC gain (ADC register 42/43).
+`relay_bits | DC (0x20) | off (0x02) | gain_bits`
+
+The idle value always has **both** relay bits set (`0xC0`). The relay-selected byte
+below is the single group bit ORed with the gain bits; that is what the app pulses.
+ADC register `0x2A` (42) is one nibble per channel, CH1 in the low nibble.
+
+| V/div | Group | Gain | Relay pulse | Idle byte, DC, on | ADC `0x2A` nibble |
+|---|---|---|---|---|---|
+| 5 mV | low `0x40` | `0x00` | `0x40` | `0xE0` | 5 |
+| 10 mV | low | `0x00` | `0x40` | `0xE0` | 3 |
+| 20 mV | low | `0x00` | `0x40` | `0xE0` | 1 |
+| 50 mV | low | `0x08` | `0x48` | `0xE8` | 1 |
+| 100 mV | low | `0x0C` | `0x4C` | `0xEC` | 3 |
+| 200 mV | low | `0x0C` | `0x4C` | `0xEC` | 1 |
+| 500 mV | high `0x80` | `0x00` | `0x80` | `0xE0` | 3 |
+| 1 V | high | `0x00` | `0x80` | `0xE0` | 1 |
+| 2 V | high | `0x04` | `0x84` | `0xE4` | 1 |
+| 5 V | high | `0x0C` | `0x8C` | `0xEC` | 3 |
+| 10 V | high | `0x0C` | `0x8C` | `0xEC` | 1 |
+
+1 V, 2 V and 5 V are the steps checked on hardware (`0xE0` / `0xE4` / `0xEC`, ADC
+nibble 1 / 1 / 3). The datasheet starts at 5 mV/div, so 0.5–2 mV stay out of the
+driver list. Sub-5 mV shift bytes in the old app table are the low-group `0x40`
+pulse with gain `0x00`.
+
+LS08D1500 (FX2 low byte ≥ 6), byte as sent by that app, not used by this driver:
+
+| V/div | 0.5–2 mV | 5–10 mV | 20 mV | 50 mV | 100 mV | 200 mV | 500 mV | 1 V | 2 V | 5 V | 10 V |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Byte | `0x00` | `0x5C` | `0x58` | `0x54` | `0x50` | `0x41` | `0x9C` | `0x98` | `0x94` | `0x90` | `0x81` |
+
+200 mV is `0x41` and 10 V is `0x81`. They are not the same byte as 100 mV (`0x50`)
+and 5 V (`0x90`).
+
+When a channel moves between the low group (5–200 mV) and the high group
+(500 mV–10 V), the app sends the relay-only bits (`0x40` or `0x80`), waits about
+2.4 ms, then sends the idle byte with both relay bits set (`0xC0` plus gain,
+coupling and enable). A change that stays inside one group does not pulse. The
+1 V → 2 V → 5 V capture is entirely inside the high group, which is why those
+steps sent no pulse. The mask the app checks is `0xC0C0C0C0` on the older ADC
+and `0xD1D1D1D1` on LS08D1500. After the shift register it updates ADC register
+`0x2A`.
 
 ## 7. Timebase / sample rate
 
 - Time/div IDs, in seconds: 0 = 1000, 1 = 500, 2 = 200, 3 = 100, 4 = 50, 5 = 20, 6 = 10,
   7 = 5, 8 = 2, 9 = 1, 10 = 0.5 … 18 = 1 ms … 27 = 1 µs … 34 = 5 ns, 35 = 2 ns, then 1 ns.
-- The timebase reaches the FPGA as a clock divider: register 7 = max sample clock /
-  sample rate, plus register 2 (sample count) and register 3 (memory depth).
-- Which exact registers change for each timebase step needs captures.
+- In 4-channel mode the acquisition clock at register 7 = {1, 1} is 250 MSa/s per
+  channel. The app's divider is `R7 = 2.5e9 * (time/div) / depth`. It matches the
+  six hardware steps at 500k depth: R7 = 1, 5, 10, 25, 50, 100 for 200 µs through
+  20 ms/div.
+- The driver also programs:
+
+| Time/div | Depth | R7 | Acquisition | Delivered at 500k if `wave_len = depth/5` |
+|---|---|---|---|---|
+| 1 µs | 2.5k | 1 | 250 MSa/s | (uses the frame's `wave_len`) |
+| 2 µs | 5k | 1 | 250 MSa/s | |
+| 10 µs | 25k | 1 | 250 MSa/s | |
+| 20 µs | 50k | 1 | 250 MSa/s | |
+| 50 µs | 25k | 5 | 50 MSa/s | |
+| 100 µs | 50k | 5 | 50 MSa/s | |
+| 200 µs | 500k | 1 | 250 MSa/s | 50 MSa/s |
+| 1 ms | 500k | 5 | 50 MSa/s | 10 MSa/s |
+| 2 ms | 500k | 10 | 25 MSa/s | 5 MSa/s |
+| 5 ms | 500k | 25 | 10 MSa/s | 2 MSa/s |
+| 10 ms | 500k | 50 | 5 MSa/s | 1 MSa/s |
+| 20 ms | 500k | 100 | 2.5 MSa/s | 500 kSa/s |
+| 50 ms | 500k | 250 | 1 MSa/s | 200 kSa/s |
+| 100 ms | 500k | 500 | 500 kSa/s | 100 kSa/s |
+
+  Faster than 200 µs/div cannot keep depth 500k, because R7 would drop below 1.
+  Those steps keep R7 = 1 and shorten the depth so the memory record is still
+  10 divisions. 50 µs and 100 µs have no listed depth that gives R7 = 1 (that
+  would be 125k and 250k). The deepest listed depth with an integer R7 is
+  25k / R7 = 5 and 50k / R7 = 5. The EP6 frame stays 2,012,160 bytes either
+  way. A short `wave_len` only changes how many samples at the start of each
+  slot are valid; the driver will not read past it. At 500k the captured
+  frames decimate to `depth/5`. The sigrok rate is `acquisition × wave_len / depth`.
 
 ## 8. Data frame layout (EP6 IN)
 
@@ -436,12 +493,16 @@ The libsigrok driver and `tools/vto2sr.py` replay `tools/init_steps_1v.json`
 only the follow-ups below. They do not write the EEPROM and do not send
 `0x0303330B`.
 
-- Shift-register gain bits for 1 V / 2 V / 5 V, DC bit `0x20`, channel-off
-  bit `0x02`, relay bits left set (`0xC0`). Confirmed on CH1; applied per
-  channel byte on the older ADC.
-- ADC register `0x2A` packed as one nibble per channel, from the observed
-  `0x3333` → `0x3331` change. CH1's R164 high half and R12 word 0 use the
-  three recorded values. CH2–CH4 offsets are left as the init wrote them.
+- Shift-register bytes for 5 mV/div through 10 V/div on the older ADC. The
+  idle byte is `0xC0 | gain | DC | off`. Crossing the low group (5–200 mV) and
+  the high group (500 mV–10 V) sends the relay-only byte (`0x40` or `0x80`),
+  waits 3 ms, then sends the idle byte. 1 V / 2 V / 5 V stay inside the high
+  group, so those steps are still a single write of `0xE0` / `0xE4` / `0xEC`.
+- ADC register `0x2A`, one nibble per channel, from the table in section 6.
+  The captured all-5 V word `0x3333` and the CH1 1 V / 2 V word `0x3331` are
+  unchanged. CH1 R164 uses the calibration block when it parses, and otherwise
+  the three recorded codes. R12 word 0 is still only rewritten for 1 V / 2 V /
+  5 V, with the three recorded words.
 - Depth: register 3 = depth, register 4 = {depth/2, depth/2, 0}. Register 11
   is 50000 at 500k (this capture) and depth/20 otherwise (section 14).
 - Run / stop / single on register 240. Trigger source, slope and auto/normal
@@ -450,6 +511,40 @@ only the follow-ups below. They do not write the EEPROM and do not send
   ([OPEN-QUESTIONS.md](OPEN-QUESTIONS.md)).
 - Stream sample rate reported to sigrok is `250 MHz × wave_len / depth`
   (50 MHz at the default 500k / 100000-sample frame). Volts use section 16.
+  Time/div from 1 µs to 100 ms follows section 7: register 7 and, below
+  200 µs/div, a shorter memory depth.
 
 ## 16. Verified Live USB Streaming Depth Limit
 - ✅ **Maximum live USB streaming depth (`500,000` bytes / `100,000` samples/ch):** Benchmarked pushing `R3 = 1,000,000` (`R11 = 50,000`) on `0x0105` hardware; the FPGA's fixed `2,012,160`-byte EP6 frame layout (`4 × 204,800` waveform slots) caps live USB streaming at `500,000` bytes (`100,000` samples per channel across all 4 channels). Larger `buffersize` values above `500,000` are rejected by the streaming pipeline and should remain capped at `500,000` in `api.c`.
+
+## 18. Calibration EEPROM (read-only)
+
+Factory calibration is vendor control **IN** `0xB5`, wValue `0x1000`, wIndex
+`0x56B0`, 4096 bytes. User calibration is the same read at `0x2000`. On the
+captured `0x0105` unit the two blocks match. The driver never sends control
+OUT `0xB5`.
+
+The first uint16 is CRC-16/MODBUS over the other 4094 bytes. Then a uint16
+length `0x1000`, a reserved uint16, channel count `4`, tag `0x55`, and an aux
+uint16 (`0x12E0` on this unit). Float32 tables follow, little-endian, four
+channels by the 14 scale IDs in section 6 (0.5 mV through 10 V):
+
+| Offset | Table |
+|---|---|
+| `0x00A` | `coef[4][14]`, offset-DAC coefficient |
+| `0x0EA` | `gain[4][14]`, R12 gain factor (about 2.2 on this unit) |
+| `0x21A` | `zero[20][14]`, offset-DAC zero. Rows 0–3 are CH1–CH4; later rows repeat them |
+
+A centre-screen offset DAC code is `round(zero + coef * 250)`. 250 is the
+vendor vertical-position code at mid-screen. For this unit's CH1 that is:
+
+| V/div | zero | coef | R164 |
+|---|---|---|---|
+| 1 V | 32696.256 | −4.625416 | `0x7b34` |
+| 2 V | 32691.502 | −9.317744 | `0x769a` |
+| 5 V | 32622.498 | −23.351734 | `0x68a1` |
+
+Those three codes are the ones already measured on the wire. If the CRC, the
+length, the channel count or the tag does not match, or a float is out of
+range, the driver ignores the block and keeps those three codes. `tools/dump_eeprom.py`
+prints the same tables and does not write.

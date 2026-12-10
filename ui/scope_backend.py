@@ -30,6 +30,9 @@ class ScopeWorker(QThread):
         coups = self.settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = self.settings.get("enabled", [True, False, False, False])
         cmd = ["sigrok-cli", "-d", self.driver]
+        tb = self.settings.get("timebase")
+        if tb:
+            cmd += ["--config", f"timebase={tb}"]
         if mode in ("Normal", "Single"):
             cmd += [
                 "--config", f"triggersource={self.settings['triggersource']}",

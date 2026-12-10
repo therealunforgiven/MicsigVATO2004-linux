@@ -21,9 +21,15 @@ PROBE_SCALES = {
     "Pressure (100 PSI/V)": 100.0,
 }
 
+# Coarse steps used when a reference is auto-fitted. The channel control
+# offers the full front-end list below.
 VDIV_STEPS = (("1V", 1.0), ("2V", 2.0), ("5V", 5.0))
+HARDWARE_VDIV_LABELS = (
+    "5mV", "10mV", "20mV", "50mV", "100mV", "200mV", "500mV",
+    "1V", "2V", "5V", "10V",
+)
 
-# On-screen vertical zoom. Independent of the VTO2004's 1 V / 2 V / 5 V hardware steps.
+# On-screen vertical zoom. Independent of the hardware V/div sent to the scope.
 DISPLAY_VDIV_STEPS = (
     (0.1, "100 mV/div"),
     (0.2, "200 mV/div"),
@@ -38,6 +44,8 @@ DISPLAY_VDIV_STEPS = (
 DISPLAY_VDIV_BY_LABEL = {label: value for value, label in DISPLAY_VDIV_STEPS}
 
 TIMEBASES = (
+    (1.0, "1 us/div"),
+    (2.0, "2 us/div"),
     (10.0, "10 us/div"),
     (20.0, "20 us/div"),
     (50.0, "50 us/div"),
@@ -48,6 +56,8 @@ TIMEBASES = (
     (5000.0, "5 ms/div"),
     (10000.0, "10 ms/div"),
     (20000.0, "20 ms/div"),
+    (50000.0, "50 ms/div"),
+    (100000.0, "100 ms/div"),
 )
 
 TIMEBASE_LABELS = tuple(label for _, label in TIMEBASES)
@@ -71,7 +81,17 @@ MATH_MODES = (
 )
 
 COUPLINGS = ("DC", "AC", "GND")
-VDIV_LABELS = tuple(label for label, _ in VDIV_STEPS)
+VDIV_LABELS = HARDWARE_VDIV_LABELS
+
+
+def hardware_vdiv_volts(text):
+    """Volts per division from a hardware combo label such as ``5mV`` or ``2V``."""
+    raw = str(text).strip().lower().replace(" ", "")
+    if raw.endswith("mv"):
+        return float(raw[:-2]) / 1000.0
+    if raw.endswith("v"):
+        return float(raw[:-1])
+    return float(raw)
 
 
 def apply_probe(samples, probe_mult):

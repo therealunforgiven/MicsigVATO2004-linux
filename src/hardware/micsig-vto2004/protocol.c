@@ -24,7 +24,9 @@
  * upload the user's FPGA bitstream (bit-reversed) and then replay the
  * bulk commands from init_blob.inc, which is the vendor app's start-up
  * plus the CH1 5 V -> 2 V -> 1 V changes. That leaves CH1 at 1 V/div,
- * CH2-CH4 at 5 V/div, 500k depth, register 7 = {1, 1}.
+ * CH2-CH4 at 5 V/div, 500k depth, register 7 = {1, 1}. Later V/div and
+ * timebase changes use the tables in frame.c. Calibration EEPROM is
+ * read with control IN 0xB5 and never written.
  *
  * Never writes the EEPROM (control OUT 0xB5) and never sends command
  * type 0x0303330B (the unlock).
@@ -91,11 +93,7 @@ static uint8_t rev8(uint8_t b)
 
 static double vdiv_volts(int idx)
 {
-	if (idx == VTO_VDIV_2)
-		return 2.0;
-	if (idx == VTO_VDIV_5)
-		return 5.0;
-	return 1.0;
+	return vto_vdiv_volts(idx);
 }
 
 static void ch_defaults(struct vto_ch *ch, int which)
@@ -116,10 +114,18 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 		ch_defaults(&devc->want[ch], ch);
 		ch_defaults(&devc->prog[ch], ch);
 	}
-	devc->depth_want = VTO_DEPTH_CONFIRMED;
-	devc->depth_prog = VTO_DEPTH_CONFIRMED;
-	devc->tb_idx = 0;
-	devc->r7_div_prog = 1;
+	devc->tb_idx = vto_timebase_find(200, 1000000);
+	if (devc->tb_idx < 0)
+		devc->tb_idx = 0;
+	{
+		const struct vto_tb_step *step;
+
+		step = vto_timebase_get((unsigned)devc->tb_idx);
+		devc->depth_want = step ? step->depth : VTO_DEPTH_CONFIRMED;
+		devc->depth_prog = devc->depth_want;
+		devc->r7_div_prog = step ? step->r7 : 1u;
+	}
+	vto_cal_init_defaults(&devc->cal);
 	/* Recorded R48 source field is 3. See docs/OPEN-QUESTIONS.md. */
 	devc->src_want = 3;
 	devc->src_prog = 3;
@@ -480,35 +486,73 @@ static int upload_fpga(libusb_device_handle *hdl, uint8_t *wire, size_t len)
 	return SR_OK;
 }
 
-static int read_eeprom(libusb_device_handle *hdl)
+static int read_cal_block(libusb_device_handle *hdl, uint16_t addr,
+		uint8_t *buf)
 {
-	static const uint16_t addrs[] = {
-		0x0000, 0x2000, 0x2400, 0x2800, 0x2c00,
-	};
-	unsigned i;
+	unsigned chunk;
 
-	for (i = 0; i < ARRAY_SIZE(addrs); i++) {
-		uint8_t buf[1024];
+	for (chunk = 0; chunk < 4; chunk++) {
 		int n;
 
-		n = ctrl_in(hdl, 0xb5, addrs[i], 0x56b0, buf, sizeof(buf));
-		if (n < 0)
+		n = ctrl_in(hdl, 0xb5,
+				(uint16_t)(addr + chunk * 1024u), 0x56b0,
+				buf + chunk * 1024u, 1024);
+		if (n != 1024)
 			return SR_ERR_IO;
-		if (i == 0) {
-			int k, m;
-			char hex[16 * 3 + 1];
-
-			m = n > 16 ? 16 : n;
-			for (k = 0; k < m; k++)
-				sprintf(hex + k * 3, "%02x ", buf[k]);
-			if (m)
-				hex[m * 3 - 1] = '\0';
-			else
-				hex[0] = '\0';
-			sr_info("EEPROM system info (%d bytes): %s", n, hex);
-		}
 	}
 	return SR_OK;
+}
+
+/*
+ * Control IN 0xB5 only. A missing or unreadable block leaves the verified
+ * CH1 1 V / 2 V / 5 V defaults in place and does not fail open.
+ */
+static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
+{
+	uint8_t info[64];
+	uint8_t *block;
+	struct vto_cal parsed;
+	int n;
+
+	n = ctrl_in(hdl, 0xb5, 0x0000, 0x56b0, info, sizeof(info));
+	if (n > 0) {
+		int k, m;
+		char hex[16 * 3 + 1];
+
+		m = n > 16 ? 16 : n;
+		for (k = 0; k < m; k++)
+			sprintf(hex + k * 3, "%02x ", info[k]);
+		if (m)
+			hex[m * 3 - 1] = '\0';
+		else
+			hex[0] = '\0';
+		sr_info("EEPROM system info (%d bytes): %s", n, hex);
+	} else {
+		sr_warn("EEPROM system info is unreadable. Continuing.");
+	}
+
+	block = g_malloc(VTO_CAL_BYTES);
+	if (!block)
+		return;
+	if (read_cal_block(hdl, VTO_EEPROM_FACTORY, block) == SR_OK &&
+			vto_cal_parse(&parsed, block, VTO_CAL_BYTES,
+				VTO_CAL_FACTORY)) {
+		devc->cal = parsed;
+		sr_info("Factory calibration EEPROM accepted.");
+	} else {
+		sr_warn("Factory calibration EEPROM is absent or not a "
+			"valid block. Using verified defaults.");
+	}
+	if (read_cal_block(hdl, VTO_EEPROM_USER, block) == SR_OK &&
+			vto_cal_parse(&parsed, block, VTO_CAL_BYTES,
+				VTO_CAL_USER)) {
+		devc->cal = parsed;
+		sr_info("User calibration EEPROM accepted.");
+	} else {
+		sr_warn("User calibration EEPROM is absent or not a "
+			"valid block.");
+	}
+	g_free(block);
 }
 
 static void release_usb(struct sr_dev_inst *sdi, int claimed)
@@ -575,8 +619,7 @@ SR_PRIV int vto_dev_open(struct sr_dev_inst *sdi)
 	}
 	claimed = 1;
 
-	if (read_eeprom(hdl) != SR_OK)
-		goto err;
+	read_eeprom(devc, hdl);
 	if (read_b3(hdl, st) != SR_OK)
 		goto err;
 	ver = (uint16_t)((st[4] << 8) | st[5]);
@@ -668,21 +711,45 @@ SR_PRIV int vto_dev_close(struct sr_dev_inst *sdi)
 static int prog_shift(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	uint8_t wire[4], cur[4];
-	int ch, changed;
+	uint8_t wire[4], cur[4], pulse[4];
+	int ch, changed, cross;
 
 	devc = sdi->priv;
 	changed = 0;
+	cross = 0;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		wire[ch] = vto_shift_byte(devc->want[ch].vdiv_idx,
 				devc->want[ch].coupling, devc->want[ch].enabled);
 		cur[ch] = vto_shift_byte(devc->prog[ch].vdiv_idx,
 				devc->prog[ch].coupling, devc->prog[ch].enabled);
+		/*
+		 * Channels that stay in their relay group keep the byte
+		 * already on the scope during the pulse, so a crossing
+		 * neighbour does not drop their coupling.
+		 */
+		pulse[ch] = cur[ch];
 		if (wire[ch] != cur[ch])
 			changed = 1;
+		if (vto_vdiv_relay_cross(devc->prog[ch].vdiv_idx,
+				devc->want[ch].vdiv_idx)) {
+			pulse[ch] = vto_relay_pulse_byte(devc->want[ch].vdiv_idx);
+			cross = 1;
+		}
 	}
-	if (!changed)
+	if (!changed && !cross)
 		return SR_OK;
+	/*
+	 * Crossing 5–200 mV and 500 mV–10 V: relay-only bits, ~3 ms, then
+	 * the idle byte with both relay bits set. Same-group steps (including
+	 * the captured 1 V / 2 V / 5 V changes) send the idle byte once.
+	 * 200 mV and 10 V can share an idle byte, so the pulse is based on
+	 * the group, not on the idle byte changing.
+	 */
+	if (cross) {
+		if (send_bytes_cmd(sdi, VTO_CMD_SHIFT, pulse, 4) != SR_OK)
+			return SR_ERR_IO;
+		g_usleep(3000);
+	}
 	return send_bytes_cmd(sdi, VTO_CMD_SHIFT, wire, 4);
 }
 
@@ -715,21 +782,36 @@ static int prog_ch1_offset(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	uint32_t r164[2], r12[4];
-	int ret;
+	uint16_t dac;
+	uint32_t word0;
+	int ok, ret;
 
 	devc = sdi->priv;
 	if (devc->want[0].vdiv_idx == devc->prog[0].vdiv_idx)
 		return SR_OK;
+	dac = vto_cal_r164(&devc->cal, 0, devc->want[0].vdiv_idx, &ok);
+	if (!ok) {
+		sr_warn("No offset DAC for this V/div. Leaving R164 as set.");
+		return SR_OK;
+	}
+	/* Word 0 and the low half of word 1 are the captured CH1 packing. */
 	r164[0] = 0x84488e71u;
-	r164[1] = 0x00008187u |
-		((uint32_t)vto_ch1_offset_hi(devc->want[0].vdiv_idx) << 16);
-	r12[0] = vto_ch1_r12_word0(devc->want[0].vdiv_idx);
-	r12[1] = 0x09140940u;
-	r12[2] = 0x090c184du;
-	r12[3] = 0x091c486cu;
+	r164[1] = 0x00008187u | ((uint32_t)dac << 16);
 	ret = send_fpga(sdi, 164, r164, 2);
 	if (ret != SR_OK)
 		return ret;
+	/*
+	 * R12 word 0 is confirmed only for 1 V / 2 V / 5 V. Other ranges
+	 * keep the last verified word; their gain factor is still parsed
+	 * from EEPROM for the record.
+	 */
+	word0 = vto_ch1_r12_word0(devc->want[0].vdiv_idx);
+	if (!word0)
+		return SR_OK;
+	r12[0] = word0;
+	r12[1] = 0x09140940u;
+	r12[2] = 0x090c184du;
+	r12[3] = 0x091c486cu;
 	return send_fpga(sdi, 12, r12, 4);
 }
 
@@ -753,21 +835,18 @@ static int prog_r0(const struct sr_dev_inst *sdi)
 }
 
 
-static uint32_t tb_div_for_idx(int idx)
-{
-	static const uint32_t divs[6] = { 1, 5, 10, 25, 50, 100 };
-	if (idx < 0 || idx > 5)
-		return 1;
-	return divs[idx];
-}
-
 static int prog_timebase(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc = sdi->priv;
-	uint32_t div = tb_div_for_idx(devc->tb_idx);
-	uint32_t r7[2] = { div, div };
+	const struct vto_tb_step *step;
+	uint32_t div, r7[2];
+
+	step = vto_timebase_get((unsigned)devc->tb_idx);
+	div = step ? step->r7 : 1u;
 	if (div == devc->r7_div_prog)
 		return SR_OK;
+	r7[0] = div;
+	r7[1] = div;
 	if (send_fpga(sdi, 7, r7, 2) != SR_OK)
 		return SR_ERR_IO;
 	devc->r7_div_prog = div;
@@ -1002,6 +1081,8 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 	}
 
 	n = info.wave_len;
+	if (n > VTO_MAX_SAMPLES)
+		n = VTO_MAX_SAMPLES;
 	if (devc->limits.limit_samples) {
 		uint64_t have, lim;
 
@@ -1026,7 +1107,12 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 		for (i = 0; i < n; i++) {
 			int16_t s;
 
-			s = vto_frame_sample(devc->framebuf, slot, i);
+			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+					slot, i, info.wave_len, &s) != 0) {
+				sr_err("Sample %u of slot %d is outside the frame.",
+					i, slot);
+				return SR_ERR_DATA;
+			}
 			devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
 					(double)devc->want[ch].probe);
 		}

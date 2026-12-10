@@ -61,6 +61,7 @@ struct dev_context {
 	uint64_t depth_want;
 	uint64_t depth_prog;
 	int tb_idx;
+	struct vto_cal cal;
 	uint32_t r7_div_prog;
 	int src_want;
 	int src_prog;

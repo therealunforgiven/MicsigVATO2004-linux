@@ -61,7 +61,9 @@ from reference_math import (
     METRIC_NAMES,
     PROBE_SCALES,
     TIMEBASE_LABELS,
+    VDIV_LABELS,
     choose_display_vdiv,
+    hardware_vdiv_volts,
     suggest_hardware_scale,
     suggest_timebase,
     timebase_to_us,
@@ -285,7 +287,9 @@ class OscilloscopeWindow(QMainWindow):
         self.toolbar.addWidget(self.auto_scale_btn)
         self.toolbar.addWidget(QLabel(" V/div "))
         self.screen_vdiv_cb = QComboBox()
-        self.screen_vdiv_cb.setToolTip("On-screen vertical zoom. Hardware V/div stays 1 V, 2 V, or 5 V.")
+        self.screen_vdiv_cb.setToolTip(
+            "On-screen vertical zoom. Does not change the hardware V/div sent to the scope."
+        )
         self.screen_vdiv_cb.addItem("Auto")
         for _value, label in DISPLAY_VDIV_STEPS:
             self.screen_vdiv_cb.addItem(label)
@@ -359,7 +363,10 @@ class OscilloscopeWindow(QMainWindow):
             cb.setStyleSheet(f"color: {CH_COLORS[name]}; font-weight: bold;")
             cb.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
             vd = QComboBox()
-            vd.addItems(["1V", "2V", "5V"])
+            vd.addItems(list(VDIV_LABELS))
+            vd.blockSignals(True)
+            vd.setCurrentText("1V" if i == 0 else "5V")
+            vd.blockSignals(False)
             vd.currentTextChanged.connect(self.push_settings)
             cp = QComboBox()
             cp.addItems(["DC", "AC", "GND"])
@@ -893,7 +900,7 @@ class OscilloscopeWindow(QMainWindow):
 
         ``Auto`` follows hardware V/div times the probe factor (1 V/div with a
         10X probe is 10 V per division). A toolbar choice zooms the Y axis only
-        and does not change the 1 V / 2 V / 5 V setting sent to the scope.
+        and does not change the hardware V/div sent to the scope.
         """
         if self._screen_vdiv is not None:
             return self._screen_vdiv
@@ -901,9 +908,8 @@ class OscilloscopeWindow(QMainWindow):
         for index, on in enumerate(enabled):
             if not on:
                 continue
-            text = self.ch_vdiv[index].currentText().upper().replace("V", "").strip()
             try:
-                hw = float(text)
+                hw = hardware_vdiv_volts(self.ch_vdiv[index].currentText())
             except ValueError:
                 hw = 1.0
             scales.append(max(hw, 1e-6) * float(probe_mults[index]))

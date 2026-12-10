@@ -22,6 +22,7 @@
 #include <libsigrok/libsigrok.h>
 #endif
 
+#include <string.h>
 #include "frame.h"
 
 static uint16_t rd_le16(const uint8_t *p)
@@ -80,13 +81,31 @@ SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
 	return 0;
 }
 
+SR_PRIV int vto_frame_read_sample(const uint8_t *buf, size_t len, int slot,
+		uint32_t index, uint32_t wave_len, int16_t *out)
+{
+	size_t off;
+
+	if (!buf || !out || slot < 0 || slot >= VTO_CHANNELS)
+		return -1;
+	if (wave_len > VTO_MAX_SAMPLES || index >= wave_len)
+		return -1;
+	off = (size_t)VTO_WAVE_OFFSET + (size_t)slot * VTO_SLOT_BYTES +
+		(size_t)index * 2u;
+	if (off + 2u > len)
+		return -1;
+	*out = (int16_t)rd_le16(buf + off);
+	return 0;
+}
+
 SR_PRIV int16_t vto_frame_sample(const uint8_t *buf, int slot, uint32_t index)
 {
-	const uint8_t *p;
+	int16_t sample;
 
-	p = buf + VTO_WAVE_OFFSET + (size_t)slot * VTO_SLOT_BYTES +
-		(size_t)index * 2u;
-	return (int16_t)rd_le16(p);
+	if (vto_frame_read_sample(buf, VTO_FRAME_BYTES, slot, index,
+			VTO_MAX_SAMPLES, &sample) != 0)
+		return 0;
+	return sample;
 }
 
 SR_PRIV double vto_sample_to_volts(int16_t sample, double volts_per_div,
@@ -95,20 +114,136 @@ SR_PRIV double vto_sample_to_volts(int16_t sample, double volts_per_div,
 	return (double)sample * volts_per_div * probe / (double)VTO_PX_PER_DIV;
 }
 
+/*
+ * FX2 0x0105 (older ADC) front end, from the vendor gain table.
+ * relay 0x40 is the low group (5–200 mV); 0x80 is the high group
+ * (500 mV–10 V). The idle shift byte ORs both relay bits (0xC0).
+ * 1 V / 2 V / 5 V match the hardware capture.
+ */
+static const struct vto_vdiv_info vto_vdivs[VTO_VDIV_COUNT] = {
+	{ 5, 1000, 0x00, 5, 0x40 },
+	{ 10, 1000, 0x00, 3, 0x40 },
+	{ 20, 1000, 0x00, 1, 0x40 },
+	{ 50, 1000, 0x08, 1, 0x40 },
+	{ 100, 1000, 0x0c, 3, 0x40 },
+	{ 200, 1000, 0x0c, 1, 0x40 },
+	{ 500, 1000, 0x00, 3, 0x80 },
+	{ 1, 1, 0x00, 1, 0x80 },
+	{ 2, 1, 0x04, 1, 0x80 },
+	{ 5, 1, 0x0c, 3, 0x80 },
+	{ 10, 1, 0x0c, 1, 0x80 },
+};
+
+/*
+ * 4-channel timebases. R7 = 2.5e9 * (time/div) / depth, and the record
+ * spans 10 divisions. 200 µs–20 ms are the steps checked on hardware at
+ * 500k depth. Faster steps keep R7 = 1 by shortening depth. 50 µs and
+ * 100 µs have no R7 = 1 depth in the supported list; the deepest depth
+ * that still yields an integer R7 is used.
+ */
+static const struct vto_tb_step vto_timebases[] = {
+	{ 1, 1000000, 1, 2500 },
+	{ 2, 1000000, 1, 5000 },
+	{ 10, 1000000, 1, 25000 },
+	{ 20, 1000000, 1, 50000 },
+	{ 50, 1000000, 5, 25000 },
+	{ 100, 1000000, 5, 50000 },
+	{ 200, 1000000, 1, 500000 },
+	{ 1, 1000, 5, 500000 },
+	{ 2, 1000, 10, 500000 },
+	{ 5, 1000, 25, 500000 },
+	{ 10, 1000, 50, 500000 },
+	{ 20, 1000, 100, 500000 },
+	{ 50, 1000, 250, 500000 },
+	{ 100, 1000, 500, 500000 },
+};
+
+SR_PRIV unsigned vto_vdiv_count(void)
+{
+	return VTO_VDIV_COUNT;
+}
+
+SR_PRIV const struct vto_vdiv_info *vto_vdiv_get(unsigned idx)
+{
+	if (idx >= VTO_VDIV_COUNT)
+		return NULL;
+	return &vto_vdivs[idx];
+}
+
+SR_PRIV double vto_vdiv_volts(int vdiv_idx)
+{
+	const struct vto_vdiv_info *d;
+
+	d = vto_vdiv_get((unsigned)vdiv_idx);
+	if (!d || !d->den)
+		return 1.0;
+	return (double)d->num / (double)d->den;
+}
+
+SR_PRIV int vto_vdiv_relay_group(int vdiv_idx)
+{
+	const struct vto_vdiv_info *d;
+
+	d = vto_vdiv_get((unsigned)vdiv_idx);
+	if (!d)
+		return 1;
+	return d->relay == 0x40 ? 0 : 1;
+}
+
+SR_PRIV int vto_vdiv_relay_cross(int from_idx, int to_idx)
+{
+	if (from_idx == to_idx)
+		return 0;
+	return vto_vdiv_relay_group(from_idx) != vto_vdiv_relay_group(to_idx);
+}
+
+SR_PRIV uint8_t vto_relay_pulse_byte(int vdiv_idx)
+{
+	const struct vto_vdiv_info *d;
+
+	d = vto_vdiv_get((unsigned)vdiv_idx);
+	if (!d)
+		return 0x80;
+	return d->relay;
+}
+
+SR_PRIV unsigned vto_timebase_count(void)
+{
+	return (unsigned)(sizeof(vto_timebases) / sizeof(vto_timebases[0]));
+}
+
+SR_PRIV const struct vto_tb_step *vto_timebase_get(unsigned idx)
+{
+	if (idx >= vto_timebase_count())
+		return NULL;
+	return &vto_timebases[idx];
+}
+
+SR_PRIV int vto_timebase_find(uint64_t num, uint64_t den)
+{
+	unsigned i;
+
+	for (i = 0; i < vto_timebase_count(); i++) {
+		if (vto_timebases[i].num == num && vto_timebases[i].den == den)
+			return (int)i;
+	}
+	return -1;
+}
+
 SR_PRIV uint8_t vto_shift_byte(int vdiv_idx, int coupling, int enabled)
 {
+	const struct vto_vdiv_info *d;
 	uint8_t b;
 
-	/* Both relay bits set: the idle value. Live V/div changes do not pulse. */
+	/* Both relay bits set. A group change pulses before this byte. */
 	b = 0xc0;
+	d = vto_vdiv_get((unsigned)vdiv_idx);
+	if (d)
+		b |= d->gain_bits;
 	if (coupling == VTO_COUP_DC)
 		b |= 0x20;
 	if (!enabled)
 		b |= 0x02;
-	if (vdiv_idx == VTO_VDIV_2)
-		b |= 0x04;
-	else if (vdiv_idx == VTO_VDIV_5)
-		b |= 0x0c;
 	return b;
 }
 
@@ -118,14 +253,17 @@ SR_PRIV uint16_t vto_adc_2a(const int vdiv_idx[4])
 	int ch;
 
 	/*
-	 * The 5 V -> 1 V capture changed 0x3333 into 0x3331, which is CH1's
-	 * nibble (3 = 5 V, 1 = 1 V or 2 V) with the other channels left at
-	 * 5 V. CH2-CH4 use the same packing; that part is not separately
-	 * confirmed.
+	 * One nibble per channel, CH1 in the low nibble. The 5 V capture
+	 * was 0x3333; CH1 leaving 5 V for 1 V or 2 V became 0x3331.
 	 */
 	v = 0;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
-		unsigned nib = (vdiv_idx[ch] == VTO_VDIV_5) ? 3u : 1u;
+		const struct vto_vdiv_info *d;
+		unsigned nib = 1;
+
+		d = vto_vdiv_get((unsigned)vdiv_idx[ch]);
+		if (d)
+			nib = d->adc_nibble;
 		v |= (uint16_t)(nib << (4 * ch));
 	}
 	return v;
@@ -134,20 +272,24 @@ SR_PRIV uint16_t vto_adc_2a(const int vdiv_idx[4])
 SR_PRIV uint16_t vto_ch1_offset_hi(int vdiv_idx)
 {
 	/* R164 word 1, high half, from the 5 V -> 2 V -> 1 V capture. */
-	static const uint16_t hi[3] = { 0x7b34, 0x769a, 0x68a1 };
-
-	if (vdiv_idx < 0 || vdiv_idx > 2)
-		return 0;
-	return hi[vdiv_idx];
+	if (vdiv_idx == VTO_VDIV_1)
+		return 0x7b34;
+	if (vdiv_idx == VTO_VDIV_2)
+		return 0x769a;
+	if (vdiv_idx == VTO_VDIV_5)
+		return 0x68a1;
+	return 0;
 }
 
 SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx)
 {
-	static const uint32_t w0[3] = { 0x091791ccu, 0x090b913bu, 0x09079125u };
-
-	if (vdiv_idx < 0 || vdiv_idx > 2)
-		return 0;
-	return w0[vdiv_idx];
+	if (vdiv_idx == VTO_VDIV_1)
+		return 0x091791ccu;
+	if (vdiv_idx == VTO_VDIV_2)
+		return 0x090b913bu;
+	if (vdiv_idx == VTO_VDIV_5)
+		return 0x09079125u;
+	return 0;
 }
 
 SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth)
@@ -230,4 +372,183 @@ SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe)
 		code = 65535.0;
 	ic = (long)(code + 0.5);
 	return (uint16_t)ic;
+}
+
+/* CRC-16/MODBUS (poly 0xA001, init 0xFFFF). Covers every byte after the CRC. */
+static uint16_t cal_crc16(const uint8_t *buf, size_t len)
+{
+	uint16_t crc = 0xffff;
+	size_t i;
+	int b;
+
+	for (i = 0; i < len; i++) {
+		crc ^= buf[i];
+		for (b = 0; b < 8; b++) {
+			if (crc & 1)
+				crc = (uint16_t)((crc >> 1) ^ 0xa001);
+			else
+				crc >>= 1;
+		}
+	}
+	return crc;
+}
+
+static float rd_f32(const uint8_t *p)
+{
+	union {
+		uint32_t u;
+		float f;
+	} v;
+
+	v.u = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+		((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+	return v.f;
+}
+
+static int cal_float_ok(float v)
+{
+	return v == v && v < 1.0e20f && v > -1.0e20f;
+}
+
+static int32_t cal_round(double x)
+{
+	if (x >= 0.0)
+		return (int32_t)(x + 0.5);
+	return (int32_t)(x - 0.5);
+}
+
+SR_PRIV void vto_cal_init_defaults(struct vto_cal *cal)
+{
+	if (!cal)
+		return;
+	memset(cal, 0, sizeof(*cal));
+	cal->source = VTO_CAL_NONE;
+}
+
+/*
+ * 4096-byte factory (0x1000) / user (0x2000) block from a 0x0105 unit.
+ *
+ *   0x000  uint16  CRC-16/MODBUS of bytes [2, 4096)
+ *   0x002  uint16  length 0x1000
+ *   0x004  uint16  reserved 0
+ *   0x006  uint8   channel count 4
+ *   0x007  uint8   tag 0x55
+ *   0x008  uint16  aux (0x12e0 on the captured unit; not required)
+ *   0x00A  float   coef[4][14]   offset DAC coefficient
+ *   0x0EA  float   gain[4][14]   R12 gain factor (~2.2)
+ *   0x1CA  12 bytes section gap (0x3f, 0x1a on the captured unit)
+ *   0x1D6  float   fine_gain[17]
+ *   0x21A  float   zero[20][14]  offset-DAC zero; rows 0..3 are CH1..CH4
+ *                                and the later rows repeat those four
+ *
+ * Scale order is 0.5 mV .. 10 V. Centre-screen R164 high half is
+ * round(zero + coef * 250). That reproduces the captured CH1 codes
+ * 0x7b34 / 0x769a / 0x68a1 at 1 V / 2 V / 5 V.
+ */
+SR_PRIV int vto_cal_parse(struct vto_cal *cal, const uint8_t *buf, size_t len,
+		int source)
+{
+	struct vto_cal out;
+	uint16_t crc, length;
+	int ch, range, valid;
+
+	if (!cal || !buf || len < VTO_CAL_BYTES)
+		return 0;
+	crc = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+	if (cal_crc16(buf + 2, VTO_CAL_BYTES - 2) != crc)
+		return 0;
+	length = (uint16_t)buf[2] | ((uint16_t)buf[3] << 8);
+	if (length != VTO_CAL_BYTES || buf[6] != VTO_CHANNELS || buf[7] != 0x55)
+		return 0;
+
+	memset(&out, 0, sizeof(out));
+	out.source = source;
+	valid = 0;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		for (range = 0; range < VTO_CAL_RANGES; range++) {
+			const uint8_t *coef_p, *gain_p, *zero_p;
+			struct vto_cal_point *pt;
+			unsigned idx = (unsigned)(ch * VTO_CAL_RANGES + range);
+
+			coef_p = buf + 0x0a + idx * 4u;
+			gain_p = buf + 0x0ea + idx * 4u;
+			zero_p = buf + 0x21a + idx * 4u;
+			pt = &out.ch[ch][range];
+			pt->coef = rd_f32(coef_p);
+			pt->gain = rd_f32(gain_p);
+			pt->zero = rd_f32(zero_p);
+			if (!cal_float_ok(pt->coef) || !cal_float_ok(pt->gain) ||
+					!cal_float_ok(pt->zero))
+				return 0;
+			if (pt->zero < 20000.0f || pt->zero > 45000.0f)
+				return 0;
+			if (pt->gain < 0.5f || pt->gain > 8.0f)
+				return 0;
+			if (pt->coef < -500.0f || pt->coef > 500.0f)
+				return 0;
+			pt->valid = 1;
+			valid++;
+		}
+	}
+	if (valid != VTO_CHANNELS * VTO_CAL_RANGES)
+		return 0;
+	*cal = out;
+	return 1;
+}
+
+SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
+		int *ok)
+{
+	int range;
+	const struct vto_cal_point *pt;
+	int32_t code;
+	uint16_t hard;
+
+	if (ok)
+		*ok = 0;
+	if (ch < 0 || ch >= VTO_CHANNELS)
+		return 0;
+	range = vdiv_idx + VTO_CAL_DRIVER_BASE;
+	if (cal && range >= 0 && range < VTO_CAL_RANGES) {
+		pt = &cal->ch[ch][range];
+		if (pt->valid) {
+			code = cal_round((double)pt->zero +
+					(double)pt->coef * (double)VTO_YPOS_CENTER);
+			if (code < 0)
+				code = 0;
+			if (code > 65535)
+				code = 65535;
+			if (ok)
+				*ok = 1;
+			return (uint16_t)code;
+		}
+	}
+	if (ch == 0) {
+		hard = vto_ch1_offset_hi(vdiv_idx);
+		if (hard) {
+			if (ok)
+				*ok = 1;
+			return hard;
+		}
+	}
+	return 0;
+}
+
+SR_PRIV float vto_cal_gain(const struct vto_cal *cal, int ch, int vdiv_idx,
+		int *ok)
+{
+	int range;
+
+	if (ok)
+		*ok = 0;
+	if (!cal || ch < 0 || ch >= VTO_CHANNELS)
+		return 0.0f;
+	range = vdiv_idx + VTO_CAL_DRIVER_BASE;
+	if (range < 0 || range >= VTO_CAL_RANGES)
+		return 0.0f;
+	if (!cal->ch[ch][range].valid)
+		return 0.0f;
+	if (ok)
+		*ok = 1;
+	return cal->ch[ch][range].gain;
 }
