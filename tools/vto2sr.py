@@ -24,7 +24,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from vto_frame import header, channels, sample_to_volts  # noqa: E402
+from vto_frame import header, channels, sample_to_volts, delivered_hz  # noqa: E402
 from vto_srzip import write_session  # noqa: E402
 
 ACQ_HZ = 250_000_000
@@ -46,7 +46,7 @@ def parse_vdivs(text):
 def delivered_rate(wave_len, depth, acq_hz):
     if not wave_len or not depth:
         raise ValueError("cannot compute a sample rate")
-    return acq_hz * wave_len // depth
+    return delivered_hz(acq_hz, depth, wave_len)
 
 
 def frames_to_volts(frames, vdivs, probe):

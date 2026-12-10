@@ -46,7 +46,9 @@ was written: there was no scope attached.
 5. **Register 11 versus depth.** Screen-matched depth changes wrote
    R11 = depth/20. The 500k capture has R11 = 50000, which is depth/10.
    The driver uses 50000 at 500k and depth/20 for the other listed depths
-   (1k, 2.5k, 5k, 10k, 25k, 50k, 100k).
+   (1k, 2.5k, 5k, 10k, 25k, 50k, 100k). The live short-depth failure was the
+   commit order (R7 has to be rewritten after R3/R10/R4/R16/R11), not this
+   ratio. Register 1 is still not written.
 
 6. **Samples per frame.** `wave_len = depth/5` (100000 samples at 500k) is
    confirmed for that one capture. At depth 1k and 20k, `wave_len` stayed
@@ -61,9 +63,11 @@ was written: there was no scope attached.
    crosses the low and high groups. ADC `0x2A` nibbles follow that table.
    CH1's R164 code comes from the calibration EEPROM when the block parses
    (`round(zero + coef * 250)`), which matches the captured `0x7b34` /
-   `0x769a` / `0x68a1`. R12 word 0 is still rewritten only for 1 V / 2 V /
-   5 V. CH2–CH4 offset registers are parsed but not rewritten. The steps
-   other than 1 V / 2 V / 5 V have not been re-checked on a scope.
+   `0x769a` / `0x68a1`. R12 is written in the same step: the three captured
+   words for 1 V / 2 V / 5 V, and a gain-ratio word for the other ranges.
+   10 V/div sends ADC nibble 3, not 1. CH2–CH4 offset registers are parsed
+   but not rewritten. The steps other than 1 V / 2 V / 5 V still need a
+   scope check after the live offset and 10 V faults.
 
 8. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
    and clear for AC and GND. Register 0 bits 21–24 are set only for GND
@@ -75,8 +79,11 @@ was written: there was no scope attached.
    `R7 = 2.5e9 * (time/div) / depth` for 1 µs/div through 100 ms/div.
    200 µs–20 ms at 500k depth are the steps checked on hardware. Faster
    steps shorten the depth so R7 stays an integer; 50 ms and 100 ms use
-   R7 = 250 and 500 at 500k. Register 1 is still never written. Register 7
-   = {500, 200} from a different startup is not what these steps send.
+   R7 = 250 and 500 at 500k. Register 1 is still never written, on purpose:
+   the init replay has no R1 write, and the live bug was R7 not being
+   rewritten after the shorter depth. Register 7 = {500, 200} from a
+   different startup is not what these steps send. A frame longer than
+   `depth/5` cannot report a sample rate above `250 MHz / R7`.
 
 10. **Frame sync.** Header word 0 is described as the register 240 counter.
     The driver logs a mismatch and still uses a frame whose waveform-valid

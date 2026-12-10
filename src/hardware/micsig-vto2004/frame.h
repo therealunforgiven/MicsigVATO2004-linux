@@ -144,6 +144,8 @@ struct vto_cal {
 SR_PRIV unsigned vto_vdiv_count(void);
 SR_PRIV const struct vto_vdiv_info *vto_vdiv_get(unsigned idx);
 SR_PRIV double vto_vdiv_volts(int vdiv_idx);
+/* Match num/den even when the fraction is reduced (1/5 == 200 mV). */
+SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den);
 /* 0 = low relay group (5–200 mV), 1 = high (500 mV–10 V). */
 SR_PRIV int vto_vdiv_relay_group(int vdiv_idx);
 SR_PRIV int vto_vdiv_relay_cross(int from_idx, int to_idx);
@@ -160,6 +162,33 @@ SR_PRIV uint8_t vto_shift_byte(int vdiv_idx, int coupling, int enabled);
 SR_PRIV uint16_t vto_adc_2a(const int vdiv_idx[4]);
 SR_PRIV uint16_t vto_ch1_offset_hi(int vdiv_idx);
 SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx);
+/*
+ * CH1 R12 word 0 for this step. Captured 1 V / 2 V / 5 V words win.
+ * Any other range with an EEPROM gain builds the high half from that
+ * gain and keeps the CH1 trim from the 1 V capture in the low half.
+ * Returns 0 when this range has neither.
+ */
+SR_PRIV uint32_t vto_ch1_r12_word(int vdiv_idx, float gain, int have_gain);
+/* Centre-screen DAC codes outside this band are not written. */
+SR_PRIV int vto_r164_in_range(uint16_t code);
+
+/*
+ * One FPGA write in the depth-commit sequence. Register 1 is never
+ * included: the 465-command init replay does not write it.
+ */
+struct vto_reg_step {
+	uint16_t reg;
+	uint8_t nwords;
+	uint32_t w[3];
+};
+
+/*
+ * Order the FPGA latches, matching the init replay's depth block with
+ * register 7 last so a shorter depth is committed even when the divider
+ * value does not change. Returns the step count, or 0 if cap is too small.
+ */
+SR_PRIV unsigned vto_depth_commit_steps(uint32_t depth, uint32_t r7,
+		struct vto_reg_step *steps, unsigned cap);
 
 /*
  * Read one waveform sample. Returns 0 and writes *out, or -1 if the index
@@ -177,6 +206,13 @@ SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
 		int *ok);
 SR_PRIV float vto_cal_gain(const struct vto_cal *cal, int ch, int vdiv_idx,
 		int *ok);
+/*
+ * Factory is the baseline. A user cell whose coef is the block's filler
+ * value (the same coef on many ranges) does not replace a factory cell.
+ * A user cell with its own coef does. Either argument may be NULL.
+ */
+SR_PRIV void vto_cal_merge(struct vto_cal *dst, const struct vto_cal *factory,
+		const struct vto_cal *user);
 SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth);
 SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 		uint32_t wave_len);

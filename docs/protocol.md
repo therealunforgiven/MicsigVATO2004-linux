@@ -243,12 +243,26 @@ ADC register `0x2A` (42) is one nibble per channel, CH1 in the low nibble.
 | 1 V | high | `0x00` | `0x80` | `0xE0` | 1 |
 | 2 V | high | `0x04` | `0x84` | `0xE4` | 1 |
 | 5 V | high | `0x0C` | `0x8C` | `0xEC` | 3 |
-| 10 V | high | `0x0C` | `0x8C` | `0xEC` | 1 |
+| 10 V | high | `0x0C` | `0x8C` | `0xEC` | 3 |
 
 1 V, 2 V and 5 V are the steps checked on hardware (`0xE0` / `0xE4` / `0xEC`, ADC
 nibble 1 / 1 / 3). The datasheet starts at 5 mV/div, so 0.5–2 mV stay out of the
 driver list. Sub-5 mV shift bytes in the old app table are the low-group `0x40`
 pulse with gain `0x00`.
+
+10 V/div on FX2 `0x0105` does **not** use ADC nibble 1. That nibble is the low
+nibble of the LS08D1500 shift byte `0x81`, and it is the wrong value for this
+older ADC. 10 V has the same gain bits as 5 V (`0x0C`, idle byte `0xEC`). The
+only captured high-group partner for those bits is nibble 3 (`0x3333` when the
+other channels are also nibble 3). Writing nibble 1 with that high-group gain
+wedged the FPGA on the live unit: `sigrok-cli -c vdiv=10v` returned no frames,
+and every later capture, including plain 1 V/div, received a single settle
+frame and then timed out until the USB cable was unplugged. The shift byte
+itself is the same `0xEC` already proven at 5 V, and there is no relay pulse
+(10 V and 5 V are both the high group). The driver therefore sends nibble 3.
+The analogue gain of that encoding matches 5 V/div, so a 10 V/div trace is
+about twice as tall as a true 10 V range until a capture shows a safe nibble
+that is actually 10 V.
 
 LS08D1500 (FX2 low byte ≥ 6), byte as sent by that app, not used by this driver:
 
@@ -302,7 +316,21 @@ and `0xD1D1D1D1` on LS08D1500. After the shift register it updates ADC register
   25k / R7 = 5 and 50k / R7 = 5. The EP6 frame stays 2,012,160 bytes either
   way. A short `wave_len` only changes how many samples at the start of each
   slot are valid; the driver will not read past it. At 500k the captured
-  frames decimate to `depth/5`. The sigrok rate is `acquisition × wave_len / depth`.
+  frames decimate to `depth/5`. The sigrok rate is `acquisition × wave_len / depth`,
+  and it is never reported above the acquisition clock.
+
+The 465-command init replay leaves depth 500k and R7 = {1, 1}. It never writes
+register 1 (`TIME_SCALE`). Every depth block in that replay is register 3, then
+register 10 = 0, register 4 = {depth/2, depth/2, 0}, register 16 = 0, register 7,
+register 11. On the live `0x0105` unit the short depths (2.5k, 5k, 25k, 50k)
+did not take effect: the FPGA still returned `wave_len = 100000`. The driver
+had been writing R7 first and then skipping it whenever the divider was already
+1, so the new R3 never committed. The commit order is now R3, R10, R4, R16,
+R11, and R7 last, including when the divider value does not change. Register 11
+stays 50000 at 500k and depth/20 otherwise. If a frame is still longer than
+`depth/5`, `vto_delivered_hz()` caps the reported rate at the acquisition clock
+(`250 MHz / R7`). That is what stopped 20 µs / 10 µs / 1 µs from being reported
+as 500 MHz, 1 GHz and 10 GHz.
 
 ## 8. Data frame layout (EP6 IN)
 
@@ -500,19 +528,29 @@ only the follow-ups below. They do not write the EEPROM and do not send
   group, so those steps are still a single write of `0xE0` / `0xE4` / `0xEC`.
 - ADC register `0x2A`, one nibble per channel, from the table in section 6.
   The captured all-5 V word `0x3333` and the CH1 1 V / 2 V word `0x3331` are
-  unchanged. CH1 R164 uses the calibration block when it parses, and otherwise
-  the three recorded codes. R12 word 0 is still only rewritten for 1 V / 2 V /
-  5 V, with the three recorded words.
-- Depth: register 3 = depth, register 4 = {depth/2, depth/2, 0}. Register 11
-  is 50000 at 500k (this capture) and depth/20 otherwise (section 14).
+  unchanged. 10 V/div also sends nibble 3 (see section 6); nibble 1 wedged
+  the FPGA. CH1 R164 and R12 are written as a pair. The three captured R12
+  words are kept for 1 V / 2 V / 5 V. Other ranges build R12's high half from
+  the EEPROM gain relative to the 1 V capture (`0x0917` at gain ≈ 2.26835)
+  and keep that capture's CH1 low half `0x91CC`. A DAC code outside
+  `0x4000..0xC000` is not written, and neither register is written unless
+  both halves of the pair exist. Writing R164 alone, with R12 left at the
+  1 V word, is what shifted the 200 mV trace to about −7 V while the
+  peak-to-peak voltage stayed near the real 2.9 V: the pixel span did grow
+  with the attenuator (about 16 counts at 1 V to about 77 counts at 200 mV,
+  probe ×10), and `sample × V/div × probe / 55` was already the right scale.
+- Depth: register 3, then 10 (0), 4 `{depth/2, depth/2, 0}`, 16 (0), 11, and
+  register 7 last. Register 11 is 50000 at 500k and depth/20 otherwise.
+  Register 1 is not written. The reported rate cannot exceed `250 MHz / R7`.
 - Run / stop / single on register 240. Trigger source, slope and auto/normal
   use the register 48 fields in section 13; the recorded word is the default.
   Which value is auto, and which source number is CH1, still needs a check
   ([OPEN-QUESTIONS.md](OPEN-QUESTIONS.md)).
-- Stream sample rate reported to sigrok is `250 MHz × wave_len / depth`
+- Stream sample rate reported to sigrok is `acquisition × wave_len / depth`,
+  capped at the acquisition clock when `wave_len` exceeds `depth/5`
   (50 MHz at the default 500k / 100000-sample frame). Volts use section 16.
-  Time/div from 1 µs to 100 ms follows section 7: register 7 and, below
-  200 µs/div, a shorter memory depth.
+  Time/div from 1 µs to 100 ms follows section 7: register 7 is written
+  after the depth registers, including when the divider stays 1.
 
 ## 16. Verified Live USB Streaming Depth Limit
 - ✅ **Maximum live USB streaming depth (`500,000` bytes / `100,000` samples/ch):** Benchmarked pushing `R3 = 1,000,000` (`R11 = 50,000`) on `0x0105` hardware; the FPGA's fixed `2,012,160`-byte EP6 frame layout (`4 × 204,800` waveform slots) caps live USB streaming at `500,000` bytes (`100,000` samples per channel across all 4 channels). Larger `buffersize` values above `500,000` are rejected by the streaming pipeline and should remain capped at `500,000` in `api.c`.
@@ -548,3 +586,11 @@ Those three codes are the ones already measured on the wire. If the CRC, the
 length, the channel count or the tag does not match, or a float is out of
 range, the driver ignores the block and keeps those three codes. `tools/dump_eeprom.py`
 prints the same tables and does not write.
+
+Factory is the baseline. User replaces a cell only when that cell's coef is
+not the filler value repeated across the block (eight or more cells sharing
+one coef). A CRC-valid user image whose other ranges are still the placeholder
+coef therefore does not wipe the factory 200 mV / 500 mV / 50 mV / 10 V codes.
+A user cell with its own coef does replace factory. Driver index 0 is EEPROM
+scale 3 (5 mV); 200 mV is scale 8, 500 mV is scale 9, 50 mV is scale 6 and
+10 V is scale 13.

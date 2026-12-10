@@ -112,6 +112,53 @@ static void build_cal_block(uint8_t *buf)
 	put_u16(buf, 0, crc);
 }
 
+static void put_f32(uint8_t *p, unsigned off, float v)
+{
+	union {
+		uint32_t u;
+		float f;
+	} x;
+
+	x.f = v;
+	put_u32(p, off, x.u);
+}
+
+static void seal_cal(uint8_t *buf)
+{
+	put_u16(buf, 0, crc16_modbus(buf + 2, VTO_CAL_BYTES - 2));
+}
+
+static void set_ch1_cell(uint8_t *buf, unsigned range, float zero, float coef,
+		float gain)
+{
+	put_f32(buf, 0x0a + range * 4, coef);
+	put_f32(buf, 0x0ea + range * 4, gain);
+	put_f32(buf, 0x21a + range * 4, zero);
+	seal_cal(buf);
+}
+
+static void build_flat_block(uint8_t *buf)
+{
+	unsigned ch, range;
+	uint16_t crc;
+
+	memset(buf, 0, VTO_CAL_BYTES);
+	put_u16(buf, 2, VTO_CAL_BYTES);
+	buf[6] = VTO_CHANNELS;
+	buf[7] = 0x55;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		for (range = 0; range < VTO_CAL_RANGES; range++) {
+			unsigned idx = ch * VTO_CAL_RANGES + range;
+
+			put_f32(buf, 0x0a + idx * 4, -1.0f);
+			put_f32(buf, 0x0ea + idx * 4, 2.25f);
+			put_f32(buf, 0x21a + idx * 4, 32768.0f);
+		}
+	}
+	crc = crc16_modbus(buf + 2, VTO_CAL_BYTES - 2);
+	put_u16(buf, 0, crc);
+}
+
 int main(void)
 {
 	uint8_t *buf;
@@ -254,9 +301,19 @@ int main(void)
 	vdivs[0] = VTO_VDIV_10MV;
 	expect_int("adc ch1 10mV", vto_adc_2a(vdivs), 0x3333);
 	vdivs[0] = VTO_VDIV_10;
-	expect_int("adc ch1 10V", vto_adc_2a(vdivs), 0x3331);
+	expect_int("adc ch1 10V", vto_adc_2a(vdivs), 0x3333);
 	vdivs[0] = VTO_VDIV_500MV;
 	expect_int("adc ch1 500mV", vto_adc_2a(vdivs), 0x3333);
+	{
+		const struct vto_vdiv_info *d10 = vto_vdiv_get(VTO_VDIV_10);
+		const struct vto_vdiv_info *d5 = vto_vdiv_get(VTO_VDIV_5);
+
+		expect_int("10V gain matches 5V", d10->gain_bits, d5->gain_bits);
+		expect_int("10V nibble is 5V nibble", d10->adc_nibble, 3);
+		expect_int("10V nibble not LS08 0x81", d10->adc_nibble == 0x81, 0);
+		expect_int("10V relay high", d10->relay, 0x80);
+		expect_int("10V shift", vto_shift_byte(VTO_VDIV_10, VTO_COUP_DC, 1), 0xec);
+	}
 
 	{
 		unsigned i;
@@ -304,6 +361,68 @@ int main(void)
 		expect_int("delivered 100ms",
 			vto_delivered_hz(250000000ull / 500u, 500000, 100000),
 			100000ull);
+		/* FPGA kept wave_len 100000. Do not report 500 MHz..10 GHz. */
+		expect_int("cap 20us",
+			vto_delivered_hz(250000000ull, 50000, 100000),
+			250000000ull);
+		expect_int("cap 10us",
+			vto_delivered_hz(250000000ull, 25000, 100000),
+			250000000ull);
+		expect_int("cap 2us",
+			vto_delivered_hz(250000000ull, 5000, 100000),
+			250000000ull);
+		expect_int("cap 1us",
+			vto_delivered_hz(250000000ull, 2500, 100000),
+			250000000ull);
+		expect_int("cap 50us",
+			vto_delivered_hz(250000000ull / 5u, 25000, 100000),
+			250000000ull / 5u);
+		expect_int("cap 100us",
+			vto_delivered_hz(250000000ull / 5u, 50000, 100000),
+			250000000ull / 5u);
+		expect_int("20us when depth stuck",
+			vto_delivered_hz(250000000ull, 50000, 10000),
+			50000000ull);
+	}
+
+	{
+		struct vto_reg_step steps[6];
+		unsigned n, i, saw_r1;
+
+		n = vto_depth_commit_steps(2500, 1, steps, 6);
+		expect_int("commit count", n, 6);
+		expect_int("commit R3", steps[0].reg, 3);
+		expect_int("commit R3 val", steps[0].w[0], 2500);
+		expect_int("commit R10", steps[1].reg, 10);
+		expect_int("commit R10 val", steps[1].w[0], 0);
+		expect_int("commit R4", steps[2].reg, 4);
+		expect_int("commit R4 half", steps[2].w[0], 1250);
+		expect_int("commit R4 post", steps[2].w[1], 1250);
+		expect_int("commit R16", steps[3].reg, 16);
+		expect_int("commit R11", steps[4].reg, 11);
+		expect_int("commit R11 val", steps[4].w[0], 125);
+		expect_int("commit R7 last", steps[5].reg, 7);
+		expect_int("commit R7 val", steps[5].w[0], 1);
+		expect_int("commit R7 pair", steps[5].w[1], 1);
+		expect_int("commit R7 words", steps[5].nwords, 2);
+		saw_r1 = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].reg == 1)
+				saw_r1 = 1;
+		}
+		expect_int("commit skips R1", saw_r1, 0);
+		expect_int("commit short cap",
+			vto_depth_commit_steps(2500, 1, steps, 5), 0);
+		n = vto_depth_commit_steps(50000, 1, steps, 6);
+		expect_int("20us still writes R7", steps[5].reg == 7 && n == 6, 1);
+		expect_int("20us R7 is 1", steps[5].w[0], 1);
+		expect_int("20us depth", steps[0].w[0], 50000);
+		vto_depth_commit_steps(25000, 5, steps, 6);
+		expect_int("50us R7 after depth", steps[5].w[0], 5);
+		expect_int("50us depth", steps[0].w[0], 25000);
+		vto_depth_commit_steps(500000, 250, steps, 6);
+		expect_int("50ms R11 stays depth/10", steps[4].w[0], 50000);
+		expect_int("50ms R7", steps[5].w[0], 250);
 	}
 
 	{
@@ -349,6 +468,107 @@ int main(void)
 			vto_cal_r164(&fresh, 0, VTO_VDIV_10, &ok), 0);
 		expect_int("default 10V ok", ok, 0);
 		free(calbuf);
+	}
+
+	expect_int("find 200mV", vto_vdiv_find(200, 1000), VTO_VDIV_200MV);
+	expect_int("find 200mV reduced", vto_vdiv_find(1, 5), VTO_VDIV_200MV);
+	expect_int("find 500mV reduced", vto_vdiv_find(1, 2), VTO_VDIV_500MV);
+	expect_int("find 50mV reduced", vto_vdiv_find(1, 20), VTO_VDIV_50MV);
+	expect_int("find 10V", vto_vdiv_find(10, 1), VTO_VDIV_10);
+	expect_int("find 3V", vto_vdiv_find(3, 1), -1);
+	expect_near("200mV volts", vto_vdiv_volts(VTO_VDIV_200MV), 0.2);
+	expect_near("500mV volts", vto_vdiv_volts(VTO_VDIV_500MV), 0.5);
+	expect_near("50mV volts", vto_vdiv_volts(VTO_VDIV_50MV), 0.05);
+	/* One division at 200 mV with the x10 probe is 2 V, not 1 V or 10 V. */
+	expect_near("200mV div x10",
+		vto_sample_to_volts(55, vto_vdiv_volts(VTO_VDIV_200MV), 10.0), 2.0);
+	/* Live trace: sample -239 at 200 mV, probe 10, is -8.6909 V. */
+	expect_near("200mV code -239",
+		vto_sample_to_volts(-239, vto_vdiv_volts(VTO_VDIV_200MV), 10.0),
+		-239.0 * 0.2 * 10.0 / 55.0);
+	expect_near("500mV code 38",
+		vto_sample_to_volts(38, vto_vdiv_volts(VTO_VDIV_500MV), 10.0),
+		38.0 * 0.5 * 10.0 / 55.0);
+	expect_int("1V r12 kept",
+		vto_ch1_r12_word(VTO_VDIV_1, 2.0f, 1), 0x091791cc);
+	expect_int("5V r12 kept",
+		vto_ch1_r12_word(VTO_VDIV_5, 2.25f, 1), 0x09079125);
+	expect_int("200mV r12 from 1V gain",
+		vto_ch1_r12_word(VTO_VDIV_200MV, 2.2683544158935547f, 1),
+		0x091791cc);
+	expect_int("200mV r12 lo trim",
+		vto_ch1_r12_word(VTO_VDIV_200MV, 2.25f, 1) & 0xffff, 0x91cc);
+	expect_int("200mV r12 hi",
+		vto_ch1_r12_word(VTO_VDIV_200MV, 2.25f, 1) >> 16, 0x904);
+	expect_int("10V r12 needs gain",
+		vto_ch1_r12_word(VTO_VDIV_10, 0.0f, 0), 0);
+	expect_int("10V r12 lo",
+		vto_ch1_r12_word(VTO_VDIV_10, 2.0f, 1) & 0xffff, 0x91cc);
+	expect_int("dac in range", vto_r164_in_range(0x7b34), 1);
+	expect_int("dac zero rejected", vto_r164_in_range(0), 0);
+	expect_int("dac ffff rejected", vto_r164_in_range(0xffff), 0);
+
+	{
+		uint8_t *factory_buf, *user_buf, *real_user;
+		struct vto_cal factory, user, merged, real;
+		int ok = 0;
+
+		factory_buf = calloc(1, VTO_CAL_BYTES);
+		user_buf = calloc(1, VTO_CAL_BYTES);
+		real_user = calloc(1, VTO_CAL_BYTES);
+		if (!factory_buf || !user_buf || !real_user)
+			return 1;
+		build_cal_block(factory_buf);
+		/* CH1 200 mV is EEPROM scale 8 (driver index + 3). */
+		set_ch1_cell(factory_buf, 8, 32100.0f, -2.5f, 2.3f);
+		set_ch1_cell(factory_buf, 6, 32000.0f, -1.25f, 2.2f);
+		set_ch1_cell(factory_buf, 9, 32200.0f, -5.0f, 2.4f);
+		set_ch1_cell(factory_buf, 13, 31000.0f, -40.0f, 2.1f);
+		expect_int("factory parse", vto_cal_parse(&factory, factory_buf,
+				VTO_CAL_BYTES, VTO_CAL_FACTORY), 1);
+		expect_int("slot 200mV", vto_cal_r164(&factory, 0, VTO_VDIV_200MV, &ok),
+			31475);
+		expect_int("slot 50mV", vto_cal_r164(&factory, 0, VTO_VDIV_50MV, &ok),
+			31688);
+		expect_int("slot 500mV", vto_cal_r164(&factory, 0, VTO_VDIV_500MV, &ok),
+			30950);
+		expect_int("slot 10V", vto_cal_r164(&factory, 0, VTO_VDIV_10, &ok),
+			21000);
+		expect_int("slots ok", ok, 1);
+		{
+			float g = vto_cal_gain(&factory, 0, VTO_VDIV_200MV, &ok);
+			float d = g - 2.3f;
+
+			if (d < 0.0f)
+				d = -d;
+			expect_int("200mV gain cell", d < 1e-5f, 1);
+		}
+		build_flat_block(user_buf);
+		expect_int("flat parse", vto_cal_parse(&user, user_buf,
+				VTO_CAL_BYTES, VTO_CAL_USER), 1);
+		vto_cal_merge(&merged, &factory, &user);
+		expect_int("flat user keeps factory", merged.source, VTO_CAL_FACTORY);
+		expect_int("flat user 200mV",
+			vto_cal_r164(&merged, 0, VTO_VDIV_200MV, &ok), 31475);
+		expect_int("flat user 1V",
+			vto_cal_r164(&merged, 0, VTO_VDIV_1, &ok), 0x7b34);
+		memcpy(real_user, factory_buf, VTO_CAL_BYTES);
+		set_ch1_cell(real_user, 8, 32100.0f, -8.0f, 2.3f);
+		expect_int("real user parse", vto_cal_parse(&real, real_user,
+				VTO_CAL_BYTES, VTO_CAL_USER), 1);
+		vto_cal_merge(&merged, &factory, &real);
+		expect_int("real user wins 200mV",
+			vto_cal_r164(&merged, 0, VTO_VDIV_200MV, &ok), 30100);
+		expect_int("real user keeps 1V",
+			vto_cal_r164(&merged, 0, VTO_VDIV_1, &ok), 0x7b34);
+		vto_cal_merge(&merged, NULL, &real);
+		expect_int("user only", merged.source, VTO_CAL_USER);
+		vto_cal_merge(&merged, &factory, NULL);
+		expect_int("factory only 10V",
+			vto_cal_r164(&merged, 0, VTO_VDIV_10, &ok), 21000);
+		free(factory_buf);
+		free(user_buf);
+		free(real_user);
 	}
 
 	if (g_failed) {
