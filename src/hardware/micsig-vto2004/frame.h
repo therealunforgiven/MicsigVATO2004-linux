@@ -81,6 +81,15 @@ enum {
 #define VTO_CAL_DRIVER_BASE	3
 /* Vendor vertical-position code at screen centre. dac = zero + coef * pos. */
 #define VTO_YPOS_CENTER		250
+/*
+ * Vertical position of the Dec 2026 official-app capture (10 mV through
+ * 2 V). round(zero + coef * 165) is 0x7cbd at 1 V and 0x79b2 at 2 V.
+ * Centre-screen programming stays at 250.
+ */
+#define VTO_YPOS_CAPTURE	165
+/* Older-ADC front-end commands. One byte per channel follows the header. */
+#define VTO_CMD_ADC		0x03033301u
+#define VTO_CMD_SHIFT		0x03033309u
 #define VTO_EEPROM_FACTORY	0x1000u
 #define VTO_EEPROM_USER		0x2000u
 
@@ -161,16 +170,53 @@ SR_PRIV uint8_t vto_shift_byte(int vdiv_idx, int coupling, int enabled);
 /* ADC register 0x2A, one nibble per channel, CH1 in the low nibble. */
 SR_PRIV uint16_t vto_adc_2a(const int vdiv_idx[4]);
 SR_PRIV uint16_t vto_ch1_offset_hi(int vdiv_idx);
+/* Historical init-replay R12 words. The live V/div path does not send them. */
 SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx);
 /*
- * CH1 R12 word 0 for this step. Captured 1 V / 2 V / 5 V words win.
- * Any other range with an EEPROM gain builds the high half from that
- * gain and keeps the CH1 trim from the 1 V capture in the low half.
- * Returns 0 when this range has neither.
+ * Live R12 word. Always 0. The official app does not rewrite R12 on a
+ * V/div change; scaling the 1 V high half by EEPROM gain / 2.26835 railed
+ * 500 mV/div and 10 V/div. gain and have_gain are ignored.
  */
 SR_PRIV uint32_t vto_ch1_r12_word(int vdiv_idx, float gain, int have_gain);
 /* Centre-screen DAC codes outside this band are not written. */
 SR_PRIV int vto_r164_in_range(uint16_t code);
+/*
+ * R164 words. Word 0 is CH4/CH3 (0x84488e71 in both captures). Word 1 is
+ * CH1 in bits 31:16 and the init-replay CH2 lane 0x8187 in bits 15:0.
+ * The Dec 2026 capture held CH2 at 0x7ab1 because CH2 was not at 5 V.
+ */
+SR_PRIV void vto_r164_pack(uint16_t ch1, uint32_t out[2]);
+/* Captured CH1 R241 words. Returns 0 for ranges the capture did not step. */
+SR_PRIV int vto_r241_ch1(int vdiv_idx, uint32_t w[3]);
+
+enum {
+	VTO_STEP_FPGA = 1,
+	VTO_STEP_BYTES = 2,
+	VTO_STEP_WAIT = 3,
+};
+
+/* One USB write in the V/div front-end sequence. Wait stores microseconds in aux. */
+struct vto_io_step {
+	uint8_t kind;
+	uint8_t nwords;
+	uint16_t reg;
+	uint32_t aux;
+	uint32_t w[3];
+	uint8_t raw[4];
+};
+
+/*
+ * Official-app CH1 V/div sequence. R164 (when have_ch1_dac), then
+ * R240 0x22/0x0c, optional relay-only pulse and 3 ms, the idle shift
+ * bytes, ADC 0x2A when its word changes, R240 0x22/0x0a, R240 0x22/0x0c.
+ * A V/div change then waits 20 ms, writes R241 when this step was captured,
+ * and refreshes with R240 0x33. Register 12 is never included.
+ * Returns 0 when nothing changed or cap is too small.
+ */
+SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
+		const uint8_t shift_from[4], const uint8_t shift_to[4],
+		uint16_t ch1_dac, int have_ch1_dac, unsigned r240_counter,
+		struct vto_io_step *steps, unsigned cap);
 
 /*
  * One FPGA write in the depth-commit sequence. Register 1 is never
@@ -204,6 +250,9 @@ SR_PRIV int vto_cal_parse(struct vto_cal *cal, const uint8_t *buf, size_t len,
 /* Centre-screen R164 high half. *ok is 0 when this range has no value. */
 SR_PRIV uint16_t vto_cal_r164(const struct vto_cal *cal, int ch, int vdiv_idx,
 		int *ok);
+/* Same formula at an explicit vertical position. Fallback codes are centre only. */
+SR_PRIV uint16_t vto_cal_r164_pos(const struct vto_cal *cal, int ch,
+		int vdiv_idx, int position, int *ok);
 SR_PRIV float vto_cal_gain(const struct vto_cal *cal, int ch, int vdiv_idx,
 		int *ok);
 /*

@@ -24,9 +24,11 @@
  * upload the user's FPGA bitstream (bit-reversed) and then replay the
  * bulk commands from init_blob.inc, which is the vendor app's start-up
  * plus the CH1 5 V -> 2 V -> 1 V changes. That leaves CH1 at 1 V/div,
- * CH2-CH4 at 5 V/div, 500k depth, register 7 = {1, 1}. Later V/div and
- * timebase changes use the tables in frame.c. Calibration EEPROM is
- * read with control IN 0xB5 and never written.
+ * CH2-CH4 at 5 V/div, 500k depth, register 7 = {1, 1}. Later V/div
+ * changes send the captured R164 / R240 0x22 / shift / ADC 0x2A
+ * sequence and do not rewrite R12. Timebase changes use the tables
+ * in frame.c. Calibration EEPROM is read with control IN 0xB5 and
+ * never written.
  *
  * Never writes the EEPROM (control OUT 0xB5) and never sends command
  * type 0x0303330B (the unlock).
@@ -46,8 +48,6 @@
 #define VTO_EP_DATA		0x86
 #define VTO_CMD_FPGA		0x02022201u
 #define VTO_CMD_UNLOCK		0x0303330bu
-#define VTO_CMD_ADC		0x03033301u
-#define VTO_CMD_SHIFT		0x03033309u
 #define VTO_FW_TOP		"micsig-vto2004-fpga-top.bin"
 #define VTO_FW_TOP7		"micsig-vto2004-fpga-top7.bin"
 #define VTO_TIMEOUT_MS		3000
@@ -724,113 +724,66 @@ SR_PRIV int vto_dev_close(struct sr_dev_inst *sdi)
 	return SR_OK;
 }
 
-static int prog_shift(const struct sr_dev_inst *sdi)
+static int prog_frontend(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	uint8_t wire[4], cur[4], pulse[4];
-	int ch, changed, cross;
-
-	devc = sdi->priv;
-	changed = 0;
-	cross = 0;
-	for (ch = 0; ch < VTO_CHANNELS; ch++) {
-		wire[ch] = vto_shift_byte(devc->want[ch].vdiv_idx,
-				devc->want[ch].coupling, devc->want[ch].enabled);
-		cur[ch] = vto_shift_byte(devc->prog[ch].vdiv_idx,
-				devc->prog[ch].coupling, devc->prog[ch].enabled);
-		/*
-		 * Channels that stay in their relay group keep the byte
-		 * already on the scope during the pulse, so a crossing
-		 * neighbour does not drop their coupling.
-		 */
-		pulse[ch] = cur[ch];
-		if (wire[ch] != cur[ch])
-			changed = 1;
-		if (vto_vdiv_relay_cross(devc->prog[ch].vdiv_idx,
-				devc->want[ch].vdiv_idx)) {
-			pulse[ch] = vto_relay_pulse_byte(devc->want[ch].vdiv_idx);
-			cross = 1;
-		}
-	}
-	if (!changed && !cross)
-		return SR_OK;
-	/*
-	 * Crossing 5–200 mV and 500 mV–10 V: relay-only bits, ~3 ms, then
-	 * the idle byte with both relay bits set. Same-group steps (including
-	 * the captured 1 V / 2 V / 5 V changes) send the idle byte once.
-	 * 200 mV and 10 V can share an idle byte, so the pulse is based on
-	 * the group, not on the idle byte changing.
-	 */
-	if (cross) {
-		if (send_bytes_cmd(sdi, VTO_CMD_SHIFT, pulse, 4) != SR_OK)
-			return SR_ERR_IO;
-		g_usleep(3000);
-	}
-	return send_bytes_cmd(sdi, VTO_CMD_SHIFT, wire, 4);
-}
-
-static int prog_adc(const struct sr_dev_inst *sdi)
-{
-	struct dev_context *devc;
-	int want_idx[4], prog_idx[4], ch, changed;
-	uint16_t value;
-	uint8_t payload[4];
-
-	devc = sdi->priv;
-	changed = 0;
-	for (ch = 0; ch < VTO_CHANNELS; ch++) {
-		want_idx[ch] = devc->want[ch].vdiv_idx;
-		prog_idx[ch] = devc->prog[ch].vdiv_idx;
-		if (want_idx[ch] != prog_idx[ch])
-			changed = 1;
-	}
-	if (!changed)
-		return SR_OK;
-	value = vto_adc_2a(want_idx);
-	payload[0] = 0x2a;
-	payload[1] = (uint8_t)(value >> 8);
-	payload[2] = (uint8_t)value;
-	payload[3] = 0;
-	return send_bytes_cmd(sdi, VTO_CMD_ADC, payload, 4);
-}
-
-static int prog_ch1_offset(const struct sr_dev_inst *sdi)
-{
-	struct dev_context *devc;
-	uint32_t r164[2], r12[4];
+	struct vto_io_step steps[16];
+	int from_idx[VTO_CHANNELS], to_idx[VTO_CHANNELS];
+	uint8_t shift_from[VTO_CHANNELS], shift_to[VTO_CHANNELS];
+	unsigned n, i;
 	uint16_t dac;
-	uint32_t word0;
-	float gain;
-	int ok, gain_ok, ret;
+	int ch, have, ok;
 
 	devc = sdi->priv;
-	if (devc->want[0].vdiv_idx == devc->prog[0].vdiv_idx)
-		return SR_OK;
-	dac = vto_cal_r164(&devc->cal, 0, devc->want[0].vdiv_idx, &ok);
-	gain = vto_cal_gain(&devc->cal, 0, devc->want[0].vdiv_idx, &gain_ok);
-	word0 = vto_ch1_r12_word(devc->want[0].vdiv_idx, gain, gain_ok);
-	/*
-	 * R164 and R12 are one pair. Writing the 200 mV EEPROM code while
-	 * R12 stayed at the 1 V word moved the trace by about 3.6 divisions
-	 * (samples near -200) even though the pixel span scaled with the
-	 * attenuator. Ranges without both a plausible DAC code and an R12
-	 * word keep the last pair.
-	 */
-	if (!ok || !word0 || !vto_r164_in_range(dac)) {
-		sr_warn("No offset/gain pair for this V/div. Leaving R164 and R12.");
-		return SR_OK;
+	have = 0;
+	dac = 0;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		from_idx[ch] = devc->prog[ch].vdiv_idx;
+		to_idx[ch] = devc->want[ch].vdiv_idx;
+		shift_from[ch] = vto_shift_byte(from_idx[ch],
+				devc->prog[ch].coupling, devc->prog[ch].enabled);
+		shift_to[ch] = vto_shift_byte(to_idx[ch],
+				devc->want[ch].coupling, devc->want[ch].enabled);
 	}
-	/* Word 0 and the low half of word 1 are the captured CH1 packing. */
-	r164[0] = 0x84488e71u;
-	r164[1] = 0x00008187u | ((uint32_t)dac << 16);
-	ret = send_fpga(sdi, 164, r164, 2);
-	if (ret != SR_OK)
-		return ret;
-	r12[0] = word0;
-	r12[1] = 0x09140940u;
-	r12[2] = 0x090c184du;
-	r12[3] = 0x091c486cu;
-	return send_fpga(sdi, 12, r12, 4);
+	if (to_idx[0] != from_idx[0]) {
+		dac = vto_cal_r164(&devc->cal, 0, to_idx[0], &ok);
+		if (ok && vto_r164_in_range(dac))
+			have = 1;
+		else
+			sr_warn("No centre-screen R164 code for this V/div. "
+				"Leaving the offset DAC. R12 is not rewritten.");
+	}
+	n = vto_frontend_steps(from_idx, to_idx, shift_from, shift_to,
+			dac, have, devc->r240_next, steps, 16);
+	if (!n)
+		return SR_OK;
+	if (to_idx[0] != from_idx[0])
+		sr_info("CH1 V/div front end: R164 hi=0x%04x, "
+			"R240 0x220c / shift / ADC / 0x220a / 0x220c. "
+			"R12 is left at the init value.",
+			have ? dac : 0);
+	for (i = 0; i < n; i++) {
+		const struct vto_io_step *s = &steps[i];
+
+		if (s->reg == 12)
+			return SR_ERR;
+		if (s->kind == VTO_STEP_WAIT) {
+			g_usleep(s->aux);
+			continue;
+		}
+		if (s->kind == VTO_STEP_BYTES) {
+			if (send_bytes_cmd(sdi, s->aux, s->raw, s->nwords) != SR_OK)
+				return SR_ERR_IO;
+			continue;
+		}
+		if (s->kind != VTO_STEP_FPGA)
+			return SR_ERR;
+		if (send_fpga(sdi, s->reg, s->w, s->nwords) != SR_OK)
+			return SR_ERR_IO;
+		if (s->reg == 240)
+			devc->r240_next = ((s->w[0] >> 16) & 0x7fffu) + 1u;
+	}
+	return SR_OK;
 }
 
 static int prog_r0(const struct sr_dev_inst *sdi)
@@ -966,13 +919,7 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 	ret = prog_acquisition(sdi);
 	if (ret != SR_OK)
 		return ret;
-	ret = prog_ch1_offset(sdi);
-	if (ret != SR_OK)
-		return ret;
-	ret = prog_adc(sdi);
-	if (ret != SR_OK)
-		return ret;
-	ret = prog_shift(sdi);
+	ret = prog_frontend(sdi);
 	if (ret != SR_OK)
 		return ret;
 	ret = prog_r0(sdi);

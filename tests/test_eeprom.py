@@ -124,20 +124,35 @@ class EepromTests(unittest.TestCase):
                          r164_code(32100.0, -8.0))
         self.assertEqual(merged["channels"][0][10]["r164"], 0x7B34)
 
-    def test_r12_pairs_with_the_eeprom_gain(self):
+    def test_r12_is_not_scaled_from_the_eeprom_gain(self):
         self.assertEqual(ch1_r12_word("1 V", 2.0), 0x091791CC)
+        self.assertEqual(ch1_r12_word("2 V", 2.25), 0x090B913B)
         self.assertEqual(ch1_r12_word("5 V", 2.25), 0x09079125)
-        self.assertEqual(ch1_r12_word("200 mV", 2.2683544158935547), 0x091791CC)
-        word = ch1_r12_word("200 mV", 2.25)
-        self.assertEqual(word & 0xFFFF, 0x91CC)
-        self.assertEqual(word >> 16, 0x904)
+        # A matching gain used to echo the 1 V word. It must not.
+        self.assertIsNone(ch1_r12_word("200 mV", 2.2683544158935547))
+        self.assertIsNone(ch1_r12_word("200 mV", 2.25))
+        self.assertIsNone(ch1_r12_word("500 mV", 2.2))
+        self.assertIsNone(ch1_r12_word("10 V", 2.0))
         self.assertIsNone(ch1_r12_word("10 V", None))
-        # 10 V on the older ADC is not LS08 byte 0x81. Shift matches 5 V
-        # (0xEC) and the ADC nibble is 3, so four channels at that nibble
-        # are register 0x2A = 0x3333.
+        # 10 V mirrors 200 mV: shift 0xEC, ADC nibble 1. The shift byte is
+        # not the LS08 byte 0x81. With the other channels at nibble 3 the
+        # ADC word is 0x3331.
         self.assertEqual(0xC0 | 0x0C | 0x20, 0xEC)
-        self.assertEqual((3 << 12) | (3 << 8) | (3 << 4) | 3, 0x3333)
-        self.assertNotEqual(0x81 & 0x0F, 3)
+        self.assertNotEqual(0xEC, 0x81)
+        self.assertEqual((3 << 12) | (3 << 8) | (3 << 4) | 1, 0x3331)
+
+    def test_capture_position_165_matches_1v_and_2v(self):
+        parsed = parse_cal(build_block())
+        ch1 = parsed["channels"][0]
+        # EEPROM scales 10 and 11 are 1 V and 2 V, not 50 mV / 200 mV / 500 mV.
+        self.assertEqual(ch1[10]["range"], "1 V")
+        self.assertEqual(ch1[11]["range"], "2 V")
+        self.assertEqual(r164_code(ch1[10]["zero"], ch1[10]["coef"], 250), 0x7B34)
+        self.assertEqual(r164_code(ch1[11]["zero"], ch1[11]["coef"], 250), 0x769A)
+        self.assertEqual(r164_code(ch1[10]["zero"], ch1[10]["coef"], 165), 0x7CBD)
+        self.assertEqual(r164_code(ch1[11]["zero"], ch1[11]["coef"], 165), 0x79B2)
+        self.assertNotEqual(r164_code(ch1[10]["zero"], ch1[10]["coef"], 0), 0x7CBD)
+        self.assertNotEqual(r164_code(ch1[10]["zero"], ch1[10]["coef"], 250), 0x7CBD)
 
     def test_fast_timebase_rate_cannot_exceed_the_clock(self):
         acq = 250_000_000

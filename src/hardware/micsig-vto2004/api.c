@@ -375,6 +375,12 @@ static int config_set(uint32_t key, GVariant *data,
 
 				if (v < 0)
 					return SR_ERR_ARG;
+				/*
+				 * Stored until acquisition applies it. The USB
+				 * sequence is R164, R240 0x22/0x0c, the shift
+				 * register, ADC 0x2A, then R240 0x22/0x0a and
+				 * 0x22/0x0c. Register 12 is not rewritten.
+				 */
 				devc->want[idx].vdiv_idx = v;
 			}
 			break;

@@ -301,16 +301,17 @@ int main(void)
 	vdivs[0] = VTO_VDIV_10MV;
 	expect_int("adc ch1 10mV", vto_adc_2a(vdivs), 0x3333);
 	vdivs[0] = VTO_VDIV_10;
-	expect_int("adc ch1 10V", vto_adc_2a(vdivs), 0x3333);
+	expect_int("adc ch1 10V", vto_adc_2a(vdivs), 0x3331);
 	vdivs[0] = VTO_VDIV_500MV;
 	expect_int("adc ch1 500mV", vto_adc_2a(vdivs), 0x3333);
 	{
 		const struct vto_vdiv_info *d10 = vto_vdiv_get(VTO_VDIV_10);
 		const struct vto_vdiv_info *d5 = vto_vdiv_get(VTO_VDIV_5);
+		const struct vto_vdiv_info *d200 = vto_vdiv_get(VTO_VDIV_200MV);
 
 		expect_int("10V gain matches 5V", d10->gain_bits, d5->gain_bits);
-		expect_int("10V nibble is 5V nibble", d10->adc_nibble, 3);
-		expect_int("10V nibble not LS08 0x81", d10->adc_nibble == 0x81, 0);
+		expect_int("10V nibble mirrors 200mV", d10->adc_nibble, d200->adc_nibble);
+		expect_int("10V nibble is 1", d10->adc_nibble, 1);
 		expect_int("10V relay high", d10->relay, 0x80);
 		expect_int("10V shift", vto_shift_byte(VTO_VDIV_10, VTO_COUP_DC, 1), 0xec);
 	}
@@ -445,6 +446,23 @@ int main(void)
 			0x769a);
 		expect_int("eeprom 5V dac", vto_cal_r164(&cal, 0, VTO_VDIV_5, &ok),
 			0x68a1);
+		expect_int("scale 1V", VTO_VDIV_1 + VTO_CAL_DRIVER_BASE, 10);
+		expect_int("scale 2V", VTO_VDIV_2 + VTO_CAL_DRIVER_BASE, 11);
+		expect_int("scale 10mV", VTO_VDIV_10MV + VTO_CAL_DRIVER_BASE, 4);
+		expect_int("scale 50mV", VTO_VDIV_50MV + VTO_CAL_DRIVER_BASE, 6);
+		expect_int("scale 200mV", VTO_VDIV_200MV + VTO_CAL_DRIVER_BASE, 8);
+		expect_int("scale 500mV", VTO_VDIV_500MV + VTO_CAL_DRIVER_BASE, 9);
+		expect_int("capture pos 1V",
+			vto_cal_r164_pos(&cal, 0, VTO_VDIV_1, VTO_YPOS_CAPTURE, &ok),
+			0x7cbd);
+		expect_int("capture pos 2V",
+			vto_cal_r164_pos(&cal, 0, VTO_VDIV_2, VTO_YPOS_CAPTURE, &ok),
+			0x79b2);
+		expect_int("pos 0 is not the capture",
+			vto_cal_r164_pos(&cal, 0, VTO_VDIV_1, 0, &ok) == 0x7cbd, 0);
+		expect_int("centre is not the capture",
+			vto_cal_r164(&cal, 0, VTO_VDIV_1, &ok) == 0x7cbd, 0);
+		expect_int("capture pos keeps ok", ok, 1);
 		expect_near("eeprom 1V gain", vto_cal_gain(&cal, 0, VTO_VDIV_1, &ok),
 			2.2683544158935547);
 		expect_near("eeprom 2V gain", vto_cal_gain(&cal, 0, VTO_VDIV_2, &ok),
@@ -489,22 +507,17 @@ int main(void)
 	expect_near("500mV code 38",
 		vto_sample_to_volts(38, vto_vdiv_volts(VTO_VDIV_500MV), 10.0),
 		38.0 * 0.5 * 10.0 / 55.0);
-	expect_int("1V r12 kept",
-		vto_ch1_r12_word(VTO_VDIV_1, 2.0f, 1), 0x091791cc);
-	expect_int("5V r12 kept",
-		vto_ch1_r12_word(VTO_VDIV_5, 2.25f, 1), 0x09079125);
-	expect_int("200mV r12 from 1V gain",
-		vto_ch1_r12_word(VTO_VDIV_200MV, 2.2683544158935547f, 1),
-		0x091791cc);
-	expect_int("200mV r12 lo trim",
-		vto_ch1_r12_word(VTO_VDIV_200MV, 2.25f, 1) & 0xffff, 0x91cc);
-	expect_int("200mV r12 hi",
-		vto_ch1_r12_word(VTO_VDIV_200MV, 2.25f, 1) >> 16, 0x904);
-	expect_int("10V r12 needs gain",
-		vto_ch1_r12_word(VTO_VDIV_10, 0.0f, 0), 0);
-	expect_int("10V r12 lo",
-		vto_ch1_r12_word(VTO_VDIV_10, 2.0f, 1) & 0xffff, 0x91cc);
+	expect_int("1V r12 history", vto_ch1_r12_word0(VTO_VDIV_1), 0x091791cc);
+	expect_int("live r12 1V", vto_ch1_r12_word(VTO_VDIV_1, 2.0f, 1), 0);
+	expect_int("live r12 5V", vto_ch1_r12_word(VTO_VDIV_5, 2.25f, 1), 0);
+	expect_int("live r12 200mV",
+		vto_ch1_r12_word(VTO_VDIV_200MV, 2.2683544158935547f, 1), 0);
+	expect_int("live r12 200mV other gain",
+		vto_ch1_r12_word(VTO_VDIV_200MV, 2.25f, 1), 0);
+	expect_int("live r12 10V", vto_ch1_r12_word(VTO_VDIV_10, 2.0f, 1), 0);
 	expect_int("dac in range", vto_r164_in_range(0x7b34), 1);
+	expect_int("dac 200mV capture", vto_r164_in_range(0x61b6), 1);
+	expect_int("dac 500mV capture", vto_r164_in_range(0x7e42), 1);
 	expect_int("dac zero rejected", vto_r164_in_range(0), 0);
 	expect_int("dac ffff rejected", vto_r164_in_range(0xffff), 0);
 
@@ -569,6 +582,165 @@ int main(void)
 		free(factory_buf);
 		free(user_buf);
 		free(real_user);
+	}
+
+	{
+		static const struct {
+			int idx;
+			unsigned shift;
+			unsigned nib;
+		} live[] = {
+			{ VTO_VDIV_10MV, 0xe0, 3 },
+			{ VTO_VDIV_20MV, 0xe0, 1 },
+			{ VTO_VDIV_50MV, 0xe8, 1 },
+			{ VTO_VDIV_100MV, 0xec, 3 },
+			{ VTO_VDIV_200MV, 0xec, 1 },
+			{ VTO_VDIV_500MV, 0xe0, 3 },
+			{ VTO_VDIV_1, 0xe0, 1 },
+			{ VTO_VDIV_2, 0xe4, 1 },
+			{ VTO_VDIV_5, 0xec, 3 },
+			{ VTO_VDIV_10, 0xec, 1 },
+		};
+		static const uint16_t live_dac[] = {
+			0x7e40, 0x7cbe, 0x7845, 0x7095,
+			0x61b6, 0x7e42, 0x7cbd, 0x79b2,
+		};
+		unsigned i;
+		uint32_t packed[2];
+
+		for (i = 0; i < sizeof(live) / sizeof(live[0]); i++) {
+			expect_int("live shift",
+				vto_shift_byte(live[i].idx, VTO_COUP_DC, 1),
+				live[i].shift);
+			expect_int("live nibble",
+				vto_vdiv_get(live[i].idx)->adc_nibble, live[i].nib);
+		}
+		for (i = 0; i < sizeof(live_dac) / sizeof(live_dac[0]); i++) {
+			vto_r164_pack(live_dac[i], packed);
+			expect_int("r164 word0", packed[0], 0x84488e71);
+			expect_int("r164 ch1 lane", packed[1] >> 16, live_dac[i]);
+			expect_int("r164 ch2 lane", packed[1] & 0xffff, 0x8187);
+		}
+		/* Capture word 0x7e407ab1 still has CH1 in the high half. */
+		expect_int("capture ch1 lane", 0x7e407ab1u >> 16, 0x7e40);
+	}
+
+	{
+		int from[4], to[4];
+		uint8_t shift_from[4], shift_to[4];
+		struct vto_io_step steps[16];
+		unsigned n, i, saw_r12, saw_adc, saw_r164, saw_r241;
+		uint32_t r241[3];
+
+		for (i = 0; i < 4; i++) {
+			from[i] = VTO_VDIV_100MV;
+			to[i] = VTO_VDIV_100MV;
+			shift_from[i] = vto_shift_byte(VTO_VDIV_100MV, VTO_COUP_DC, 1);
+			shift_to[i] = shift_from[i];
+		}
+		from[0] = VTO_VDIV_200MV;
+		to[0] = VTO_VDIV_500MV;
+		shift_from[0] = vto_shift_byte(VTO_VDIV_200MV, VTO_COUP_DC, 1);
+		shift_to[0] = vto_shift_byte(VTO_VDIV_500MV, VTO_COUP_DC, 1);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0x7e42, 1, 0x10, steps, 16);
+		expect_int("cross step count", n, 11);
+		expect_int("cross tiny cap",
+			vto_frontend_steps(from, to, shift_from, shift_to,
+				0x7e42, 1, 0x10, steps, 4), 0);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0x7e42, 1, 0x10, steps, 16);
+		expect_int("cross R164", steps[0].kind == VTO_STEP_FPGA &&
+			steps[0].reg == 164, 1);
+		expect_int("cross R164 ch1", steps[0].w[1] >> 16, 0x7e42);
+		expect_int("cross R164 ch2", steps[0].w[1] & 0xffff, 0x8187);
+		expect_int("cross open", steps[1].w[0], 0x8010220c);
+		expect_int("cross pulse0", steps[2].raw[0], 0x80);
+		expect_int("cross pulse1", steps[2].raw[1], 0x40);
+		expect_int("cross pulse2", steps[2].raw[2], 0x40);
+		expect_int("cross pulse3", steps[2].raw[3], 0x40);
+		expect_int("cross relay wait", steps[3].kind == VTO_STEP_WAIT &&
+			steps[3].aux == 3000, 1);
+		expect_int("cross idle0", steps[4].raw[0], 0xe0);
+		expect_int("cross idle1", steps[4].raw[1], 0xec);
+		expect_int("cross adc", steps[5].kind == VTO_STEP_BYTES &&
+			steps[5].aux == VTO_CMD_ADC, 1);
+		expect_int("cross adc bytes",
+			steps[5].raw[0] == 0x2a && steps[5].raw[1] == 0x33 &&
+			steps[5].raw[2] == 0x33 && steps[5].raw[3] == 0, 1);
+		expect_int("cross 220a", steps[6].w[0], 0x8011220a);
+		expect_int("cross 220c", steps[7].w[0], 0x8012220c);
+		expect_int("cross settle", steps[8].kind == VTO_STEP_WAIT &&
+			steps[8].aux == 20000, 1);
+		expect_int("cross R241", steps[9].reg, 241);
+		expect_int("cross R241 w0", steps[9].w[0], 0x12);
+		expect_int("cross R241 w1", steps[9].w[1], 0x0007);
+		expect_int("cross R241 w2", steps[9].w[2], 0x000015f0);
+		expect_int("cross refresh", steps[10].w[0], 0x80133300);
+		saw_r12 = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].reg == 12)
+				saw_r12 = 1;
+		}
+		expect_int("cross skips R12", saw_r12, 0);
+
+		/* 20 mV -> 50 mV: same nibble, no relay, still no R12. */
+		for (i = 0; i < 4; i++) {
+			from[i] = to[i] = VTO_VDIV_5;
+			shift_from[i] = shift_to[i] =
+				vto_shift_byte(VTO_VDIV_5, VTO_COUP_DC, 1);
+		}
+		from[0] = VTO_VDIV_20MV;
+		to[0] = VTO_VDIV_50MV;
+		shift_from[0] = vto_shift_byte(VTO_VDIV_20MV, VTO_COUP_DC, 1);
+		shift_to[0] = vto_shift_byte(VTO_VDIV_50MV, VTO_COUP_DC, 1);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0x7845, 1, 0x20, steps, 16);
+		saw_adc = 0;
+		saw_r12 = 0;
+		saw_r164 = 0;
+		saw_r241 = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].reg == 12)
+				saw_r12 = 1;
+			if (steps[i].kind == VTO_STEP_BYTES &&
+					steps[i].aux == VTO_CMD_ADC)
+				saw_adc = 1;
+			if (steps[i].reg == 164)
+				saw_r164 = 1;
+			if (steps[i].reg == 241)
+				saw_r241 = 1;
+		}
+		expect_int("same nibble skips ADC", saw_adc, 0);
+		expect_int("50mV skips R12", saw_r12, 0);
+		expect_int("50mV writes R164", saw_r164, 1);
+		expect_int("50mV writes R241", saw_r241, 1);
+		expect_int("50mV idle", shift_to[0], 0xe8);
+		expect_int("r241 10mV", vto_r241_ch1(VTO_VDIV_10MV, r241), 1);
+		expect_int("r241 10mV w1", r241[1], 0x016d);
+		expect_int("r241 1V", vto_r241_ch1(VTO_VDIV_1, r241), 1);
+		expect_int("r241 1V w0", r241[0], 0x12);
+		expect_int("r241 1V w1", r241[1], 0x0004);
+		expect_int("r241 2V w2",
+			vto_r241_ch1(VTO_VDIV_2, r241) && r241[2] == 0x000019fc, 1);
+		expect_int("r241 5V absent", vto_r241_ch1(VTO_VDIV_5, r241), 0);
+		expect_int("r241 10V absent", vto_r241_ch1(VTO_VDIV_10, r241), 0);
+		expect_int("r241 5mV absent", vto_r241_ch1(VTO_VDIV_5MV, r241), 0);
+
+		/* 1 V is in the capture and still must not write R12. */
+		to[0] = VTO_VDIV_1;
+		shift_to[0] = vto_shift_byte(VTO_VDIV_1, VTO_COUP_DC, 1);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0x7cbd, 1, 1, steps, 16);
+		saw_r12 = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].reg == 12)
+				saw_r12 = 1;
+		}
+		expect_int("1V live skips R12", saw_r12, 0);
+		expect_int("no change",
+			vto_frontend_steps(to, to, shift_to, shift_to,
+				0, 0, 1, steps, 16), 0);
 	}
 
 	if (g_failed) {
