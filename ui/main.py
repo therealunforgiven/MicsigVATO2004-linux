@@ -114,8 +114,9 @@ QScrollArea { border: 0; }
 
 _USER_GUIDE = """
 <h2>Diagnostic Oscilloscope</h2>
-<p>The window opens as a clean scope: Run / Stop, timebase, and trigger mode on the toolbar,
-the waveform in the center, and one status bar. Everything else is a dock.</p>
+<p>The window opens as a clean scope: Run / Stop, CH1–CH4, timebase, and trigger mode on the toolbar,
+the waveform in the center, and one status bar. Everything else is a dock.
+The toolbar channel buttons use the same colors as the traces and stay in step with Channels &amp; Probes.</p>
 <h3>View</h3>
 <p><b>Default Workspace</b> hides every dock and restores this layout.
 <b>View → Panels</b> toggles Controls, Channels &amp; Probes, Trigger, Measurements,
@@ -244,6 +245,19 @@ class OscilloscopeWindow(QMainWindow):
         self.toolbar.addWidget(self.run_btn)
         self.toolbar.addWidget(self.stop_btn)
         self.toolbar.addSeparator()
+        self.ch_tb = []
+        for i in range(4):
+            name = f"CH{i + 1}"
+            btn = QPushButton(name)
+            btn.setObjectName(f"chBtn{i + 1}")
+            btn.setCheckable(True)
+            btn.setChecked(self.ch_en[i].isChecked())
+            btn.setToolTip(f"Show or hide {name}")
+            self.ch_tb.append(btn)
+            self._paint_channel_button(i)
+            btn.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
+            self.toolbar.addWidget(btn)
+        self.toolbar.addSeparator()
         self.toolbar.addWidget(QLabel(" Timebase "))
         self.tb_cb = QComboBox()
         self.tb_cb.addItems(list(TIMEBASE_LABELS))
@@ -321,7 +335,7 @@ class OscilloscopeWindow(QMainWindow):
             cb = QCheckBox(name)
             cb.setChecked(i == 0)
             cb.setStyleSheet(f"color: {CH_COLORS[name]}; font-weight: bold;")
-            cb.toggled.connect(self.push_settings)
+            cb.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
             vd = QComboBox()
             vd.addItems(["1V", "2V", "5V"])
             vd.currentTextChanged.connect(self.push_settings)
@@ -1044,16 +1058,14 @@ class OscilloscopeWindow(QMainWindow):
         self._sim_signal = test.sim_signal
         self.view.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
         for index, ch in enumerate(test.channels):
-            self.ch_en[index].blockSignals(True)
             self.ch_vdiv[index].blockSignals(True)
             self.ch_coup[index].blockSignals(True)
             self.ch_probe[index].blockSignals(True)
-            self.ch_en[index].setChecked(ch.enabled)
+            self._set_channel_enabled(index, ch.enabled, notify=False)
             self._set_combo(self.ch_vdiv[index], ch.vdiv)
             self._set_combo(self.ch_coup[index], ch.coupling)
             self._set_combo(self.ch_probe[index], ch.probe)
             self.ch_label[index].setText(ch.label)
-            self.ch_en[index].blockSignals(False)
             self.ch_vdiv[index].blockSignals(False)
             self.ch_coup[index].blockSignals(False)
             self.ch_probe[index].blockSignals(False)
@@ -1529,7 +1541,7 @@ class OscilloscopeWindow(QMainWindow):
                     self.lvl_spin.setValue(float(meta["triggerlevel"]))
                 except (TypeError, ValueError):
                     pass
-            self.ch_en[0].setChecked(True)
+            self._set_channel_enabled(0, True, notify=False)
             self.pan_slider.setValue(0)
             self.view._fit_y(float(meta.get("_ymin", 0.0)), float(meta.get("_ymax", 1.0)))
             self._set_math("CH1 vs REF (Auto-Verify)", redisplay=False)
@@ -1546,6 +1558,49 @@ class OscilloscopeWindow(QMainWindow):
         self._refresh_status()
         self._redisplay()
         return meta
+
+    def _set_channel_enabled(self, index, enabled, notify=True):
+        """Keep the toolbar button and the dock checkbox on the same state.
+
+        Both controls call this. Signals are blocked while the pair is written,
+        so the two toggled handlers cannot re-enter.
+        """
+        enabled = bool(enabled)
+        box = self.ch_en[index]
+        btn = self.ch_tb[index] if getattr(self, "ch_tb", None) else None
+        changed = box.isChecked() != enabled or (btn is not None and btn.isChecked() != enabled)
+        box.blockSignals(True)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(enabled)
+        box.setChecked(enabled)
+        box.blockSignals(False)
+        if btn is not None:
+            btn.blockSignals(False)
+            self._paint_channel_button(index)
+        if notify and changed:
+            self.push_settings()
+            self._redisplay()
+
+    def _paint_channel_button(self, index):
+        name = f"CH{index + 1}"
+        color = CH_COLORS[name]
+        btn = self.ch_tb[index]
+        if btn.isChecked():
+            btn.setStyleSheet(
+                "QPushButton {"
+                f"background: {color}; color: #121417; font-weight: bold;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                "}"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton {"
+                f"background: #0D1117; color: {color}; font-weight: bold;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                "}"
+                "QPushButton:hover { background: #21262D; }"
+            )
 
     def _set_combo(self, combo, text):
         combo.blockSignals(True)

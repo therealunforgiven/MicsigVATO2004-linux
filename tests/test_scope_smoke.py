@@ -17,6 +17,7 @@ import main as main_mod  # noqa: E402
 import waveform_view as waveform_mod  # noqa: E402
 from main import OscilloscopeWindow  # noqa: E402
 from reference_math import PROBE_SCALES  # noqa: E402
+from waveform_view import CH_COLORS  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -171,6 +172,68 @@ class ScopeSmokeTests(unittest.TestCase):
             self.assertFalse(dock.isVisible(), dock.windowTitle())
         self.assertTrue(win.pan_bar.isVisible())
         self.assertFalse(win.view.t1_line.isVisible())
+
+    def test_toolbar_channel_buttons_stay_synced(self):
+        win = self._window()
+        self.assertEqual([btn.text() for btn in win.ch_tb], ["CH1", "CH2", "CH3", "CH4"])
+        # Default: CH1 on, the others off. Active buttons are filled with the trace color.
+        self.assertTrue(win.ch_tb[0].isChecked())
+        self.assertTrue(win.ch_en[0].isChecked())
+        self.assertTrue(all(not win.ch_tb[i].isChecked() for i in range(1, 4)))
+        for i, name in enumerate(("CH1", "CH2", "CH3", "CH4")):
+            sheet = win.ch_tb[i].styleSheet()
+            self.assertIn(CH_COLORS[name], sheet)
+            if win.ch_tb[i].isChecked():
+                self.assertIn(f"background: {CH_COLORS[name]}", sheet)
+            else:
+                self.assertIn("background: #0D1117", sheet)
+
+        win.ch_tb[1].click()
+        self._app.processEvents()
+        self.assertTrue(win.ch_tb[1].isChecked())
+        self.assertTrue(win.ch_en[1].isChecked())
+        self.assertIn(f"background: {CH_COLORS['CH2']}", win.ch_tb[1].styleSheet())
+
+        win.ch_en[1].click()
+        self._app.processEvents()
+        self.assertFalse(win.ch_tb[1].isChecked())
+        self.assertFalse(win.ch_en[1].isChecked())
+
+        win.ch_tb[2].click()
+        win.ch_tb[3].click()
+        self.assertTrue(win.ch_en[2].isChecked())
+        self.assertTrue(win.ch_en[3].isChecked())
+        win.ch_en[2].setChecked(False)
+        win.ch_en[3].setChecked(False)
+        self.assertFalse(win.ch_tb[2].isChecked())
+        self.assertFalse(win.ch_tb[3].isChecked())
+
+        crank = win.registry.get("crank-cam-60-2")
+        win.apply_guided_test(crank)
+        for index, ch in enumerate(crank.channels):
+            self.assertEqual(win.ch_en[index].isChecked(), ch.enabled)
+            self.assertEqual(win.ch_tb[index].isChecked(), ch.enabled)
+        self.assertTrue(all(btn.isChecked() for btn in win.ch_tb))
+
+        cal = win.registry.get("cal-square-1khz")
+        win.apply_guided_test(cal)
+        self.assertTrue(win.ch_tb[0].isChecked() and win.ch_en[0].isChecked())
+        self.assertTrue(all(not win.ch_tb[i].isChecked() and not win.ch_en[i].isChecked() for i in range(1, 4)))
+
+        can = win.registry.get("can-high-500kbps")
+        win.apply_guided_test(can)
+        self.assertEqual(
+            [btn.isChecked() for btn in win.ch_tb],
+            [ch.enabled for ch in can.channels],
+        )
+
+        win.ch_tb[0].click()
+        self.assertFalse(win.ch_en[0].isChecked())
+        cop = os.path.join(ROOT, "references", "auto_cop_ignition_primary_known_good.npz")
+        win._apply_reference_file(cop, auto_setup=True)
+        self.assertTrue(win.ch_en[0].isChecked())
+        self.assertTrue(win.ch_tb[0].isChecked())
+        self.assertIn(f"background: {CH_COLORS['CH1']}", win.ch_tb[0].styleSheet())
 
 
 if __name__ == "__main__":
