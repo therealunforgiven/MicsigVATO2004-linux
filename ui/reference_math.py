@@ -7,6 +7,7 @@ transducers). Reference ``.npz`` files store those display units.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 
@@ -30,7 +31,13 @@ HARDWARE_VDIV_LABELS = (
 )
 
 # On-screen vertical zoom. Independent of the hardware V/div sent to the scope.
+# The low end of the list is the front-end floor (5 mV/div). Reference auto-fit
+# still uses the coarse VDIV_STEPS above.
 DISPLAY_VDIV_STEPS = (
+    (0.005, "5 mV/div"),
+    (0.01, "10 mV/div"),
+    (0.02, "20 mV/div"),
+    (0.05, "50 mV/div"),
     (0.1, "100 mV/div"),
     (0.2, "200 mV/div"),
     (0.5, "500 mV/div"),
@@ -42,6 +49,94 @@ DISPLAY_VDIV_STEPS = (
     (50.0, "50 V/div"),
 )
 DISPLAY_VDIV_BY_LABEL = {label: value for value, label in DISPLAY_VDIV_STEPS}
+
+
+def voltage_axis_unit(y0, y1):
+    """Unit for a Y window. Millivolt grids read as mV; wider grids stay V/A.
+
+    Eight divisions at 100 mV/div is 0.8 V. Anything finer is labeled in
+    millivolts, unless the trace sits on a volt-scale offset (a few millivolts
+    of ripple around 12 V is still easier to read in volts).
+    """
+    span = abs(float(y1) - float(y0))
+    peak = max(abs(float(y0)), abs(float(y1)))
+    if 0.0 < span <= 0.8 + 1e-9 and peak < 1.0 - 1e-12:
+        return "mV"
+    return "V/A"
+
+
+def _pretty_number(shown):
+    shown = float(shown)
+    if abs(shown) < 5e-13:
+        shown = 0.0
+    av = abs(shown)
+    if av >= 100.0:
+        text = f"{shown:.0f}"
+    elif av >= 10.0:
+        text = f"{shown:.1f}"
+    elif av >= 1.0:
+        text = f"{shown:.2f}"
+    else:
+        text = f"{shown:.3f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in ("-0", ""):
+        return "0"
+    return text
+
+
+def _fixed_number(shown, step):
+    shown = float(shown)
+    if step is None or not math.isfinite(step) or step <= 0.0:
+        return _pretty_number(shown)
+    if step >= 1.0 - 1e-12:
+        places = 0
+    else:
+        places = int(math.ceil(-math.log10(step) - 1e-12))
+        places = max(0, min(places, 6))
+    text = f"{shown:.{places}f}"
+    if text.startswith("-") and abs(float(text)) == 0.0:
+        text = text[1:]
+    return text
+
+
+def format_voltage(value, spacing=None):
+    """Format one vertical reading so millivolts do not collapse to ``0.00 V``.
+
+    Values below 1 V are written in millivolts (``5 mV``, not ``0.01`` or
+    ``0.00``). ``spacing`` is the tick step in volts; a step finer than 10 mV
+    on a volt-scale offset keeps enough decimals (``12.005 V``).
+    """
+    value = float(value)
+    if not math.isfinite(value):
+        return ""
+    step = None
+    if spacing is not None:
+        step = abs(float(spacing))
+        if not math.isfinite(step) or step == 0.0:
+            step = None
+    if abs(value) < 1.0 - 1e-12 and (step is None or step < 0.1):
+        shown_step = None if step is None else step * 1000.0
+        return _fixed_number(value * 1000.0, shown_step) + " mV"
+    if step is None:
+        return f"{value:.2f} V"
+    return _fixed_number(value, step) + " V"
+
+
+def format_voltage_ticks(values, spacing, millivolts=False):
+    """Tick labels for one Y-axis level.
+
+    ``millivolts`` prints the numbers in mV (``5`` for 0.005 V) so they match
+    an axis titled mV. Otherwise the numbers stay in volts, with enough
+    decimals that a 5 mV step does not round to ``0.00``.
+    """
+    step = abs(float(spacing)) if spacing else 0.0
+    if not math.isfinite(step):
+        step = 0.0
+    scale = 1000.0 if millivolts else 1.0
+    shown_step = step * scale if step else None
+    return [_fixed_number(float(value) * scale, shown_step) for value in values]
+
 
 TIMEBASES = (
     (1.0, "1 us/div"),

@@ -9,7 +9,14 @@ import pyqtgraph as pg
 from PyQt6.QtCore import Qt, pyqtSignal
 
 from can_decoder import decode_can_trace
-from reference_math import apply_probe, compare_waveforms, load_reference_arrays
+from reference_math import (
+    apply_probe,
+    compare_waveforms,
+    format_voltage,
+    format_voltage_ticks,
+    load_reference_arrays,
+    voltage_axis_unit,
+)
 from serial_decoders import decode_lin_trace, decode_uart_trace
 
 CH_COLORS = {
@@ -24,16 +31,34 @@ CH_COLORS = {
 _CHANNEL_NAMES = ("CH1", "CH2", "CH3", "CH4")
 
 
+class LevelAxis(pg.AxisItem):
+    """Y axis that labels a millivolt grid in mV instead of rounding it to 0.00 V."""
+
+    def __init__(self, orientation="left", **kwargs):
+        super().__init__(orientation=orientation, **kwargs)
+        self.display_unit = "V/A"
+
+    def tickStrings(self, values, scale, spacing):
+        step = abs(float(spacing)) if spacing else 0.0
+        # Millivolt windows are scaled in tickStrings. A finer-than-10 mV step
+        # on a volt-scale offset (5 mV/div around 12 V) still needs the extra
+        # decimals; two places would hide that step.
+        if self.display_unit == "mV" or 0.0 < step < 0.01:
+            return format_voltage_ticks(values, spacing, millivolts=self.display_unit == "mV")
+        return super().tickStrings(values, scale, spacing)
+
+
 class WaveformView(pg.PlotWidget):
     trigger_dragged = pyqtSignal(float)
     rulers_moved = pyqtSignal(float, float, float)
 
     def __init__(self, parent=None):
-        super().__init__(parent=parent)
+        super().__init__(parent=parent, axisItems={"left": LevelAxis("left")})
         self.setBackground("#121417")
         self.showGrid(x=True, y=True, alpha=0.25)
         self.setLabel("bottom", "Time", units="s")
         self.setLabel("left", "Scaled Level", units="V/A")
+        self._y_spacing = None
         self.setMenuEnabled(False)
 
         self.curves = {}
@@ -65,6 +90,7 @@ class WaveformView(pg.PlotWidget):
             label="TRIG {value:.2f}",
             labelOpts={"color": "#FF6D00", "position": 0.92},
         )
+        self.trig_line.sigPositionChanged.connect(self._refresh_trigger_label)
         self.trig_line.sigPositionChangeFinished.connect(self._on_trig_moved)
         self.addItem(self.trig_line)
 
@@ -128,6 +154,29 @@ class WaveformView(pg.PlotWidget):
         self.trig_line.blockSignals(True)
         self.trig_line.setValue(val)
         self.trig_line.blockSignals(False)
+        self._refresh_trigger_label()
+
+    def _configure_y_axis(self, y0, y1):
+        axis = self.getAxis("left")
+        unit = voltage_axis_unit(y0, y1)
+        axis.display_unit = unit
+        if unit == "mV":
+            # PyQtGraph would otherwise prefix V/A and draw the title as mV/A.
+            axis.enableAutoSIPrefix(False)
+            axis.autoSIPrefixScale = 1.0
+            axis.setScale(1.0)
+            axis.setLabel("Scaled Level", units="mV", unitPrefix="")
+        else:
+            axis.enableAutoSIPrefix(True)
+            axis.setScale(1.0)
+            axis.setLabel("Scaled Level", units="V/A", unitPrefix="")
+
+    def _refresh_trigger_label(self, *_args):
+        label = getattr(getattr(self, "trig_line", None), "label", None)
+        if label is None:
+            return
+        text = format_voltage(float(self.trig_line.value()), getattr(self, "_y_spacing", None))
+        label.setText("TRIG " + text)
 
     def _window(self, y, sample_rate, timebase_us, pan_pct):
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
@@ -179,8 +228,18 @@ class WaveformView(pg.PlotWidget):
             y0, y1 = -full / 2.0, full / 2.0
         view = self.getViewBox()
         view.enableAutoRange(x=False, y=False)
+        self._configure_y_axis(y0, y1)
         self.setXRange(0.0, span, padding=0)
         self.setYRange(y0, y1, padding=0)
+        if self.getAxis("left").display_unit == "mV":
+            # setYRange must not put the SI prefix back on a millivolt grid.
+            axis = self.getAxis("left")
+            axis.autoSIPrefix = False
+            axis.autoSIPrefixScale = 1.0
+            axis.labelUnitPrefix = ""
+            axis._updateLabel()
+        self._y_spacing = abs(y1 - y0) / 8.0
+        self._refresh_trigger_label()
 
     def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False):
         stats = {}
@@ -403,16 +462,16 @@ class WaveformView(pg.PlotWidget):
             "ROV": f"{rov:.1f}%",
             "FOV": f"{fov:.1f}%",
             "Phase": phase_txt,
-            "PK-PK": f"{pk_pk:.2f}V",
-            "Amp.": f"{amp:.2f}V",
-            "High": f"{high:.2f}V",
-            "Low": f"{low:.2f}V",
-            "Max": f"{vmax:.2f}V",
-            "Min": f"{vmin:.2f}V",
-            "RMS": f"{rms:.2f}V",
-            "CRMS": f"{crms:.2f}V",
-            "Mean": f"{mean:.2f}V",
-            "CMean": f"{cmean:.2f}V",
+            "PK-PK": format_voltage(pk_pk),
+            "Amp.": format_voltage(amp),
+            "High": format_voltage(high),
+            "Low": format_voltage(low),
+            "Max": format_voltage(vmax),
+            "Min": format_voltage(vmin),
+            "RMS": format_voltage(rms),
+            "CRMS": format_voltage(crms),
+            "Mean": format_voltage(mean),
+            "CMean": format_voltage(cmean),
         }
 
     def _update_hud(self, stats):
@@ -433,7 +492,7 @@ class WaveformView(pg.PlotWidget):
                 rows.append(
                     f"<span style='color:{color};font-weight:bold;'>{ch}</span> "
                     f"<span style='color:#E6EDF3;'>Match: <b>{metrics['duty']:.1f}%</b> | "
-                    f"Err RMS: {metrics['vrms']:.2f} | Max Dev: {metrics['vpp']:.2f}</span>"
+                    f"Err RMS: {format_voltage(metrics['vrms'])} | Max Dev: {format_voltage(metrics['vpp'])}</span>"
                 )
                 continue
             key = "MATH" if str(ch).startswith("MATH") else ch
