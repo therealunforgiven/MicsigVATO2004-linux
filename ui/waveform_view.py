@@ -53,7 +53,9 @@ class WaveformView(pg.PlotWidget):
 
         self.hud_text = pg.TextItem(anchor=(0, 0), fill=(13, 17, 23, 215), border=pg.mkPen("#30363D", width=1))
         self.hud_text.setZValue(20)
-        self.addItem(self.hud_text)
+        # Keep the readout out of auto-range. Its anchor sits on the current
+        # view edge, and including it makes the range grow on every frame.
+        self.getViewBox().addItem(self.hud_text, ignoreBounds=True)
 
         self.trig_line = pg.InfiniteLine(
             pos=1.0,
@@ -86,7 +88,6 @@ class WaveformView(pg.PlotWidget):
         self.curves["REF"].setData([], [])
         self._ref_data = None
         self._ref_meta = None
-        self.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
 
     def save_reference_npz(self, path, meta=None):
         t, y = getattr(self, "_last_ch1", (None, None))
@@ -114,13 +115,6 @@ class WaveformView(pg.PlotWidget):
         meta.setdefault("title", os.path.basename(path))
         return meta
 
-    def _fit_y(self, ymin, ymax):
-        span = max(float(ymax) - float(ymin), 0.5)
-        pad = 0.1 * span
-        view = self.getViewBox()
-        view.setYRange(float(ymin) - pad, float(ymax) + pad, padding=0)
-        view.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
-
     def _emit_rulers(self):
         dv = abs(float(self.v2_line.value()) - float(self.v1_line.value()))
         dt = abs(float(self.t2_line.value()) - float(self.t1_line.value()))
@@ -144,11 +138,59 @@ class WaveformView(pg.PlotWidget):
         y_win = y[start:start + max_pts]
         return y_win, start, dt
 
-    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0):
+    def _display_time(self, count, dt, step, span):
+        """Time axis for the on-screen window, starting so the trace stays centered.
+
+        The ring buffer's absolute sample index is not used. A growing capture
+        would otherwise march off the right edge while auto-range zoomed out.
+        """
+        count = int(count)
+        if count <= 0:
+            return np.zeros(0)
+        t = np.arange(count) * float(dt) * float(step)
+        data_span = float(t[-1] - t[0]) if count > 1 else 0.0
+        pad = max(0.0, (float(span) - data_span) / 2.0)
+        return t + pad
+
+    def apply_display_scale(self, time_span, volts_per_div, y_values=None):
+        """Lock the grid to the timebase and V/div so the trace cannot walk away.
+
+        X is exactly ten divisions. Y is eight divisions of ``volts_per_div``,
+        centered on the waveform. A signal taller than that window is expanded
+        just enough to stay on screen. Auto-range stays off so the HUD and the
+        growing ring buffer cannot change the scale; mouse zoom still works
+        once acquisition is paused.
+        """
+        span = max(float(time_span), 1e-9)
+        vdiv = max(float(volts_per_div), 1e-6)
+        full = 8.0 * vdiv
+        if y_values is not None and len(y_values):
+            lo = float(np.min(y_values))
+            hi = float(np.max(y_values))
+            if not np.isfinite(lo) or not np.isfinite(hi):
+                lo, hi = -full / 2.0, full / 2.0
+            mid = 0.5 * (lo + hi)
+            if (hi - lo) <= full:
+                y0, y1 = mid - full / 2.0, mid + full / 2.0
+            else:
+                pad = 0.08 * max(hi - lo, vdiv)
+                y0, y1 = lo - pad, hi + pad
+        else:
+            y0, y1 = -full / 2.0, full / 2.0
+        view = self.getViewBox()
+        view.enableAutoRange(x=False, y=False)
+        self.setXRange(0.0, span, padding=0)
+        self.setYRange(y0, y1, padding=0)
+
+    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0):
         stats = {}
         scaled = {}
         export = {}
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
+        span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
+        self._screen_span = span
+        view = self.getViewBox()
+        view.enableAutoRange(x=False, y=False)
 
         for idx, name in enumerate(_CHANNEL_NAMES):
             if name not in traces or len(traces[name]) == 0:
@@ -163,10 +205,10 @@ class WaveformView(pg.PlotWidget):
                 self.curves[name].setData([], [])
                 continue
 
-            y_win, start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
+            y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
             step = max(1, len(y_win) // 4000)
             y_vis = y_win[::step]
-            t = (start + np.arange(len(y_vis)) * step) * dt
+            t = self._display_time(len(y_vis), dt, step, span)
             self.curves[name].setData(t, y_vis)
             export[name] = (t, y_vis)
             if name == "CH1":
@@ -206,6 +248,14 @@ class WaveformView(pg.PlotWidget):
             self.curves["MATH"].setData([], [])
 
         self._export = export
+        y_lock = []
+        for series in export.values():
+            if len(series[1]):
+                y_lock.append(np.asarray(series[1], dtype=np.float64))
+        ref_x, ref_y = self.curves["REF"].getData()
+        if ref_y is not None and len(ref_y):
+            y_lock.append(np.asarray(ref_y, dtype=np.float64))
+        self.apply_display_scale(span, volts_per_div, np.concatenate(y_lock) if y_lock else None)
         self._update_hud(stats)
         return stats
 
@@ -238,10 +288,11 @@ class WaveformView(pg.PlotWidget):
                 y = a * b
             else:
                 return None
-        y_win, start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
+        y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
         step = max(1, len(y_win) // 4000)
         y_vis = y_win[::step]
-        t = (start + np.arange(len(y_vis)) * step) * dt
+        span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
+        t = self._display_time(len(y_vis), dt, step, span)
         return t, y_vis, y_win
 
     def _estimate_freq(self, y, sample_rate):
@@ -412,10 +463,11 @@ class WaveformView(pg.PlotWidget):
             y, is_diff = y1, False
 
         dt = 1.0 / sample_rate
-        y_win, start, _dt = self._window(y, sample_rate, timebase_us, pan_pct)
+        y_win, _start, _dt = self._window(y, sample_rate, timebase_us, pan_pct)
         step = max(1, len(y_win) // 10000)
         y_sub = y_win[::step]
-        t_sub = (start + np.arange(len(y_sub)) * step) * dt
+        span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
+        t_sub = self._display_time(len(y_sub), dt, step, span)
         y_top = float(np.percentile(y_sub, 98)) + 0.35 if len(y_sub) else 4.0
 
         if str(proto).startswith("CAN"):

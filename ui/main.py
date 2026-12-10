@@ -851,6 +851,7 @@ class OscilloscopeWindow(QMainWindow):
             lowpass=self.act_lp.isChecked(),
             timebase_us=tb_us,
             pan_pct=pan,
+            volts_per_div=self._display_volts_per_div(enabled, mults),
         )
         self._readout = self._format_readout(stats)
         frames = self.view.decode_and_show_bus(
@@ -863,6 +864,24 @@ class OscilloscopeWindow(QMainWindow):
         self._update_meter(stats)
         self._refresh_status()
         return stats
+
+    def _display_volts_per_div(self, enabled, probe_mults):
+        """Screen volts per division: hardware V/div times the probe factor.
+
+        Channels share one vertical axis, so the coarsest enabled channel sets
+        the grid. A 1 V/div setting with a 10X probe is 10 V per division.
+        """
+        scales = []
+        for index, on in enumerate(enabled):
+            if not on:
+                continue
+            text = self.ch_vdiv[index].currentText().upper().replace("V", "").strip()
+            try:
+                hw = float(text)
+            except ValueError:
+                hw = 1.0
+            scales.append(max(hw, 1e-6) * float(probe_mults[index]))
+        return max(scales) if scales else 1.0
 
     def _format_readout(self, stats):
         parts = []
@@ -1056,7 +1075,6 @@ class OscilloscopeWindow(QMainWindow):
     def apply_guided_test(self, test: GuidedTest):
         self._active_test = test
         self._sim_signal = test.sim_signal
-        self.view.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
         for index, ch in enumerate(test.channels):
             self.ch_vdiv[index].blockSignals(True)
             self.ch_coup[index].blockSignals(True)
@@ -1543,9 +1561,13 @@ class OscilloscopeWindow(QMainWindow):
                     pass
             self._set_channel_enabled(0, True, notify=False)
             self.pan_slider.setValue(0)
-            self.view._fit_y(float(meta.get("_ymin", 0.0)), float(meta.get("_ymax", 1.0)))
             self._set_math("CH1 vs REF (Auto-Verify)", redisplay=False)
             self.push_settings()
+        span = timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0
+        enabled = [box.isChecked() for box in self.ch_en]
+        mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        ref_y = self.view._ref_data[1] if self.view._ref_data else None
+        self.view.apply_display_scale(span, self._display_volts_per_div(enabled, mults), ref_y)
         title = meta.get("title", os.path.basename(path))
         notes = meta.get("notes", "")
         self.ref_notes.setText(f"{title}\n{notes}")
