@@ -444,7 +444,7 @@ One usbmon capture of the official app (VATO 1.00.006) driving a unit whose EEPR
 - ✅ Clock init 201, 5,239,200, 32,002; older-ADC writes 0x03033301; MCU power-on, battery and charge polls via 0x03033307 (VATO), about every 3.8 s.
 - ✅ Shift register byte 0 = CH1 on the older ADC. ✏️ Volts/div sequence: `v & 0xC0C0C0C0` (relay pulse), 2.4 ms, then `v | 0xC0C0C0C0`; the idle register value always has both relay bits set. Coupling-only changes send `v` as is. 0x02 = channel not sampled, 0x20 = DC.
 - ✅ Register 3 = memory depth in samples, register 4 = pre/post samples, register 7 = 1000 MHz / sample rate (second word scaled for 1 or 2 channels), register 9 = divider-active flags. Changing the timebase changes only register 7 (plus display registers); changing memory depth changes registers 3, 4 and 7.
-- ✅ Register 48 trigger: w1 bits 0–3 type (0 edge, 1 pulse width, 4 bus), bit 4 bus, 12–14 source, 15 normal/auto, 20+ parameter (edge slope, pulse condition); w0 bits 0–3 polarity. In Normal mode with no signal, no frames are sent.
+- ✅ Register 48 trigger: w1 bits 0–3 type (0 edge, 1 pulse width, 4 bus), bit 4 bus, 12–14 source (0 = CH1, confirmed 11 Dec 2026), bit 15 auto/normal (0 = Auto, 1 = Normal, confirmed the same day), bits 20–21 edge slope (0 rising, 1 falling, 2 either). Word 0 stays `0x0000f000`; bits 0–3 are not the edge. In Normal mode with no signal, no frames are sent. See [section 20](#20-trigger-registers-11-dec-2026-fx2-0x0105).
 - ✅ Register 54 trigger coupling (1 = DC, 0x10 = noise reject seen). Register 0 bits 21–24 set for GND coupling; bit 3 set at slow timebases.
 - ✅ EP6 frame = **2,012,160 bytes**, read as 30 × 65,536 + 1 × 46,080; about 57 ms per frame, about 7.7 frames/s.
 - ✅ EP4 reads always complete with 256 bytes.
@@ -549,9 +549,9 @@ only the follow-ups below. They do not write the EEPROM and do not send
   register 7 last. Register 11 is 50000 at 500k and depth/20 otherwise.
   Register 1 is not written. The reported rate cannot exceed `250 MHz / R7`.
 - Run / stop / single on register 240. Trigger source, slope and auto/normal
-  use the register 48 fields in section 13; the recorded word is the default.
-  Which value is auto, and which source number is CH1, still needs a check
-  ([OPEN-QUESTIONS.md](OPEN-QUESTIONS.md)).
+  use the register 48 fields in section 13 and section 20. The default is
+  CH1, rising, Auto (`R48` = `0000f000 00000000`). `triggerlevel` is
+  probe-tip volts and is packed into R55 as a hysteresis pair (section 20).
 - Stream sample rate reported to sigrok is `acquisition × wave_len / depth`,
   capped at the acquisition clock when `wave_len` exceeds `depth/5`
   (50 MHz at the default 500k / 100000-sample frame). Volts use section 16.
@@ -678,3 +678,79 @@ word 0 (`0x186A` = 6250 → `0x30D4` = 12500). R99 word 4 halves
 (`0x28F5` = 10485 → `0x147A` = 5242). The driver still commits the acquisition
 record with R3 / R10 / R4 / R16 / R11 / R7 (section 7). It does not yet write
 this display-zoom block; one step is not enough to generalise it.
+
+## 20. Trigger registers (11 Dec 2026, FX2 0x0105)
+
+Official-app USB capture on Kenny's VTO2004 (`04b4:1004`, FX2 `0x0105`),
+Bursts 8 and 9, CH1 Auto, rising edge, plus a live driver test on the same
+unit (CH1, about 3 Vpp square, 1 V/div).
+
+### Register 48
+
+Burst 8 and Burst 9 both wrote four words:
+
+`0000f000 00000000 00000000 00000000`
+
+Word 0 stays `0x0000f000`. Word 1 is 0, so bits 12–14 (source) are 0 while
+the app is triggering on CH1. The driver maps 0..3 to CH1..CH4 and defaults
+to CH1.
+
+Live test of the same scope:
+
+- Auto (word 1 bit 15 = 0) delivered 100k-sample frames. Normal (bit 15 = 1)
+  held off and timed out. Bit 15 = 0 is Auto and bit 15 = 1 is Normal.
+- `triggerslope=f` encoded in word 0 bits 0–3 (value 1) still landed on a
+  rising edge near center. The edge is word 1 bits 20–21, the parameter
+  section 13 already assigned to edge slope: 0 rising, 1 falling, 2 either.
+  The driver keeps word 0 at `0x0000f000` and writes
+  `((slope & 3) << 20) | ((source & 7) << 12) | (normal << 15)`.
+
+### Register 55
+
+Burst 8 and Burst 9 wrote five words:
+
+`3e024002 3e024002 3e024002 3e024002 00000000`
+
+Each of `R55[0..3]` is one channel. The low 16 bits are the upper threshold
+and the high 16 bits are that code minus `0x0200`:
+
+| Capture | Word | Low half (upper threshold) | High half |
+|---|---|---|---|
+| 11 Dec 2026, 1 V/div | `0x3e024002` | `0x4002` (16386) | `0x3e02` |
+| Session 1 | `0x2be52de5` | `0x2de5` | `0x2be5` |
+
+`0x4002 - 0x0200 = 0x3e02` and `0x2de5 - 0x0200 = 0x2be5`. The driver packs
+the same way in `vto_r55_level_word()`: the high half is 0 when the code is
+`0x0200` or below. The idle image is `0x3e024002` on all four channels and 0
+in word 4. Setting `triggerlevel` replaces only the source channel's word.
+It does not write `0x80e580e5` over word 3.
+
+A live Normal-mode run at 1.5 V never triggered while the low half held the
+level code and the high half stayed `0x0000` (the old
+`words[src] = (words[src] & 0xffff0000) | code`, with `r55[0..2]` left at 0).
+That opens a hysteresis band from the threshold all the way down to 0, so
+the FPGA can trip once and then never re-arm.
+
+Section 19's later V/div bursts use the same `0x0200` gap (`0x502f522f` and
+its neighbours). The first three of those bursts differ by `0x0280` instead.
+The driver always uses `0x0200`, which is the gap in both words above.
+
+### Level code and probe factor
+
+`triggerlevel` is probe-tip volts, the same unit as the analog samples
+(`sample × V/div × probe ÷ 55`). `vto_r55_level_code()` converts that to
+pixels with `volts / (V/div × probe) × 55`, then to a code with
+`23371 + pixels × (128/3)`. Zero pixels is `0x5b4b`. One division is
+2346.667 codes. `ch_defaults()` sets probe = 10, so
+`sigrok-cli -c triggerlevel=1.5` at 1 V/div is 1.5 V at the probe tip:
+0.15 V at the BNC, 0.15 divisions, code `0x5cab`. A 1.5 V BNC threshold is
+`triggerlevel=15` with the 10× probe, or probe factor 1 and
+`triggerlevel=1.5` (code `0x690b`, 1.5 divisions).
+
+The captured upper threshold `0x4002` is the official app's level for the
+11 Dec session at 1 V/div. Under this formula it sits 2.977 divisions below
+center (about −29.8 V probe-tip at 10×, or −3.0 V with probe factor 1). It
+is the idle R55 word, not a replacement for the `0x5b4b` intercept. The
+section 19 capture kept R55 near `0x52xx` across 10 mV to 2 V, about one
+division below `0x5b4b`, which is why the intercept stays. A
+volts-versus-code sweep on the hardware is what would move it.

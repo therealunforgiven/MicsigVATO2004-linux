@@ -126,15 +126,21 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 		devc->r7_div_prog = step ? step->r7 : 1u;
 	}
 	vto_cal_init_defaults(&devc->cal);
-	/* Recorded R48 source field is 3. See docs/OPEN-QUESTIONS.md. */
-	devc->src_want = 3;
-	devc->src_prog = 3;
+	/*
+	 * 11 Dec 2026 Bursts 8/9, CH1 Auto rising: R48 word 1 is 0, so
+	 * source 0 is CH1. See docs/protocol.md section 20.
+	 */
+	devc->src_want = 0;
+	devc->src_prog = 0;
 	devc->mode_want = VTO_MODE_AUTO;
 	devc->mode_prog = VTO_MODE_AUTO;
-	devc->r55[0] = 0;
-	devc->r55[1] = 0;
-	devc->r55[2] = 0;
-	devc->r55[3] = 0x80e580e5u;
+	/*
+	 * Idle R55 from that capture. Each channel word is the hysteresis
+	 * pair 0x3e024002 (upper threshold 0x4002). Word 4 is 0.
+	 * prog_level() replaces only the source channel.
+	 */
+	for (ch = 0; ch < VTO_CHANNELS; ch++)
+		devc->r55[ch] = 0x3e024002u;
 	devc->r55[4] = 0;
 	devc->r0_prog = VTO_R0_BASE;
 	devc->reported_rate = vto_delivered_hz(VTO_ACQ_HZ,
@@ -878,7 +884,7 @@ static int prog_trigger(const struct sr_dev_inst *sdi)
 static int prog_level(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	double vdiv, probe;
+	double vdiv, probe, volts;
 	int src;
 	uint32_t words[5];
 	uint16_t code;
@@ -897,13 +903,19 @@ static int prog_level(const struct sr_dev_inst *sdi)
 		src = 0;
 	vdiv = vdiv_volts(devc->want[src].vdiv_idx);
 	probe = (double)devc->want[src].probe;
-	code = vto_r55_level_code(devc->level_set ? devc->level_want : 0.0, vdiv, probe);
+	/*
+	 * level_want is probe-tip volts. probe defaults to 10, so 1.5 at
+	 * 1 V/div is 0.15 V at the BNC. The packed word keeps a 0x200-count
+	 * hysteresis pair; the other channel words stay as they are.
+	 */
+	volts = devc->level_set ? devc->level_want : 0.0;
+	code = vto_r55_level_code(volts, vdiv, probe);
 	memcpy(words, devc->r55, sizeof(words));
-	words[src] = (words[src] & 0xffff0000u) | code;
-	words[3] = 0x80e580e5u;
-	sr_info("Trigger level %.3f V (vdiv %.1f V, probe %lux) -> R55[%d]=0x%04x, hyst=0x%08x.",
-		devc->level_want, vdiv, (unsigned long)devc->want[src].probe,
-		src, code, words[3]);
+	words[src] = vto_r55_level_word(code);
+	sr_info("Trigger level %.3f V probe-tip (vdiv %.4g V, probe %lux) "
+		"-> R55[%d]=0x%08x (upper 0x%04x).",
+		volts, vdiv, (unsigned long)devc->want[src].probe,
+		src, words[src], code);
 	if (send_fpga(sdi, 55, words, 5) != SR_OK)
 		return SR_ERR_IO;
 	memcpy(devc->r55, words, sizeof(words));

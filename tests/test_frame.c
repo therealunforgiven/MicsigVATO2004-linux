@@ -211,12 +211,49 @@ int main(void)
 	expect_int("r240 stop", vto_r240_pack(79, 0x11, 0) & 0xff, 0);
 	expect_int("r240 single", vto_r240_pack(80, 0x11, 2) & 0xff, 2);
 
+	/* 11 Dec 2026 Bursts 8/9: CH1, rising, Auto. Word 0 stays 0xf000. */
+	vto_trigger_regs(trig, 0, 0, 0);
+	expect_int("trig ch1 w0", trig[0], 0x0000f000);
+	expect_int("trig ch1 auto w1", trig[1], 0);
+	expect_int("trig w2", trig[2], 0);
+	expect_int("trig w3", trig[3], 0);
+	/* Source 3 is still bits 12-13. Slope does not land in word 0. */
 	vto_trigger_regs(trig, 3, 0, 0);
 	expect_int("trig w0", trig[0], 0x0000f000);
 	expect_int("trig w1", trig[1], 0x00003000);
+	/* Falling + Normal: bit 20 and bit 15, source 0. */
 	vto_trigger_regs(trig, 0, 1, 1);
-	expect_int("trig fall w0", trig[0], 0x0000f001);
-	expect_int("trig norm w1", trig[1], 0x00008000);
+	expect_int("trig fall w0", trig[0], 0x0000f000);
+	expect_int("trig fall norm w1", trig[1], 0x00108000);
+	/* Either is slope 2 in bits 21:20. CH3 is source 2. */
+	vto_trigger_regs(trig, 2, 2, 0);
+	expect_int("trig either w0", trig[0], 0x0000f000);
+	expect_int("trig either w1", trig[1], 0x00202000);
+	/* CH4, falling, Normal. */
+	vto_trigger_regs(trig, 3, 1, 1);
+	expect_int("trig ch4 fall w0", trig[0], 0x0000f000);
+	expect_int("trig ch4 fall w1", trig[1], 0x0010b000);
+
+	/* Hysteresis pair: high half = low half - 0x200, clamped at 0. */
+	expect_int("r55 4002", vto_r55_level_word(0x4002), 0x3e024002);
+	expect_int("r55 2de5", vto_r55_level_word(0x2de5), 0x2be52de5);
+	expect_int("r55 clamp 0", vto_r55_level_word(0), 0);
+	expect_int("r55 clamp 200", vto_r55_level_word(0x0200), 0x00000200);
+	expect_int("r55 clamp 1ff", vto_r55_level_word(0x01ff), 0x000001ff);
+	expect_int("r55 just over", vto_r55_level_word(0x0201), 0x00010201);
+	/*
+	 * Probe-tip volts. Zero pixels is 0x5b4b. Probe 10 is the channel
+	 * default, so 1.5 V at 1 V/div is 0.15 div (code 0x5cab). Probe 1
+	 * makes the same number a BNC voltage: 1.5 div, code 0x690b.
+	 * One displayed division (10 V tip, probe 10, 1 V/div) is 25718.
+	 */
+	expect_int("level 0", vto_r55_level_code(0.0, 1.0, 10.0), 0x5b4b);
+	expect_int("level bad vdiv", vto_r55_level_code(1.5, 0.0, 10.0), 0x5b4b);
+	expect_int("level bad probe", vto_r55_level_code(1.5, 1.0, 0.0), 0x5b4b);
+	expect_int("level 1.5 x10", vto_r55_level_code(1.5, 1.0, 10.0), 0x5cab);
+	expect_int("level 1.5 x1", vto_r55_level_code(1.5, 1.0, 1.0), 0x690b);
+	expect_int("level one div", vto_r55_level_code(10.0, 1.0, 10.0), 0x6476);
+	expect_int("level 1.5 word", vto_r55_level_word(0x5cab), 0x5aab5cab);
 
 	coup[0] = coup[1] = coup[2] = coup[3] = VTO_COUP_DC;
 	expect_int("r0 dc", vto_r0_with_gnd(VTO_R0_BASE, coup), VTO_R0_BASE);
