@@ -1,0 +1,168 @@
+name: Build Windows Package
+
+on:
+  push:
+    branches: [ main, gemini-work ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (MINGW64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            base-devel
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-pkg-config
+            mingw-w64-x86_64-autotools
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-glibmm
+            mingw-w64-x86_64-libusb
+            mingw-w64-x86_64-libzip
+            mingw-w64-x86_64-libftdi
+            mingw-w64-x86_64-libserialport
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-pip
+            mingw-w64-x86_64-python-numpy
+            mingw-w64-x86_64-python-pyqt6
+            mingw-w64-x86_64-python-pyqtgraph
+            mingw-w64-x86_64-python-pyserial
+            zip
+
+      - name: Build libsigrok + micsig-vto2004 driver
+        run: |
+          set -euo pipefail
+          REPO_DIR="$(pwd)"
+          PIN="0bc2487778e660f4d3116729b6f4aee2b1996bb0"
+          PREFIX_DIR="$REPO_DIR/dist/CarComputerScope-win64/prefix"
+          BUILD_DIR="/tmp/sigrok-win-build"
+          SRC="$BUILD_DIR/libsigrok"
+          mkdir -p "$PREFIX_DIR" "$BUILD_DIR"
+
+          git clone --depth 1 https://github.com/sigrokproject/libsigrok.git "$SRC"
+          if [ "$(git -C "$SRC" rev-parse HEAD)" != "$PIN" ]; then
+            git -C "$SRC" fetch --depth 1 origin "$PIN"
+            git -C "$SRC" checkout --detach "$PIN"
+          fi
+
+          python3 "$REPO_DIR/scripts/integrate_driver.py" "$SRC" "$REPO_DIR"
+
+          cd "$SRC"
+          ./autogen.sh
+          ./configure \
+            --prefix="$PREFIX_DIR" \
+            --disable-all-drivers \
+            --enable-micsig-vto2004 \
+            --disable-bindings \
+            --disable-python \
+            --disable-ruby \
+            --disable-java \
+            --disable-cxx
+          make -j"$(nproc)"
+          make install
+
+      - name: Build sigrok-cli
+        run: |
+          set -euo pipefail
+          REPO_DIR="$(pwd)"
+          PREFIX_DIR="$REPO_DIR/dist/CarComputerScope-win64/prefix"
+          BUILD_DIR="/tmp/sigrok-win-build"
+          CLI="$BUILD_DIR/sigrok-cli"
+          PC="$(find "$PREFIX_DIR" -name libsigrok.pc | head -n 1)"
+          export PKG_CONFIG_PATH="$(dirname "$PC")${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+          git clone --depth 1 https://github.com/sigrokproject/sigrok-cli.git "$CLI"
+          cd "$CLI"
+          ./autogen.sh
+          ./configure --prefix="$PREFIX_DIR"
+          make -j"$(nproc)"
+          make install
+
+          echo "---- Verify micsig-vto2004 driver registration ----"
+          PATH="$PREFIX_DIR/bin:$PATH" "$PREFIX_DIR/bin/sigrok-cli.exe" --list-supported | grep -i micsig
+
+      - name: Bundle Runtime DLLs, UI, and Windows Launcher
+        run: |
+          set -euo pipefail
+          REPO_DIR="$(pwd)"
+          PKG_DIR="$REPO_DIR/dist/CarComputerScope-win64"
+          PREFIX_BIN="$PKG_DIR/prefix/bin"
+
+          ldd "$PREFIX_BIN/sigrok-cli.exe" "$PREFIX_BIN/"*.dll 2>/dev/null \
+
+            | awk '/\/mingw64\/bin\// {print $3}' | sort -u \
+            | xargs -r -I{} cp -u "{}" "$PREFIX_BIN/"
+
+          cp -r "$REPO_DIR/ui" "$PKG_DIR/"
+          cp -r "$REPO_DIR/tools" "$PKG_DIR/"
+          cp -r "$REPO_DIR/references" "$PKG_DIR/"
+          cp -r "$REPO_DIR/tests_catalog" "$PKG_DIR/"
+          cp "$REPO_DIR/README.md" "$PKG_DIR/"
+          mkdir -p "$PKG_DIR/firmware"
+
+          cat << 'BAT' > "$PKG_DIR/Launch_CarComputerScope.bat"
+          @echo off
+          setlocal
+          set "ROOT=%~dp0"
+          set "PATH=%ROOT%prefix\bin;%PATH%"
+          set "SIGROK_FIRMWARE_DIR=%ROOT%firmware"
+          echo Starting Car & Computer Electric Diagnostic Oscilloscope...
+          python "%ROOT%ui\main.py"
+          if errorlevel 1 pause
+          BAT
+
+          cat << 'TXT' > "$PKG_DIR/WINDOWS_QUICKSTART.txt"
+          Car & Computer Electric - Diagnostic Oscilloscope (Windows x64)
+          ===============================================================
+
+          1. USB Driver (One-Time Setup):
+             - Plug in your Micsig VTO2004 / VATO2004 via USB.
+             - Download and run Zadig (https://zadig.akeo.ie/).
+             - Click Options -> List All Devices, select "Micsig VTO2004" (VID 04B4, PID 1004).
+             - Select "WinUSB" as the target driver and click "Replace Driver".
+
+          2. FPGA Bitstream:
+             - Extract fpga_top.bin from your Micsig APK using:
+               python tools\extract_fpga.py your-app.apk -o firmware
+             - Place "micsig-vto2004-fpga-top.bin" inside the "firmware\" folder.
+
+          3. Python Dependencies (if using system Python instead of MSYS2):
+             - pip install pyqt6 pyqtgraph numpy pyserial
+
+          4. Launch:
+             - Double-click "Launch_CarComputerScope.bat".
+          TXT
+
+          cd "$REPO_DIR/dist"
+          zip -r "$REPO_DIR/CarComputerScope-win64.zip" CarComputerScope-win64
+
+      - name: Upload Windows Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarComputerScope-win64
+          path: CarComputerScope-win64.zip
+          retention-days: 30
+
+      - name: Attach Zip to GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: CarComputerScope-win64.zip

@@ -16,10 +16,18 @@ class ScopeWorker(QThread):
             "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Auto",
         }
         self._env = os.environ.copy()
-        prefix = os.path.expanduser("~/micsig2004-driver-gemini/prefix")
-        self._env["PATH"] = f"{prefix}/bin:" + self._env.get("PATH", "")
-        ld = self._env.get("LD_LIBRARY_PATH", "")
-        self._env["LD_LIBRARY_PATH"] = f"{prefix}/lib" + (f":{ld}" if ld else "")
+        repo_prefix = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "prefix"))
+        fallback_prefix = os.path.expanduser("~/micsig2004-driver-gemini/prefix")
+        prefix = repo_prefix if os.path.isdir(repo_prefix) else fallback_prefix
+        bin_dir = os.path.join(prefix, "bin")
+        lib_dir = os.path.join(prefix, "lib")
+        self._env["PATH"] = bin_dir + os.pathsep + self._env.get("PATH", "")
+        if os.name != "nt":
+            ld = self._env.get("LD_LIBRARY_PATH", "")
+            self._env["LD_LIBRARY_PATH"] = lib_dir + (f":{ld}" if ld else "")
+        cli_name = "sigrok-cli.exe" if os.name == "nt" else "sigrok-cli"
+        bundled_cli = os.path.join(bin_dir, cli_name)
+        self._cli_bin = bundled_cli if os.path.isfile(bundled_cli) else cli_name
 
     def update_settings(self, s):
         self.settings.update(s)
@@ -29,7 +37,7 @@ class ScopeWorker(QThread):
         vdivs = self.settings.get("vdiv", ["1V", "5V", "5V", "5V"])
         coups = self.settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = self.settings.get("enabled", [True, False, False, False])
-        cmd = ["sigrok-cli", "-d", self.driver]
+        cmd = [self._cli_bin, "-d", self.driver]
         tb = self.settings.get("timebase")
         if tb:
             cmd += ["--config", f"timebase={tb}"]
