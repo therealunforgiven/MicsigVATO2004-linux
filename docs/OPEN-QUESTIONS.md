@@ -2,8 +2,9 @@
 
 These are the points the driver has to guess, or refuses to touch, until
 someone checks them on a scope. The December 2026 captures are written up
-in [protocol.md](protocol.md). Nothing here was re-tested while this driver
-was written: there was no scope attached.
+in [protocol.md](protocol.md). Register 48 and the R55 hysteresis pair were
+checked on Kenny's VTO2004 on 11 Dec 2026
+([protocol.md](protocol.md) section 20). The list below is what is still open.
 
 ## The driver does not do these
 
@@ -16,48 +17,54 @@ was written: there was no scope attached.
   "xingka" frames) is refused. The only init sequence we have is from
   version `0x0105`.
 
+## Checked on 11 Dec 2026
+
+Official-app Bursts 8 and 9 (`04b4:1004`, FX2 `0x0105`, CH1 Auto rising)
+and a live test on the same unit (CH1, about 3 Vpp square, 1 V/div).
+
+1. **Auto vs normal.** R48 word 1 bit 15 = 0 delivered 100k-sample frames.
+   Bit 15 = 1 held off and timed out. The driver keeps 0 = Auto, 1 = Normal.
+
+2. **Trigger source.** Those bursts wrote
+   `0000f000 00000000 00000000 00000000`. Bits 12–14 were 0 while the app
+   triggered on CH1, so source 0 is CH1. The driver default is CH1.
+
+3. **Trigger slope.** `triggerslope=f` written into word 0 bits 0–3 still
+   landed on a rising edge near center. Word 0 stays `0x0000f000`. The
+   edge is word 1 bits 20–21: 0 rising, 1 falling, 2 either.
+
+4. **R55 hysteresis.** Those bursts wrote
+   `3e024002 3e024002 3e024002 3e024002 00000000`. Session 1's
+   `2be52de5` is the same shape: the high half-word is the low half-word
+   minus `0x0200` (`0x4002` / `0x3e02` and `0x2de5` / `0x2be5`). The
+   driver packs that pair on the source channel and does not replace word
+   3 with `0x80e580e5`. Leaving the high half at 0 opened a band down to
+   `0x0000`, which is why Normal at 1.5 V never re-armed.
+
+`triggerlevel` is probe-tip volts. The channel probe defaults to 10, so
+`triggerlevel=1.5` at 1 V/div is 0.15 divisions (0.15 V at the BNC). Zero
+pixels is still code `0x5b4b`. The captured upper threshold `0x4002` is
+that session's level at 1 V/div and is the idle R55 word, not a new zero.
+The scale write-up is [protocol.md](protocol.md) section 20. A
+volts-versus-code sweep is the part that is still open.
+
 ## Needs a hardware check
 
-1. **Auto vs normal.** Register 48 word 1 bit 15 is described as
-   normal/auto, but not which value is which. The recorded word has the
-   bit clear, and that session produced frames. The driver calls bit 15 = 0
-   "Auto" and bit 15 = 1 "Normal". With the probe unplugged, Auto should
-   still deliver frames and Normal should deliver none. If that is
-   backwards, the bit polarity is inverted.
-
-2. **Trigger source.** Word 1 bits 12–14 are 3 in the recording. The driver
-   maps 0..3 to CH1..CH4, so the default source is reported as CH4. If the
-   app was actually triggering on CH1, that map is wrong.
-
-3. **Trigger slope.** The notes call register 48 word 0 bits 0–3 "polarity"
-   and word 1 bits 20+ the edge-slope parameter. The recording has both at
-   0. The driver puts rising/falling in word 0 bits 0–3 (0 = `r`, 1 = `f`)
-   and leaves bits 20+ alone. Which edge that actually selects is unknown.
-
-4. **Trigger level.** Register 55 in the recording is
-   `00000000 00000000 00000000 2be52de5 00000000` and did not change when
-   CH1 V/div changed. The notes say levels are a 15-bit magnitude plus a
-   sign bit per half-word, but not the scale or which half-word moves when
-   the on-screen level moves. The driver keeps that recorded value unless
-   you set `triggerlevel`. If you do, it writes an **untested** pixel code
-   (`volts / (V/div * probe) * 55`) into the low half of word
-   `source`. Confirm or correct that before trusting it.
-
-5. **Register 11 versus depth.** Screen-matched depth changes wrote
+1. **Register 11 versus depth.** Screen-matched depth changes wrote
    R11 = depth/20. The 500k capture has R11 = 50000, which is depth/10.
    The driver uses 50000 at 500k and depth/20 for the other listed depths
    (1k, 2.5k, 5k, 10k, 25k, 50k, 100k). The live short-depth failure was the
    commit order (R7 has to be rewritten after R3/R10/R4/R16/R11), not this
    ratio. Register 1 is still not written.
 
-6. **Samples per frame.** `wave_len = depth/5` (100000 samples at 500k) is
+2. **Samples per frame.** `wave_len = depth/5` (100000 samples at 500k) is
    confirmed for that one capture. At depth 1k and 20k, `wave_len` stayed
    1000. The driver always uses the `wave_len` in the frame header and sets
    the sigrok sample rate to `250e6 * wave_len / depth`. At the default
    500k depth that is 50 MHz. The acquisition clock (register 7 = {1, 1})
    is 250 MSa/s per channel; the frame is decimated.
 
-7. **CH2–CH4 vertical scale.** The 1 V / 2 V / 5 V shift-register bits were
+3. **CH2–CH4 vertical scale.** The 1 V / 2 V / 5 V shift-register bits were
    observed on CH1 only. The Dec 2026 capture confirms the CH1 bytes from
    10 mV through 2 V, and the driver sends that table on every channel.
    It pulses relay-only bytes when a channel crosses the low and high
@@ -70,13 +77,13 @@ was written: there was no scope attached.
    value. 5 mV, 5 V and 10 V still need a live R241 check, and 10 V needs
    a frame check now that nibble 1 is bracketed.
 
-8. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
+4. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
    and clear for AC and GND. Register 0 bits 21–24 are set only for GND
    (bit 21 = CH1 … bit 24 = CH4). Section 16 calls bits 21–22
    "ground/AC", so AC might also need those bits. DC (the recorded state)
    clears them.
 
-9. **Other sample rates.** The driver programs register 7 from
+5. **Other sample rates.** The driver programs register 7 from
    `R7 = 2.5e9 * (time/div) / depth` for 1 µs/div through 100 ms/div.
    200 µs–20 ms at 500k depth are the steps checked on hardware. Faster
    steps shorten the depth so R7 stays an integer; 50 ms and 100 ms use
@@ -86,26 +93,26 @@ was written: there was no scope attached.
    different startup is not what these steps send. A frame longer than
    `depth/5` cannot report a sample rate above `250 MHz / R7`.
 
-10. **Frame sync.** Header word 0 is described as the register 240 counter.
+6. **Frame sync.** Header word 0 is described as the register 240 counter.
     The driver logs a mismatch and still uses a frame whose waveform-valid
     flag is set. If frames are dropped or look like noise, compare that log
     line with the counter of the Run command.
 
-11. **Does the FPGA survive unplug, and does every connect need the
+7. **Does the FPGA survive unplug, and does every connect need the
     upload?** The app uploads on each fresh connect even when status byte 3
     is already 2. This driver always uploads. Whether a second open without
     unplugging should skip the upload is unknown.
 
-12. **EP4.** Status reads are 256 bytes and start with `AGPF` in the app.
+8. **EP4.** Status reads are 256 bytes and start with `AGPF` in the app.
     The driver discards them so the endpoint does not stall. The fields
     (temperature, battery, keys) are not decoded.
 
-13. **Per-unit calibration.** A valid factory or user EEPROM block replaces
+9. **Per-unit calibration.** A valid factory or user EEPROM block replaces
     the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
     The Dec 2026 app does not write R12 when V/div changes, and scaling R12
     from the EEPROM gain railed 500 mV and 10 V, so the driver leaves R12 at
     the init replay. The gain floats are still parsed. R241 words are known
     for 10 mV through 2 V only. CH2–CH4 offset DACs are parsed and not rewritten.
 
-14. **Header words 14 and 18–31**, register 244's coefficient sets, and the
+10. **Header words 14 and 18–31**, register 244's coefficient sets, and the
     xingka frame size (1,979,392 bytes) are still undescribed.

@@ -598,19 +598,22 @@ SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 		| (param & 0xffu);
 }
 
-SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_fall,
+SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,
 		int normal)
 {
-	uint32_t w0, w1;
+	uint32_t w1;
 
-	/* Preserve the recorded upper bits of word 0 (0xf000). */
-	w0 = 0x0000f000u | ((uint32_t)slope_fall & 0xfu);
-	w1 = 0x00003000u;
-	w1 &= ~((7u << 12) | (1u << 15));
-	w1 |= ((uint32_t)source & 7u) << 12;
+	/*
+	 * 11 Dec 2026 Bursts 8 and 9, CH1 Auto rising:
+	 * 0000f000 00000000 00000000 00000000. Word 0 stays 0x0000f000.
+	 * A falling edge written into word 0 bits 0-3 still triggered on
+	 * the rising edge. The edge is word 1 bits 20-21.
+	 */
+	w1 = ((uint32_t)source & 7u) << 12;
+	w1 |= ((uint32_t)slope_mode & 0x3u) << 20;
 	if (normal)
 		w1 |= 1u << 15;
-	out[0] = w0;
+	out[0] = 0x0000f000u;
 	out[1] = w1;
 	out[2] = 0;
 	out[3] = 0;
@@ -638,10 +641,22 @@ SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe)
 	double counts, code;
 	long ic;
 
+	/*
+	 * volts are probe-tip volts, the same unit as vto_sample_to_volts().
+	 * ch_defaults() sets probe to 10, so triggerlevel 1.5 at 1 V/div is
+	 * 1.5 V at the tip: 0.15 V at the BNC, 0.15 divisions. A 1.5 V BNC
+	 * threshold is triggerlevel 15 with that probe, or probe 1 and
+	 * triggerlevel 1.5.
+	 *
+	 * 0 pixels = 0x5b4b (23371), then 128/3 codes per pixel (one
+	 * division is 2346.667 codes). The 11 Dec capture's upper threshold
+	 * at 1 V/div was 0x4002 (16386), 2.977 divisions below this zero.
+	 * That word is the idle R55 image, not a new intercept: the earlier
+	 * V/div capture stayed near 0x52xx, about one division below 0x5b4b.
+	 */
 	if (vdiv <= 0.0 || probe <= 0.0)
 		return 0x5b4bu;
 	counts = (volts / (vdiv * probe)) * (double)VTO_PX_PER_DIV;
-	/* Calibrated at 1 V/div: 0 counts = 0x5b4b (23371), 42.67 codes/count. */
 	code = 23371.0 + counts * (128.0 / 3.0);
 	if (code < 0.0)
 		code = 0.0;
@@ -649,6 +664,20 @@ SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe)
 		code = 65535.0;
 	ic = (long)(code + 0.5);
 	return (uint16_t)ic;
+}
+
+SR_PRIV uint32_t vto_r55_level_word(uint16_t code)
+{
+	uint32_t hi, lo;
+
+	/*
+	 * Low half is the upper threshold. High half is 0x200 counts below
+	 * it (11 Dec 0x3e024002, session 1 0x2be52de5). A code of 0x200 or
+	 * less clamps the high half to 0 so the pair cannot wrap.
+	 */
+	hi = code;
+	lo = (code > 0x0200u) ? (uint32_t)code - 0x0200u : 0u;
+	return (lo << 16) | hi;
 }
 
 /* CRC-16/MODBUS (poly 0xA001, init 0xFFFF). Covers every byte after the CRC. */

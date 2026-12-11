@@ -268,13 +268,24 @@ SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 		unsigned param);
 /*
- * Register 48 words. slope_fall is 0 or 1 (word0 bits 0-3). normal is 1
- * to set word1 bit 15. source is 0..3 in word1 bits 12-14. The recorded
- * capture is source 3, slope_fall 0, normal 0.
+ * Register 48, four words. Word 0 stays 0x0000f000. slope_mode is word 1
+ * bits 20-21: 0 rising, 1 falling, 2 either. source is 0..3 (CH1..CH4)
+ * in word 1 bits 12-14. normal sets word 1 bit 15 (1 = Normal, 0 = Auto).
+ * 11 Dec 2026 Bursts 8/9 are source 0, rising, Auto.
  */
 SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,
 		int normal);
+/*
+ * Probe-tip volts to the R55 upper-threshold code. Same unit as
+ * vto_sample_to_volts(). Zero pixels is 0x5b4b. The channel probe
+ * defaults to 10.
+ */
 SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe);
+/*
+ * One R55 channel word. Low half is code. High half is code - 0x200,
+ * or 0 when code is 0x200 or below. 0x4002 packs to 0x3e024002.
+ */
+SR_PRIV uint32_t vto_r55_level_word(uint16_t code);
 /* Set or clear R0 bits 21..24 for GND coupling. base is usually VTO_R0_BASE. */
 SR_PRIV uint32_t vto_r0_with_gnd(uint32_t base, const int coupling[4]);
 
