@@ -98,10 +98,13 @@ volts-versus-code sweep is the part that is still open.
     flag is set. If frames are dropped or look like noise, compare that log
     line with the counter of the Run command.
 
-7. **Does the FPGA survive unplug, and does every connect need the
-    upload?** The app uploads on each fresh connect even when status byte 3
-    is already 2. This driver always uploads. Whether a second open without
-    unplugging should skip the upload is unknown.
+7. **Does the FPGA survive a cable unplug?** A process exit without
+    unplugging does **not** clear it. On 11 Dec 2026 a warm reopen still
+    reported B3 `2/2` (`20 b3 02 02 01 05 …`) and the bitstream was skipped.
+    The replay must not run until EP6 has been stopped and drained; that
+    failure and the fix are [protocol.md](protocol.md) section 21. The app
+    uploads again on each connect even when byte 3 is already 2. Whether a
+    cable unplug also leaves the FPGA configured is still open.
 
 8. **EP4.** Status reads are 256 bytes and start with `AGPF` in the app.
     The driver discards them so the endpoint does not stall. The fields

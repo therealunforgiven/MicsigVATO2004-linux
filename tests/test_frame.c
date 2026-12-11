@@ -210,6 +210,29 @@ int main(void)
 	expect_int("r240 run", vto_r240_pack(66, 0x11, 1), 0x80421101);
 	expect_int("r240 stop", vto_r240_pack(79, 0x11, 0) & 0xff, 0);
 	expect_int("r240 single", vto_r240_pack(80, 0x11, 2) & 0xff, 2);
+	/*
+	 * Warm reopen stops with the counter just before the replay's
+	 * first R240 (3). 2,012,160 is one EP6 frame, and it is also
+	 * 5 * 402432, so that product is aligned. The old drain cap of
+	 * 40 * 65536 is not.
+	 */
+	expect_int("warm stop word", vto_r240_pack(VTO_WARM_STOP_COUNTER, 0x11, 0),
+			0x80021100);
+	expect_int("warm stop before replay", VTO_WARM_STOP_COUNTER, 2);
+	expect_int("one frame aligned", vto_ep6_on_frame(VTO_FRAME_BYTES), 1);
+	expect_int("empty aligned", vto_ep6_on_frame(0), 1);
+	expect_int("five by 402432 is one frame",
+			vto_ep6_on_frame(5u * 402432u), 1);
+	expect_int("old 40x64K cap", vto_ep6_on_frame(40u * 65536u), 0);
+	expect_int("mid frame", vto_ep6_on_frame(VTO_FRAME_BYTES + 512u), 0);
+	expect_int("two frames", vto_ep6_on_frame(2u * VTO_FRAME_BYTES), 1);
+	expect_int("settle clean", vto_settle_drop_count(0), 0);
+	expect_int("settle dirty", vto_settle_drop_count(1), 3);
+	vto_trigger_regs(trig, 3, 0, 0);
+	expect_int("init r48 source", (VTO_INIT_R48_W1 >> 12) & 7, 3);
+	expect_int("init r48 auto", (VTO_INIT_R48_W1 >> 15) & 1, 0);
+	expect_int("init r48 w1", trig[1], VTO_INIT_R48_W1);
+	expect_int("init r55 ch4", VTO_INIT_R55_CH4, 0x2be52de5);
 
 	/* 11 Dec 2026 Bursts 8/9: CH1, rising, Auto. Word 0 stays 0xf000. */
 	vto_trigger_regs(trig, 0, 0, 0);

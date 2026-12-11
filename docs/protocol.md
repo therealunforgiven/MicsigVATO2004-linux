@@ -84,8 +84,11 @@ pieces of up to 16,384 bytes.
 4. When bytes 2 and 3 are both 2: switch FIFO if needed, send a keyboard/MCU command
    (type `0x03033307`), and start reading EP4 and EP6.
 
-Open: whether the FPGA stays configured after the app closes, and whether the scope must be
-re-plugged after an upload.
+A process exit without unplugging leaves the FPGA configured: B3 stays `2/2`
+(`20 b3 02 02 …` on the 11 Dec 2026 `0x0105` unit). The driver skips the bitstream
+on that reopen and stops the FPGA before replaying init. See
+[section 21](#21-warm-reopen-11-dec-2026). Whether the FPGA survives a cable
+unplug is still open.
 
 ### Vendor control requests
 
@@ -550,8 +553,15 @@ only the follow-ups below. They do not write the EEPROM and do not send
   Register 1 is not written. The reported rate cannot exceed `250 MHz / R7`.
 - Run / stop / single on register 240. Trigger source, slope and auto/normal
   use the register 48 fields in section 13 and section 20. The default is
-  CH1, rising, Auto (`R48` = `0000f000 00000000`). `triggerlevel` is
-  probe-tip volts and is packed into R55 as a hysteresis pair (section 20).
+  CH1, rising, Auto (`R48` = `0000f000 00000000`). The init replay does not
+  leave that image: its last R48 is `0000f000 00003000` (CH4, rising, Auto)
+  and its last R55 is `00000000 00000000 00000000 2be52de5 00000000`. The
+  driver writes the user image before Run. `triggerlevel` is probe-tip volts
+  and is packed into R55 as a hysteresis pair (section 20).
+- Warm reopen (B3 already 2/2): Stop and drain EP6 **before** the init replay,
+  Stop and drain again after it, then on acquisition Stop, drain, write R48
+  and R55, R240 `0x55`, Run. The replay contains four Runs and no Stop, so it
+  leaves the FPGA running. See section 21.
 - Stream sample rate reported to sigrok is `acquisition × wave_len / depth`,
   capped at the acquisition clock when `wave_len` exceeds `depth/5`
   (50 MHz at the default 500k / 100000-sample frame). Volts use section 16.
@@ -754,3 +764,62 @@ is the idle R55 word, not a replacement for the `0x5b4b` intercept. The
 section 19 capture kept R55 near `0x52xx` across 10 mV to 2 V, about one
 division below `0x5b4b`, which is why the intercept stays. A
 volts-versus-code sweep on the hardware is what would move it.
+
+## 21. Warm reopen (11 Dec 2026)
+
+Confirmed on Kenny's VTO2004 (`04b4:1004`, FX2 `0x0105`). After a cold replug
+the driver uploads the bitstream, replays init, and eight Auto captures of
+100,000 samples each succeeded. Closing that session (including a `timeout`
+kill in Normal mode, which does not send Stop) leaves B3 at `2/2`. The next
+open used to fail like this, including a later open in default Auto:
+
+```
+FPGA already configured (B3 2/2); skipping bitstream upload.
+Replaying 465 recorded commands (next R240 counter 79).
+Discarded 2012160 stale bytes from EP6.
+...
+Dropping a frame taken while settings settle.
+No frames arrived in auto mode.
+Acquisition stopped after 0 frames.
+```
+
+`2,012,160` is **one** EP6 frame (`30 × 65536 + 46080`). It is also
+`5 × 402432`, which is the same byte count and not a five-frame drain cap.
+The old drain loop stopped after `40 × 65536 = 2,621,440` bytes, and
+`2,621,440` is not a multiple of the frame. This log did not hit that cap:
+EP4's drain started 201 ms later, which is the EP6 read's 200 ms idle
+timeout. Stop had quenched the stream after one queued frame.
+
+What the 465-command replay leaves behind:
+
+- R240's last word is `0x804e5500` (command `0x55`, counter 78). Next counter
+  is 79, matching the log. There are four `0x11/1` Runs and **no** Stop. The
+  last Run is counter 66 (`0x80421101`), before the final `0x55`.
+- The last R48 is `0000f000 00003000 00000000 00000000`: Auto, rising,
+  **source CH4**. The first acquisition used to skip the R48 write because
+  `src_prog` was initialised to the user's CH1 default, not to this image.
+- The last R55 is `00000000 00000000 00000000 2be52de5 00000000`. Words 0–2
+  are zero, the same shape that fails to re-arm (section 20). `prog_level()`
+  used to return without writing when slope and mode already matched.
+
+Replaying those commands into an FPGA that is already in Run wedges the
+engine. The following Run delivers one valid frame (about 1.7 s later, which
+is 31 EP6 pieces at the 50 ms poll) and then the endpoint NAKs. `settle_drop`
+was set to 3 on every start, so that only frame was discarded and the Auto
+watchdog reported 0 frames.
+
+The driver now:
+
+1. On B3 `2/2`, sends R240 Stop with counter 2 (one before the replay's first
+   counter, 3), waits 150 ms, drains EP6 until it is idle or until 8 whole
+   frames, discards EP4, and `libusb_clear_halt`s EP6 and EP4. A full device
+   reset is not used; B4 is the post-upload FIFO switch that moves B3 byte 2
+   from 1 to 2, and this path is already 2/2.
+2. Replays init only after that drain. If EP6 does not go idle, open fails
+   instead of replaying into a live stream.
+3. Stops and drains again after the replay, because the replay itself ends
+   in Run.
+4. On acquisition: Stop, drain, clear halt, write R48 and R55 when they
+   differ from the replay image, R240 `0x55`, then Run or Single.
+5. Drops the first 3 frames only when V/div, coupling, depth, or the timebase
+   divider changed. A fresh Auto open, including `-C CH1`, does not drop.
