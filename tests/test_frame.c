@@ -230,6 +230,32 @@ int main(void)
 	expect_int("settle pre-run vdiv", vto_settle_drop_count(1, 0), 0);
 	expect_int("settle mid-run idle", vto_settle_drop_count(0, 1), 0);
 	expect_int("settle mid-run dirty", vto_settle_drop_count(1, 1), 3);
+	/*
+	 * Stop ends the replay's free-running Run. The next Run arms one
+	 * frame; Auto and Normal have to send 0x11/1 again, Single 0x11/2.
+	 * One wakeup reads all 31 pieces (30 * 65536 + 46080).
+	 */
+	expect_int("rearm auto", vto_next_arm_param(VTO_MODE_AUTO), 1);
+	expect_int("rearm normal", vto_next_arm_param(VTO_MODE_NORM), 1);
+	expect_int("rearm single", vto_next_arm_param(VTO_MODE_SINGLE), 2);
+	expect_int("rearm other", vto_next_arm_param(3), -1);
+	expect_int("rearm auto low byte",
+			vto_r240_pack(81, 0x11, (unsigned)vto_next_arm_param(VTO_MODE_AUTO)) & 0xff,
+			1);
+	expect_int("ep6 piece count", VTO_EP6_PIECES, 31);
+	expect_int("ep6 piece 0", vto_ep6_piece_len(0), 65536);
+	expect_int("ep6 piece 29", vto_ep6_piece_len(29), 65536);
+	expect_int("ep6 last piece", vto_ep6_piece_len(30), 46080);
+	expect_int("ep6 piece past end", vto_ep6_piece_len(31), 0);
+	expect_int("ep6 piece negative", vto_ep6_piece_len(-1), 0);
+	{
+		int p;
+		unsigned sum = 0;
+
+		for (p = 0; p < VTO_EP6_PIECES; p++)
+			sum += (unsigned)vto_ep6_piece_len(p);
+		expect_int("ep6 pieces sum to one frame", sum, VTO_FRAME_BYTES);
+	}
 	vto_trigger_regs(trig, 3, 0, 0);
 	expect_int("init r48 source", (VTO_INIT_R48_W1 >> 12) & 7, 3);
 	expect_int("init r48 auto", (VTO_INIT_R48_W1 >> 15) & 1, 0);

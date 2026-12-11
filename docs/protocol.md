@@ -561,7 +561,9 @@ only the follow-ups below. They do not write the EEPROM and do not send
 - Warm reopen (B3 already 2/2): Stop and drain EP6 **before** the init replay,
   Stop and drain again after it, then on acquisition Stop, drain, write R48
   and R55, R240 `0x55`, Run. The replay contains four Runs and no Stop, so it
-  leaves the FPGA running. See section 21.
+  leaves the FPGA running. Stop ends that free-run. The Run that follows arms
+  one frame; Auto and Normal send Run again after each frame, and the host
+  reads all 31 EP6 pieces before returning to the poll. See section 21.
 - Stream sample rate reported to sigrok is `acquisition × wave_len / depth`,
   capped at the acquisition clock when `wave_len` exceeds `depth/5`
   (50 MHz at the default 500k / 100000-sample frame). Volts use section 16.
@@ -824,8 +826,15 @@ The driver now:
 5. Does not drop Frame #1 when V/div, coupling, depth, or the timebase
    divider was written while the scope was stopped, before Run. That
    sequence already waits 3 ms on a relay-group crossing and 20 ms after
-   a V/div write. On a warm reopen the FPGA still stops after Frame #1;
-   dropping that frame is what made a changed capture report 0 samples.
-   `settle_drop` stays 3 only for a front-end or record-length change
-   applied while acquisition is already running. A fresh Auto open,
-   including `-C CH1`, does not drop.
+   a V/div write. `settle_drop` stays 3 only for a front-end or
+   record-length change applied while acquisition is already running.
+   A fresh Auto open, including `-C CH1`, does not drop.
+6. After each frame, if the session still wants samples, sends R240 Run
+   again (`0x11` parameter 1) for Auto and Normal, or Single (`0x11`
+   parameter 2) for Single. The init replay's Run free-runs only while
+   that Run is left in effect. Every acquisition path Stops first, and
+   the following Run arms one EP6 frame; the endpoint then NAKs until
+   the next Run. The host also reads all 31 pieces (30 × 65,536 + 46,080)
+   in one wakeup. One piece per 50 ms poll is 31 × 50 ms, which is the
+   ~1.7 s Frame #1 in the log above, and it posts no EP6 read between
+   pieces.
