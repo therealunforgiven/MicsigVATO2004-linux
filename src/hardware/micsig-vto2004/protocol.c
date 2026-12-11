@@ -1129,7 +1129,7 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 
 		if (!devc->want[ch].enabled)
 			continue;
-		if (slot >= info.n_ch)
+		if (ch >= info.n_ch)
 			break;
 		vdiv = vdiv_volts(devc->want[ch].vdiv_idx) *
 			vto_vdiv_scale(devc->want[ch].vdiv_idx);
@@ -1137,9 +1137,9 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			int16_t s;
 
 			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
-					slot, i, info.wave_len, &s) != 0) {
+					ch, i, info.wave_len, &s) != 0) {
 				sr_err("Sample %u of slot %d is outside the frame.",
-					i, slot);
+					i, ch);
 				return SR_ERR_DATA;
 			}
 			devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
