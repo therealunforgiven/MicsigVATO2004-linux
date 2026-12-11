@@ -276,8 +276,32 @@ SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 #define VTO_WARM_STOP_COUNTER	2u
 #define VTO_INIT_R48_W1		0x00003000u
 #define VTO_INIT_R55_CH4	0x2be52de5u
+/*
+ * device_mode. Same numeric values the driver stores in mode_want.
+ * Auto and Normal stream; Single captures one arm at a time.
+ */
+enum {
+	VTO_MODE_AUTO = 0,
+	VTO_MODE_NORM = 1,
+	VTO_MODE_SINGLE = 2,
+};
+/* EP6 frame = 30 * 65536 + 46080. */
+#define VTO_EP6_PIECES		31
 /* 1 when nbytes is empty or a whole number of EP6 frames. */
 SR_PRIV int vto_ep6_on_frame(size_t nbytes);
+/* Byte count of EP6 piece 0..30, or 0 if piece is out of range. */
+SR_PRIV int vto_ep6_piece_len(int piece);
+/*
+ * R240 command 0x11 parameter that arms the next frame after one has
+ * been read and the session still wants more. 1 = Run (Auto and
+ * Normal), 2 = Single. -1 if mode is not one of those.
+ *
+ * The init replay's Run free-runs while it stays in effect (no Stop).
+ * Stop ends that loop. The next Run on a warm FPGA (B3 already 2/2)
+ * delivers one EP6 frame and then the endpoint NAKs. Single already
+ * sent 0x11/2 after every frame. Auto and Normal have to send 0x11/1.
+ */
+SR_PRIV int vto_next_arm_param(int mode);
 /*
  * Frames to drop after a front-end or record-length write.
  * 0 when the scope is stopped (the write is flushed before Run).

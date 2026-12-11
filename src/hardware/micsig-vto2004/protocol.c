@@ -33,7 +33,10 @@
  * The replay leaves the FPGA in Run (four R240 0x11/1, no Stop) with
  * R48 aimed at CH4. A warm reopen (B3 already 2/2) stops and drains
  * EP6 before that replay, stops again after it, and acquisition
- * writes the user's R48/R55 before the next Run.
+ * writes the user's R48/R55 before the next Run. That Run arms one
+ * frame. Auto and Normal send Run again after every frame they keep
+ * reading; the host reads all 31 EP6 pieces before returning to the
+ * session poll.
  *
  * Never writes the EEPROM (control OUT 0xB5) and never sends command
  * type 0x0303330B (the unlock).
@@ -1384,11 +1387,17 @@ static int frontend_dirty(const struct dev_context *devc)
 	return 0;
 }
 
-static int piece_len(int piece)
+static int arm_next_frame(const struct sr_dev_inst *sdi)
 {
-	if (piece < 30)
-		return 65536;
-	return 46080;
+	struct dev_context *devc;
+	int param;
+
+	devc = sdi->priv;
+	param = vto_next_arm_param(devc->mode_prog);
+	if (param < 0)
+		return SR_OK;
+	sr_dbg("Arming the next frame (R240 0x11 param %d).", param);
+	return send_r240(sdi, 0x11, (unsigned)param);
 }
 
 static void finish_acq(const struct sr_dev_inst *sdi)
@@ -1453,40 +1462,55 @@ static int receive_data(int fd, int revents, void *cb_data)
 				&transferred, 1);
 	}
 
-	len = piece_len(devc->piece);
-	ret = read_exact(hdl, VTO_EP_DATA, devc->framebuf + devc->filled,
-			len, VTO_PIECE_TIMEOUT_MS);
-	if (ret == LIBUSB_ERROR_TIMEOUT) {
-		devc->timeouts++;
-		if (devc->piece != 0 && devc->timeouts >= 3) {
-			sr_warn("Lost the rest of a frame. Resyncing.");
-			devc->piece = 0;
-			devc->filled = 0;
-			devc->timeouts = 0;
+	/*
+	 * Read every remaining piece of this frame before returning.
+	 * The session poll is 50 ms. One piece per wakeup is
+	 * 31 * 50 ms, the ~1.7 s Frame #1 in the warm-reopen log, and
+	 * it leaves EP6 with no URB posted between pieces. The capture
+	 * path that streams reads 30 * 65536 + 46080 back to back.
+	 */
+	while (devc->piece < VTO_EP6_PIECES) {
+		if (devc->stop_requested)
+			return TRUE;
+		len = vto_ep6_piece_len(devc->piece);
+		ret = read_exact(hdl, VTO_EP_DATA, devc->framebuf + devc->filled,
+				len, VTO_PIECE_TIMEOUT_MS);
+		if (ret == LIBUSB_ERROR_TIMEOUT) {
+			devc->timeouts++;
+			if (devc->piece != 0 && devc->timeouts >= 3) {
+				sr_warn("Lost the rest of a frame. Resyncing.");
+				devc->piece = 0;
+				devc->filled = 0;
+				devc->timeouts = 0;
+			}
+			if (devc->piece == 0 && devc->timeouts >= 8 &&
+					(devc->frames_got > 0 ||
+					 devc->mode_prog == VTO_MODE_AUTO)) {
+				if (devc->frames_got == 0)
+					sr_err("No frames arrived in auto mode. "
+						"The scope may still be stopped, or the "
+						"init sequence did not arm the FPGA.");
+				else
+					sr_err("EP6 stopped after %d frame(s). "
+						"The next Run did not arm another frame.",
+						devc->frames_got);
+				devc->stop_requested = 1;
+			} else if (devc->mode_prog != VTO_MODE_AUTO &&
+					devc->frames_got == 0 &&
+					(devc->timeouts % 5) == 0) {
+				sr_info("Waiting for a trigger.");
+			}
+			return TRUE;
 		}
-		if (devc->frames_got == 0 && devc->piece == 0 &&
-				devc->mode_prog == VTO_MODE_AUTO &&
-				devc->timeouts >= 8) {
-			sr_err("No frames arrived in auto mode. "
-				"The scope may still be stopped, or the "
-				"init sequence did not arm the FPGA.");
+		if (ret != 0) {
+			sr_err("EP6 read failed: %s.", libusb_error_name(ret));
 			devc->stop_requested = 1;
-		} else if (devc->mode_prog != VTO_MODE_AUTO &&
-				(devc->timeouts % 5) == 0) {
-			sr_info("Waiting for a trigger.");
+			return TRUE;
 		}
-		return TRUE;
+		devc->timeouts = 0;
+		devc->filled += (size_t)len;
+		devc->piece++;
 	}
-	if (ret != 0) {
-		sr_err("EP6 read failed: %s.", libusb_error_name(ret));
-		devc->stop_requested = 1;
-		return TRUE;
-	}
-	devc->timeouts = 0;
-	devc->filled += (size_t)len;
-	devc->piece++;
-	if (devc->piece < 31)
-		return TRUE;
 
 	devc->piece = 0;
 	devc->filled = 0;
@@ -1498,8 +1522,13 @@ static int receive_data(int fd, int revents, void *cb_data)
 		devc->stop_requested = 1;
 		return TRUE;
 	}
-	if (devc->mode_prog == VTO_MODE_SINGLE)
-		send_r240(sdi, 0x11, 2);
+	/*
+	 * One Run after Stop delivers a single frame, then EP6 NAKs.
+	 * Arm the next one before this callback returns. A capture that
+	 * has already hit its sample or frame limit does not get here.
+	 */
+	if (arm_next_frame(sdi) != SR_OK)
+		devc->stop_requested = 1;
 	return TRUE;
 }
 
@@ -1527,16 +1556,16 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	 * sequence already waits 3 ms when a V/div step crosses a relay
 	 * group and 20 ms after every V/div write, so a pre-Run change
 	 * does not need another delay and must not drop Frame #1. Channel
-	 * enable (-C CH1) is not a front-end change. On a warm reopen the
-	 * FPGA still delivers one frame; dropping it reports 0 samples.
-	 * settle_drop stays armed for a change applied during Run.
+	 * enable (-C CH1) is not a front-end change. settle_drop stays
+	 * armed for a change applied during Run.
 	 */
 	devc->settle_drop = vto_settle_drop_count(frontend_dirty(devc), 0);
 	/*
 	 * Stop, drain EP6 to idle, clear a halt, then program R48/R55
 	 * (apply_settings sees the replay's CH4 image) and latch with
-	 * R240 0x55 before Run. Run alone does not re-arm continuous
-	 * Auto after a warm replay.
+	 * R240 0x55 before Run. That Run arms one frame. receive_data()
+	 * sends Run or Single again after each frame when the session
+	 * still wants more.
 	 */
 	if (stop_and_resync(sdi) != SR_OK)
 		return SR_ERR_IO;

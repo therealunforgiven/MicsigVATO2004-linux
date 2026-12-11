@@ -603,13 +603,36 @@ SR_PRIV int vto_ep6_on_frame(size_t nbytes)
 	return (nbytes % VTO_FRAME_BYTES) == 0;
 }
 
+SR_PRIV int vto_ep6_piece_len(int piece)
+{
+	if (piece < 0 || piece >= VTO_EP6_PIECES)
+		return 0;
+	if (piece < 30)
+		return 65536;
+	return 46080;
+}
+
+SR_PRIV int vto_next_arm_param(int mode)
+{
+	/*
+	 * Stop takes the FPGA out of the replay's free-running Run.
+	 * The following Run arms one frame. Section 21. Single already
+	 * re-sent param 2; Auto and Normal re-send param 1.
+	 */
+	if (mode == VTO_MODE_AUTO || mode == VTO_MODE_NORM)
+		return 1;
+	if (mode == VTO_MODE_SINGLE)
+		return 2;
+	return -1;
+}
+
 /*
  * Pre-Run writes (acquisition_running == 0) are flushed while the scope
  * is stopped, before Run. The front-end sequence already waits 3 ms on a
  * relay-group crossing and 20 ms after a V/div change, so Frame #1 is
- * taken after those writes. Dropping it discards the only frame a warm
- * reopen currently returns. A front-end or record-length change applied
- * while Run is already active can still sit in a frame that was in flight.
+ * taken after those writes. A pre-Run write does not need a drop.
+ * A front-end or record-length change applied while Run is already
+ * active can still sit in a frame that was in flight.
  */
 SR_PRIV int vto_settle_drop_count(int frontend_changed,
 		int acquisition_running)

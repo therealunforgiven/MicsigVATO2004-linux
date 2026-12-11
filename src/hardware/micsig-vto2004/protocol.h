@@ -30,12 +30,6 @@
 #define LOG_PREFIX "micsig-vto2004"
 
 enum {
-	VTO_MODE_AUTO = 0,
-	VTO_MODE_NORM = 1,
-	VTO_MODE_SINGLE = 2,
-};
-
-enum {
 	VTO_ACQ_IDLE = 0,
 	VTO_ACQ_RUNNING = 1,
 };
