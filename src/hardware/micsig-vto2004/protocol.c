@@ -958,9 +958,17 @@ static int prog_level(const struct sr_dev_inst *sdi)
 static int apply_settings(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	int ch, ret;
+	int ch, ret, live_dirty;
 
 	devc = sdi->priv;
+	/*
+	 * Sample want vs prog before prog_acquisition() updates the
+	 * divider. acquisition_start() is still stopped here, so a
+	 * pre-Run V/div, coupling, depth, or timebase write does not
+	 * arm a drop. A later call during Run does.
+	 */
+	live_dirty = devc->acq_state == VTO_ACQ_RUNNING &&
+			frontend_dirty(devc);
 	ret = prog_acquisition(sdi);
 	if (ret != SR_OK)
 		return ret;
@@ -976,6 +984,8 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 	ret = prog_level(sdi);
 	if (ret != SR_OK)
 		return ret;
+	if (live_dirty)
+		devc->settle_drop = vto_settle_drop_count(1, 1);
 
 	devc->depth_prog = devc->depth_want;
 	devc->src_prog = devc->src_want;
@@ -1070,6 +1080,7 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			info.flags, info.wave_len);
 		return SR_OK;
 	}
+	/* Armed only by a setting write that happened while Run was active. */
 	if (devc->settle_drop > 0) {
 		devc->settle_drop--;
 		sr_info("Dropping a frame taken while settings settle.");
@@ -1511,12 +1522,16 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 
 	snapshot_channels(sdi);
 	/*
-	 * Decide the drop before apply_settings() copies want into prog.
-	 * Channel enable (sigrok -C CH1) is not a settle: it is written
-	 * while the FPGA is stopped, and the old unconditional drop of 3
-	 * threw away the only frame a wedged warm Run produced.
+	 * apply_settings() below runs while the scope is stopped, then
+	 * Run. Frame #1 is captured after those writes. The front-end
+	 * sequence already waits 3 ms when a V/div step crosses a relay
+	 * group and 20 ms after every V/div write, so a pre-Run change
+	 * does not need another delay and must not drop Frame #1. Channel
+	 * enable (-C CH1) is not a front-end change. On a warm reopen the
+	 * FPGA still delivers one frame; dropping it reports 0 samples.
+	 * settle_drop stays armed for a change applied during Run.
 	 */
-	devc->settle_drop = vto_settle_drop_count(frontend_dirty(devc));
+	devc->settle_drop = vto_settle_drop_count(frontend_dirty(devc), 0);
 	/*
 	 * Stop, drain EP6 to idle, clear a halt, then program R48/R55
 	 * (apply_settings sees the replay's CH4 image) and latch with

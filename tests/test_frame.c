@@ -226,8 +226,10 @@ int main(void)
 	expect_int("old 40x64K cap", vto_ep6_on_frame(40u * 65536u), 0);
 	expect_int("mid frame", vto_ep6_on_frame(VTO_FRAME_BYTES + 512u), 0);
 	expect_int("two frames", vto_ep6_on_frame(2u * VTO_FRAME_BYTES), 1);
-	expect_int("settle clean", vto_settle_drop_count(0), 0);
-	expect_int("settle dirty", vto_settle_drop_count(1), 3);
+	expect_int("settle clean", vto_settle_drop_count(0, 0), 0);
+	expect_int("settle pre-run vdiv", vto_settle_drop_count(1, 0), 0);
+	expect_int("settle mid-run idle", vto_settle_drop_count(0, 1), 0);
+	expect_int("settle mid-run dirty", vto_settle_drop_count(1, 1), 3);
 	vto_trigger_regs(trig, 3, 0, 0);
 	expect_int("init r48 source", (VTO_INIT_R48_W1 >> 12) & 7, 3);
 	expect_int("init r48 auto", (VTO_INIT_R48_W1 >> 15) & 1, 0);
