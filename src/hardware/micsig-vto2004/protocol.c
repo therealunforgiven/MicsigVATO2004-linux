@@ -1131,7 +1131,8 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			continue;
 		if (slot >= info.n_ch)
 			break;
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
+		vdiv = vdiv_volts(devc->want[ch].vdiv_idx) *
+			vto_vdiv_scale(devc->want[ch].vdiv_idx);
 		for (i = 0; i < n; i++) {
 			int16_t s;
 

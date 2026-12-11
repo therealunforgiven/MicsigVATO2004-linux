@@ -153,6 +153,8 @@ struct vto_cal {
 SR_PRIV unsigned vto_vdiv_count(void);
 SR_PRIV const struct vto_vdiv_info *vto_vdiv_get(unsigned idx);
 SR_PRIV double vto_vdiv_volts(int vdiv_idx);
+/* Per-range vertical gain trim for ranges without captured R241 words (5 V, 10 V). */
+SR_PRIV double vto_vdiv_scale(int vdiv_idx);
 /* Match num/den even when the fraction is reduced (1/5 == 200 mV). */
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den);
 /* 0 = low relay group (5–200 mV), 1 = high (500 mV–10 V). */

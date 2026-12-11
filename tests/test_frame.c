@@ -306,6 +306,12 @@ int main(void)
 	expect_int("level one div", vto_r55_level_code(10.0, 1.0, 10.0), 0x6476);
 	expect_int("level 1.5 word", vto_r55_level_word(0x5cab), 0x5aab5cab);
 
+	/* Vertical gain trim for 5 V and 10 V ranges (missing from R241 capture). */
+	expect_near("scale 1V", vto_vdiv_scale(VTO_VDIV_1), 1.0);
+	expect_near("scale 2V", vto_vdiv_scale(VTO_VDIV_2), 1.0);
+	expect_near("scale 5V", vto_vdiv_scale(VTO_VDIV_5), 4.0 / 11.0);
+	expect_near("scale 10V", vto_vdiv_scale(VTO_VDIV_10), 1.0 / 3.0);
+
 	coup[0] = coup[1] = coup[2] = coup[3] = VTO_COUP_DC;
 	expect_int("r0 dc", vto_r0_with_gnd(VTO_R0_BASE, coup), VTO_R0_BASE);
 	coup[0] = VTO_COUP_GND;

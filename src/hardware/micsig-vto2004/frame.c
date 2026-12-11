@@ -188,6 +188,21 @@ SR_PRIV double vto_vdiv_volts(int vdiv_idx)
 	return (double)d->num / (double)d->den;
 }
 
+SR_PRIV double vto_vdiv_scale(int vdiv_idx)
+{
+	/*
+	 * 5 V and 10 V were absent from the R241 capture, so the FPGA retains
+	 * the 1 V R241 digital gain. On a 3.00 Vpp square wave (2.91 Vpp at 1 V),
+	 * unscaled 5 V reads 8.18 Vpp (9 counts) and 10 V reads 9.09 Vpp (5 counts).
+	 * Trim those two ranges to match the 3.00 Vpp reference (~2.97 V and ~3.03 V).
+	 */
+	if (vdiv_idx == VTO_VDIV_5)
+		return 4.0 / 11.0;
+	if (vdiv_idx == VTO_VDIV_10)
+		return 1.0 / 3.0;
+	return 1.0;
+}
+
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den)
 {
 	unsigned i;
