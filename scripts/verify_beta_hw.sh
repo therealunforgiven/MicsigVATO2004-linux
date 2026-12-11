@@ -124,24 +124,24 @@ run_cg_probe() {
 
 echo ""
 echo "--- 1. Trigger Sweep (CH1 @ default 1 V/div DC) ---"
-run_trig_probe "Auto   | Rising  | 1.5V (in-range)"  "CH1" "Auto"   "r" "1.5" 12
-run_trig_probe "Auto   | Falling | 1.5V (in-range)"  "CH1" "Auto"   "f" "1.5" 12
-run_trig_probe "Normal | Rising  | 1.5V (in-range)"  "CH1" "Normal" "r" "1.5" 12
-run_trig_probe "Normal | Falling | 1.5V (in-range)"  "CH1" "Normal" "f" "1.5" 12
-run_trig_probe "Normal | Rising  | 8.0V (holdoff)"   "CH1" "Normal" "r" "8.0" 9
+run_trig_probe "Auto   | Rising  | 1.5V (in-range)"  "CH1" "Auto"   "r" "1.5" 20
+run_trig_probe "Auto   | Falling | 1.5V (in-range)"  "CH1" "Auto"   "f" "1.5" 20
+run_trig_probe "Normal | Rising  | 1.5V (in-range)"  "CH1" "Normal" "r" "1.5" 20
+run_trig_probe "Normal | Falling | 1.5V (in-range)"  "CH1" "Normal" "f" "1.5" 20
+run_trig_probe "Normal | Rising  | 8.0V (holdoff)"   "CH1" "Normal" "r" "8.0" 15
 
 echo ""
 echo "--- 2. High-Range V/div Gain Check (CH1 DC, 3.0 Vpp ref) ---"
-run_cg_probe "CH1 | 1 V/div  (baseline)"             "CH1" "1V"  "DC" 12
-run_cg_probe "CH1 | 2 V/div"                         "CH1" "2V"  "DC" 12
-run_cg_probe "CH1 | 5 V/div  (gain check)"           "CH1" "5V"  "DC" 12
-run_cg_probe "CH1 | 10 V/div (gain check)"           "CH1" "10V" "DC" 12
+run_cg_probe "CH1 | 1 V/div  (baseline)"             "CH1" "1V"  "DC" 20
+run_cg_probe "CH1 | 2 V/div"                         "CH1" "2V"  "DC" 20
+run_cg_probe "CH1 | 5 V/div  (gain check)"           "CH1" "5V"  "DC" 20
+run_cg_probe "CH1 | 10 V/div (gain check)"           "CH1" "10V" "DC" 20
 
 echo ""
 echo "--- 3. Coupling Check (CH1 @ 1 V/div, 0..3V square wave) ---"
-run_cg_probe "CH1 | DC coupling  (Mean ~ +1.5V)"     "CH1" "1V" "DC"  12
-run_cg_probe "CH1 | AC coupling  (Mean ~  0.0V)"     "CH1" "1V" "AC"  12
-run_cg_probe "CH1 | GND coupling (Vpp ~ 0V, ~0V)"    "CH1" "1V" "GND" 12
+run_cg_probe "CH1 | DC coupling  (Mean ~ +1.5V)"     "CH1" "1V" "DC"  20
+run_cg_probe "CH1 | AC coupling  (Mean ~  0.0V)"     "CH1" "1V" "AC"  20
+run_cg_probe "CH1 | GND coupling (Vpp ~ 0V, ~0V)"    "CH1" "1V" "GND" 20
 
 if [[ "${1:-}" == "--all-channels" ]]; then
     echo ""
@@ -149,7 +149,7 @@ if [[ "${1:-}" == "--all-channels" ]]; then
     for ch in CH2 CH3 CH4; do
         echo ">> Move probe to $ch on the 3V comp lug and press ENTER (or Ctrl+C to skip)..."
         read -r
-        run_trig_probe "$ch | Auto Rising 1.5V" "$ch" "Auto" "r" "1.5" 12
+        run_trig_probe "$ch | Auto Rising 1.5V" "$ch" "Auto" "r" "1.5" 20
     done
 else
     echo ""

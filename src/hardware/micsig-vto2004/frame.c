@@ -603,9 +603,20 @@ SR_PRIV int vto_ep6_on_frame(size_t nbytes)
 	return (nbytes % VTO_FRAME_BYTES) == 0;
 }
 
-SR_PRIV int vto_settle_drop_count(int frontend_changed)
+/*
+ * Pre-Run writes (acquisition_running == 0) are flushed while the scope
+ * is stopped, before Run. The front-end sequence already waits 3 ms on a
+ * relay-group crossing and 20 ms after a V/div change, so Frame #1 is
+ * taken after those writes. Dropping it discards the only frame a warm
+ * reopen currently returns. A front-end or record-length change applied
+ * while Run is already active can still sit in a frame that was in flight.
+ */
+SR_PRIV int vto_settle_drop_count(int frontend_changed,
+		int acquisition_running)
 {
-	return frontend_changed ? 3 : 0;
+	if (!frontend_changed || !acquisition_running)
+		return 0;
+	return 3;
 }
 
 SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,

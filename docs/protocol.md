@@ -821,5 +821,11 @@ The driver now:
    in Run.
 4. On acquisition: Stop, drain, clear halt, write R48 and R55 when they
    differ from the replay image, R240 `0x55`, then Run or Single.
-5. Drops the first 3 frames only when V/div, coupling, depth, or the timebase
-   divider changed. A fresh Auto open, including `-C CH1`, does not drop.
+5. Does not drop Frame #1 when V/div, coupling, depth, or the timebase
+   divider was written while the scope was stopped, before Run. That
+   sequence already waits 3 ms on a relay-group crossing and 20 ms after
+   a V/div write. On a warm reopen the FPGA still stops after Frame #1;
+   dropping that frame is what made a changed capture report 0 samples.
+   `settle_drop` stays 3 only for a front-end or record-length change
+   applied while acquisition is already running. A fresh Auto open,
+   including `-C CH1`, does not drop.

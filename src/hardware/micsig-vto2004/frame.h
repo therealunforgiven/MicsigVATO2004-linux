@@ -278,8 +278,13 @@ SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 #define VTO_INIT_R55_CH4	0x2be52de5u
 /* 1 when nbytes is empty or a whole number of EP6 frames. */
 SR_PRIV int vto_ep6_on_frame(size_t nbytes);
-/* 3 while the front end or record length is changing, otherwise 0. */
-SR_PRIV int vto_settle_drop_count(int frontend_changed);
+/*
+ * Frames to drop after a front-end or record-length write.
+ * 0 when the scope is stopped (the write is flushed before Run).
+ * 3 when acquisition_running is set and frontend_changed is set.
+ */
+SR_PRIV int vto_settle_drop_count(int frontend_changed,
+		int acquisition_running);
 /*
  * Register 48, four words. Word 0 stays 0x0000f000. slope_mode is word 1
  * bits 20-21: 0 rising, 1 falling, 2 either. source is 0..3 (CH1..CH4)
