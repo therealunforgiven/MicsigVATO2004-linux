@@ -30,6 +30,11 @@
  * in frame.c. Calibration EEPROM is read with control IN 0xB5 and
  * never written.
  *
+ * The replay leaves the FPGA in Run (four R240 0x11/1, no Stop) with
+ * R48 aimed at CH4. A warm reopen (B3 already 2/2) stops and drains
+ * EP6 before that replay, stops again after it, and acquisition
+ * writes the user's R48/R55 before the next Run.
+ *
  * Never writes the EEPROM (control OUT 0xB5) and never sends command
  * type 0x0303330B (the unlock).
  */
@@ -68,6 +73,11 @@ static const size_t vto_fw_sizes[] = {
 };
 
 static void drain_in(libusb_device_handle *hdl, uint8_t ep, const char *name);
+static int drain_ep6(libusb_device_handle *hdl);
+static int drain_after_stop(libusb_device_handle *hdl);
+static int stop_and_resync(const struct sr_dev_inst *sdi);
+static int warm_stop(const struct sr_dev_inst *sdi);
+static int frontend_dirty(const struct dev_context *devc);
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -127,21 +137,18 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 	}
 	vto_cal_init_defaults(&devc->cal);
 	/*
-	 * 11 Dec 2026 Bursts 8/9, CH1 Auto rising: R48 word 1 is 0, so
-	 * source 0 is CH1. See docs/protocol.md section 20.
+	 * want is the user default: CH1, rising, Auto (Bursts 8/9, word 1
+	 * = 0). prog is what the 465-command replay actually leaves in the
+	 * FPGA: R48 word 1 = 0x3000 (CH4, rising, Auto) and R55 all zeros
+	 * except word 3. Initialising prog to the defaults made
+	 * prog_trigger() and prog_level() skip the write, so a warm FPGA
+	 * kept that CH4 image. The first acquisition sends the difference.
 	 */
 	devc->src_want = 0;
-	devc->src_prog = 0;
+	devc->src_prog = (int)((VTO_INIT_R48_W1 >> 12) & 7u);
 	devc->mode_want = VTO_MODE_AUTO;
 	devc->mode_prog = VTO_MODE_AUTO;
-	/*
-	 * Idle R55 from that capture. Each channel word is the hysteresis
-	 * pair 0x3e024002 (upper threshold 0x4002). Word 4 is 0.
-	 * prog_level() replaces only the source channel.
-	 */
-	for (ch = 0; ch < VTO_CHANNELS; ch++)
-		devc->r55[ch] = 0x3e024002u;
-	devc->r55[4] = 0;
+	devc->r55[3] = VTO_INIT_R55_CH4;
 	devc->r0_prog = VTO_R0_BASE;
 	devc->reported_rate = vto_delivered_hz(VTO_ACQ_HZ,
 			VTO_DEPTH_CONFIRMED, VTO_DEPTH_CONFIRMED / 5u);
@@ -660,6 +667,14 @@ SR_PRIV int vto_dev_open(struct sr_dev_inst *sdi)
 
 	if (st[2] == 2 && st[3] == 2) {
 		sr_info("FPGA already configured (B3 2/2); skipping bitstream upload.");
+		/*
+		 * The FPGA is still the one from the last session. Stop it
+		 * before the replay. The replay's own Run commands, applied
+		 * while EP6 is already streaming, are what leave the next
+		 * Run able to deliver a single frame and then nothing.
+		 */
+		if (warm_stop(sdi) != SR_OK)
+			goto err;
 		goto init_regs;
 	}
 
@@ -703,10 +718,12 @@ SR_PRIV int vto_dev_open(struct sr_dev_inst *sdi)
 init_regs:
 	if (replay_init(sdi) != SR_OK)
 		goto err;
-	if (send_r240(sdi, 0x11, 0) != SR_OK)
+	/*
+	 * The blob's last R240 is 0x55, not Stop, and its last Run is
+	 * still in effect. Stop and drain before anything reads EP6.
+	 */
+	if (stop_and_resync(sdi) != SR_OK)
 		goto err;
-	drain_in(hdl, VTO_EP_DATA, "EP6");
-	drain_in(hdl, VTO_EP_STATUS, "EP4");
 	devc->ready = 1;
 	sr_info("Scope initialised and stopped. Acquisition sends Run.");
 	return SR_OK;
@@ -878,6 +895,11 @@ static int prog_trigger(const struct sr_dev_inst *sdi)
 		return SR_OK;
 	normal = devc->mode_want == VTO_MODE_NORM;
 	vto_trigger_regs(regs, devc->src_want, devc->slope_want, normal);
+	sr_info("R48 source CH%d, %s, %s (word1 0x%08x).",
+		devc->src_want + 1,
+		devc->slope_want == 1 ? "falling" :
+			(devc->slope_want == 2 ? "either" : "rising"),
+		normal ? "Normal" : "Auto", regs[1]);
 	return send_fpga(sdi, 48, regs, 4);
 }
 
@@ -885,37 +907,48 @@ static int prog_level(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	double vdiv, probe, volts;
-	int src;
+	int src, ch;
 	uint32_t words[5];
 	uint16_t code;
 
 	devc = sdi->priv;
-	if (!devc->level_set && devc->slope_want == devc->slope_prog &&
-			devc->mode_want == devc->mode_prog)
-		return SR_OK;
-	if (devc->level_prog_set && devc->level_want == devc->level_prog &&
-			devc->src_want == devc->src_prog &&
-			devc->want[devc->src_want].vdiv_idx == devc->prog[devc->src_want].vdiv_idx &&
-			devc->want[devc->src_want].probe == devc->prog[devc->src_want].probe)
-		return SR_OK;
+	/*
+	 * Idle image from 11 Dec 2026 Bursts 8/9: 0x3e024002 on each
+	 * channel. The replay leaves a different image (only word 3 set),
+	 * and a zero high half does not re-arm. Compare the whole block
+	 * so that image is written on the first acquisition. Slope and
+	 * auto/normal live in R48; they do not skip this write.
+	 */
+	for (ch = 0; ch < VTO_CHANNELS; ch++)
+		words[ch] = 0x3e024002u;
+	words[4] = 0;
 	src = devc->src_want;
 	if (src < 0 || src > 3)
 		src = 0;
-	vdiv = vdiv_volts(devc->want[src].vdiv_idx);
-	probe = (double)devc->want[src].probe;
-	/*
-	 * level_want is probe-tip volts. probe defaults to 10, so 1.5 at
-	 * 1 V/div is 0.15 V at the BNC. The packed word keeps a 0x200-count
-	 * hysteresis pair; the other channel words stay as they are.
-	 */
-	volts = devc->level_set ? devc->level_want : 0.0;
-	code = vto_r55_level_code(volts, vdiv, probe);
-	memcpy(words, devc->r55, sizeof(words));
-	words[src] = vto_r55_level_word(code);
-	sr_info("Trigger level %.3f V probe-tip (vdiv %.4g V, probe %lux) "
-		"-> R55[%d]=0x%08x (upper 0x%04x).",
-		volts, vdiv, (unsigned long)devc->want[src].probe,
-		src, words[src], code);
+	if (devc->level_set) {
+		vdiv = vdiv_volts(devc->want[src].vdiv_idx);
+		probe = (double)devc->want[src].probe;
+		/*
+		 * level_want is probe-tip volts. probe defaults to 10, so
+		 * 1.5 at 1 V/div is 0.15 V at the BNC. The packed word keeps
+		 * a 0x200-count hysteresis pair; the other channels stay
+		 * at the idle pair.
+		 */
+		volts = devc->level_want;
+		code = vto_r55_level_code(volts, vdiv, probe);
+		words[src] = vto_r55_level_word(code);
+		if (memcmp(words, devc->r55, sizeof(words)) != 0)
+			sr_info("Trigger level %.3f V probe-tip (vdiv %.4g V, "
+				"probe %lux) -> R55[%d]=0x%08x (upper 0x%04x).",
+				volts, vdiv, (unsigned long)devc->want[src].probe,
+				src, words[src], code);
+	} else if (memcmp(words, devc->r55, sizeof(words)) != 0) {
+		sr_info("R55 still has the init image (word 3 0x%08x). "
+			"Writing the idle hysteresis pair on every channel.",
+			devc->r55[3]);
+	}
+	if (memcmp(words, devc->r55, sizeof(words)) == 0)
+		return SR_OK;
 	if (send_fpga(sdi, 55, words, 5) != SR_OK)
 		return SR_ERR_IO;
 	memcpy(devc->r55, words, sizeof(words));
@@ -1159,6 +1192,187 @@ static void drain_in(libusb_device_handle *hdl, uint8_t ep, const char *name)
 		sr_info("Discarded %d stale bytes from %s.", dumped, name);
 }
 
+static void clear_in(libusb_device_handle *hdl, uint8_t ep)
+{
+	int ret;
+
+	ret = libusb_clear_halt(hdl, ep);
+	if (ret != 0)
+		sr_dbg("clear_halt on ep 0x%02x: %s.", ep,
+			libusb_error_name(ret));
+}
+
+/*
+ * Read EP6 until it is idle, or until a whole number of frames have been
+ * taken while the FPGA is still sending.
+ *
+ * 2,012,160 bytes is one frame (30 * 65536 + 46080). It is also
+ * 5 * 402432, which is not a second frame size and not this drain's
+ * cap. The old loop stopped after 40 * 65536 = 2,621,440 bytes, which
+ * is mid-frame, so a Stop that had not quenched the stream yet left
+ * the FX2 FIFO misaligned. The 11 Dec 2026 warm-open log discarded
+ * exactly 2,012,160 and then EP4's drain waited its 200 ms timeout:
+ * Stop had already quenched EP6 after one frame. Returning idle in
+ * that case is success. Hitting the cap while bytes are still arriving
+ * is the failure the caller retries with another Stop.
+ *
+ * A partial read that then goes idle is also success. Those bytes have
+ * been consumed, so the next frame the FPGA pushes starts at offset 0.
+ */
+#define VTO_DRAIN_FRAMES	8
+
+static int drain_ep6(libusb_device_handle *hdl)
+{
+	uint8_t buf[65536];
+	size_t cap;
+	int dumped, pipes;
+
+	cap = (size_t)VTO_DRAIN_FRAMES * (size_t)VTO_FRAME_BYTES;
+	dumped = 0;
+	pipes = 0;
+	while ((size_t)dumped < cap) {
+		int transferred, ret, chunk;
+
+		chunk = (int)sizeof(buf);
+		if ((size_t)chunk > cap - (size_t)dumped)
+			chunk = (int)(cap - (size_t)dumped);
+		transferred = 0;
+		ret = libusb_bulk_transfer(hdl, VTO_EP_DATA, buf, chunk,
+				&transferred, 200);
+		if (ret == LIBUSB_ERROR_PIPE) {
+			if (++pipes > 3) {
+				sr_warn("EP6 stalled during drain.");
+				return SR_ERR;
+			}
+			clear_in(hdl, VTO_EP_DATA);
+			continue;
+		}
+		if (ret == LIBUSB_ERROR_TIMEOUT && transferred > 0) {
+			dumped += transferred;
+			continue;
+		}
+		if (ret != 0 || transferred <= 0) {
+			if (ret != 0 && ret != LIBUSB_ERROR_TIMEOUT) {
+				sr_warn("EP6 drain: %s.", libusb_error_name(ret));
+				return SR_ERR;
+			}
+			break;
+		}
+		dumped += transferred;
+	}
+	if (dumped && vto_ep6_on_frame((size_t)dumped))
+		sr_info("Discarded %d stale bytes from EP6 (%u frame%s).",
+			dumped,
+			(unsigned)((size_t)dumped / VTO_FRAME_BYTES),
+			(size_t)dumped == VTO_FRAME_BYTES ? "" : "s");
+	else if (dumped)
+		sr_info("Discarded %d stale bytes from EP6.", dumped);
+	if ((size_t)dumped >= cap) {
+		sr_warn("EP6 drain hit the %u-frame cap while the FPGA "
+			"was still sending.", VTO_DRAIN_FRAMES);
+		return SR_ERR;
+	}
+	if (dumped && !vto_ep6_on_frame((size_t)dumped))
+		sr_info("EP6 drain consumed a partial frame. The endpoint "
+			"is idle, so the next Run starts on a frame boundary.");
+	return SR_OK;
+}
+
+/* Stop has been sent. Wait out the in-flight frame, then resync. */
+static int drain_after_stop(libusb_device_handle *hdl)
+{
+	int ret;
+
+	g_usleep(150 * 1000);
+	ret = drain_ep6(hdl);
+	drain_in(hdl, VTO_EP_STATUS, "EP4");
+	/*
+	 * clear_halt does not flush the FIFO. It clears a stall left by a
+	 * reader that was killed, and it resets the data toggle. A toggle
+	 * left by a cancelled EP6 read makes the next Run look empty after
+	 * the one frame the FX2 had already queued. Call it only once the
+	 * drain has gone idle.
+	 */
+	clear_in(hdl, VTO_EP_DATA);
+	clear_in(hdl, VTO_EP_STATUS);
+	return ret;
+}
+
+static int stop_and_resync(const struct sr_dev_inst *sdi)
+{
+	libusb_device_handle *hdl;
+	int attempt;
+
+	hdl = vto_hdl(sdi);
+	if (!hdl)
+		return SR_ERR_DEV_CLOSED;
+	for (attempt = 0; attempt < 2; attempt++) {
+		if (send_r240(sdi, 0x11, 0) != SR_OK)
+			return SR_ERR_IO;
+		if (drain_after_stop(hdl) == SR_OK)
+			return SR_OK;
+		sr_warn("EP6 still streaming after Stop.");
+	}
+	sr_err("EP6 did not go idle after Stop.");
+	return SR_ERR_IO;
+}
+
+static int warm_stop(const struct sr_dev_inst *sdi)
+{
+	libusb_device_handle *hdl;
+	unsigned counters[2];
+	unsigned i;
+
+	hdl = vto_hdl(sdi);
+	if (!hdl)
+		return SR_ERR_DEV_CLOSED;
+	/*
+	 * Counter 2 sits immediately before the replay's first R240
+	 * counter (3). Counter 1 is only used when the first Stop does
+	 * not quench EP6. replay_init() then loads r240_next from the
+	 * blob (79 on this sequence), so neither value is remembered.
+	 * Replaying while EP6 is still streaming is the warm-open stall,
+	 * so give up rather than start that replay.
+	 */
+	counters[0] = VTO_WARM_STOP_COUNTER;
+	counters[1] = 1;
+	for (i = 0; i < 2; i++) {
+		uint32_t word;
+
+		word = vto_r240_pack(counters[i], 0x11, 0);
+		sr_info("Warm reopen: Stop (R240 counter %u) before the init replay.",
+			counters[i]);
+		if (send_fpga(sdi, 240, &word, 1) != SR_OK)
+			return SR_ERR_IO;
+		if (drain_after_stop(hdl) == SR_OK)
+			return SR_OK;
+		sr_warn("EP6 still streaming after the warm-open Stop.");
+	}
+	sr_err("EP6 did not go idle before the init replay.");
+	return SR_ERR_IO;
+}
+
+static int frontend_dirty(const struct dev_context *devc)
+{
+	const struct vto_tb_step *step;
+	uint32_t div;
+	int ch;
+
+	if (devc->depth_want != devc->depth_prog)
+		return 1;
+	step = vto_timebase_get((unsigned)devc->tb_idx);
+	div = step ? step->r7 : 1u;
+	if (div != devc->r7_div_prog)
+		return 1;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
+			return 1;
+		if (devc->want[ch].coupling != devc->prog[ch].coupling)
+			return 1;
+	}
+	return 0;
+}
+
 static int piece_len(int piece)
 {
 	if (piece < 30)
@@ -1282,7 +1496,6 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	struct drv_context *drvc;
-	libusb_device_handle *hdl;
 	unsigned run_param;
 	int ret;
 
@@ -1297,15 +1510,26 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 		devc->samples = g_malloc(sizeof(float) * VTO_MAX_SAMPLES);
 
 	snapshot_channels(sdi);
+	/*
+	 * Decide the drop before apply_settings() copies want into prog.
+	 * Channel enable (sigrok -C CH1) is not a settle: it is written
+	 * while the FPGA is stopped, and the old unconditional drop of 3
+	 * threw away the only frame a wedged warm Run produced.
+	 */
+	devc->settle_drop = vto_settle_drop_count(frontend_dirty(devc));
+	/*
+	 * Stop, drain EP6 to idle, clear a halt, then program R48/R55
+	 * (apply_settings sees the replay's CH4 image) and latch with
+	 * R240 0x55 before Run. Run alone does not re-arm continuous
+	 * Auto after a warm replay.
+	 */
+	if (stop_and_resync(sdi) != SR_OK)
+		return SR_ERR_IO;
 	ret = apply_settings(sdi);
 	if (ret != SR_OK)
 		return ret;
-	/* Latch register writes, then run or single. */
 	if (send_r240(sdi, 0x55, 0) != SR_OK)
 		return SR_ERR_IO;
-	hdl = vto_hdl(sdi);
-	drain_in(hdl, VTO_EP_DATA, "EP6");
-	drain_in(hdl, VTO_EP_STATUS, "EP4");
 	run_param = (devc->mode_prog == VTO_MODE_SINGLE) ? 2 : 1;
 	if (send_r240(sdi, 0x11, run_param) != SR_OK)
 		return SR_ERR_IO;
@@ -1314,7 +1538,6 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->piece = 0;
 	devc->timeouts = 0;
 	devc->frames_got = 0;
-	devc->settle_drop = 3;
 	devc->meta_sent = 0;
 	devc->header_sent = 0;
 	devc->stop_requested = 0;

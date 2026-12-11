@@ -13,7 +13,7 @@ cd ~/micsig2004-driver-gemini
 ## Repository Architecture
 * **`src/hardware/micsig-vto2004/`**: C driver for `libsigrok`:
   * `api.c`: Channel groups (`CH1`–`CH4`), V/div (`5 mV`–`10 V`), coupling (`DC`, `AC`, `GND`), timebases (`1 µs/div`–`100 ms/div`), and trigger edges (`r`, `f`, `e`).
-  * `protocol.c` / `protocol.h`: FX2 USB control, smart `B3` FPGA-already-configured fast-open check, `R7` hardware clock dividers, `R55` trigger words (hysteresis pair, high half = code − `0x200`), and 3-frame settling drop.
+  * `protocol.c` / `protocol.h`: FX2 USB control, smart `B3` FPGA-already-configured fast-open, warm-reopen Stop and EP6 drain before the init replay, `R7` hardware clock dividers, `R55` trigger words (hysteresis pair, high half = code − `0x200`), and a 3-frame settling drop only when the front end or record length changes.
   * `frame.c` / `frame.h`: Packet framing, `vto_trigger_regs()` (slope in R48 word 1 bits 20–21), and `vto_r55_level_code()` / `vto_r55_level_word()`.
 * **`ui/`**: PyQt6 Diagnostic Oscilloscope Suite:
   * `main.py`: Main control deck, live acquisition controls, and `.npz` reference manager.

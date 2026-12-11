@@ -268,6 +268,19 @@ SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 		unsigned param);
 /*
+ * init_steps_1v.json's first R240 counter is 3. A warm-open Stop uses
+ * the previous counter so the replay that follows stays in order.
+ * That replay's last R48 word 1 is source CH4, rising, Auto. Its last
+ * R55 image is zeros except word 3.
+ */
+#define VTO_WARM_STOP_COUNTER	2u
+#define VTO_INIT_R48_W1		0x00003000u
+#define VTO_INIT_R55_CH4	0x2be52de5u
+/* 1 when nbytes is empty or a whole number of EP6 frames. */
+SR_PRIV int vto_ep6_on_frame(size_t nbytes);
+/* 3 while the front end or record length is changing, otherwise 0. */
+SR_PRIV int vto_settle_drop_count(int frontend_changed);
+/*
  * Register 48, four words. Word 0 stays 0x0000f000. slope_mode is word 1
  * bits 20-21: 0 rising, 1 falling, 2 either. source is 0..3 (CH1..CH4)
  * in word 1 bits 12-14. normal sets word 1 bit 15 (1 = Normal, 0 = Auto).

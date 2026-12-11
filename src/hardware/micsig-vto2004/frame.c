@@ -598,6 +598,16 @@ SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 		| (param & 0xffu);
 }
 
+SR_PRIV int vto_ep6_on_frame(size_t nbytes)
+{
+	return (nbytes % VTO_FRAME_BYTES) == 0;
+}
+
+SR_PRIV int vto_settle_drop_count(int frontend_changed)
+{
+	return frontend_changed ? 3 : 0;
+}
+
 SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,
 		int normal)
 {
