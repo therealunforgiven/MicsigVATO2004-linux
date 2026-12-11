@@ -63,3 +63,16 @@
    - Software trim (`vto_vdiv_scale`) currently brings `5 V/div` (`2.98 Vpp`) and `10 V/div` (`3.03 Vpp`) into agreement with the `3.00 Vpp` probe-comp reference. If `5 V/div` and `10 V/div` are later captured from the official app in Waydroid, their native `R241` words can be added to `vto_r241_ch1()` and `vto_vdiv_scale()` reset to `1.0`.
 3. **Interactive `CH2–CH4` check (`bash scripts/verify_beta_hw.sh --all-channels`):**
    - Ready to run interactively by moving the probe across BNC `CH2`, `CH3`, and `CH4`.
+
+---
+
+## Commit 4: Fix EP6 waveform slot indexing (`slot = ch`) for multi-channel captures
+- **Date:** 2026-12-11
+- **Files modified:**
+  - `src/hardware/micsig-vto2004/protocol.c`
+- **Root cause & fix (`old -> new`):**
+  - In `handle_frame()`, `vto_frame_read_sample()` previously passed a compacted `slot` counter (`0, 1, ...` over enabled channels only) instead of the physical channel index `ch` (`0..3`).
+  - Whenever `CH1` was disabled (`-C CH2`, `-C CH3`, or `-C CH4`), the driver read `Slot 0` (`CH1` data) instead of `Slot 1..3`.
+  - Changed `vto_frame_read_sample(..., slot, ...)` -> `vto_frame_read_sample(..., ch, ...)`.
+- **Live verification (`-C CH4 -g CH4 --config "vdiv=1V:coupling=DC"` on 3.0 Vpp comp lug):**
+  - `CH4 @ 1V/div: n=20000, Vpp=9.09V, Mean=-14.31V, Min/Max=-16.55/-7.45V` (confirmed live `Slot 3` waveform capture on `CH4`; note that `CH2–CH4` still retain their `init_blob.inc` `5 V/div` `R164` offset DAC codes `0x8187`/`0x8e71`/`0x8448` and `R241` digital gain since `vto_r164_pack()` and `vto_r241_ch1()` currently program CH1 only — logged as a follow-up item for multi-channel `R164`/`R241` support).
