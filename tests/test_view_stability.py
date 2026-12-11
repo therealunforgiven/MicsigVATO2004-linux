@@ -12,10 +12,21 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ui"))
 
+import numpy as np
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication
 
 from main import OscilloscopeWindow  # noqa: E402
+
+
+def _y_tick_strings(view):
+    axis = view.getAxis("left")
+    y0, y1 = axis.range
+    height = max(int(view.height()), 400)
+    strings = []
+    for spacing, values in axis.tickValues(y0, y1, height):
+        strings.extend(axis.tickStrings(values, axis.autoSIPrefixScale * axis.scale, spacing))
+    return strings
 
 
 def _app():
@@ -122,6 +133,71 @@ class ViewStabilityTests(unittest.TestCase):
         self.assertGreater(len(_t2), 16)
         self.assertGreaterEqual(float(y2.min()), yr2[0] - 1e-6)
         self.assertLessEqual(float(y2.max()), yr2[1] + 1e-6)
+
+    def test_auto_scale_selects_millivolt_steps(self):
+        win = self._window()
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        labels = [win.screen_vdiv_cb.itemText(i) for i in range(win.screen_vdiv_cb.count())]
+        self.assertEqual(labels[:5], ["Auto", "5 mV/div", "10 mV/div", "20 mV/div", "50 mV/div"])
+        rate = 100_000.0
+        n = 2000
+        cases = (
+            (0.030, "5 mV/div", 0.005),
+            (0.060, "10 mV/div", 0.01),
+            (0.120, "20 mV/div", 0.02),
+            (0.300, "50 mV/div", 0.05),
+        )
+        for peak_to_peak, label, vdiv in cases:
+            high = np.full(n, peak_to_peak)
+            low = np.zeros(n)
+            y = np.where(np.arange(n) % 20 < 10, high, low)
+            win.on_frame({"CH1": y}, rate)
+            self._app.processEvents()
+            win.auto_scale_btn.click()
+            self._app.processEvents()
+            self.assertEqual(win.ch_vdiv[0].currentText(), "1V", label)
+            self.assertEqual(win.screen_vdiv_cb.currentText(), label)
+            self.assertEqual(win._screen_vdiv, vdiv)
+            self.assertIn(label, win._status)
+            _xr, yr = win.view.viewRange()
+            y_span = yr[1] - yr[0]
+            self.assertAlmostEqual(y_span, 8.0 * vdiv, delta=8.0 * vdiv * 0.02)
+            _t, drawn = win.view._export["CH1"]
+            pp = float(drawn.max() - drawn.min())
+            self.assertGreaterEqual(pp / y_span, 0.50)
+            self.assertLessEqual(pp / y_span, 0.75)
+            self.assertIn("(mV)", win.view.getAxis("left").labelString())
+            self.assertNotIn("mV/A", win.view.getAxis("left").labelString())
+            strings = _y_tick_strings(win.view)
+            self.assertGreaterEqual(len(set(strings)), 3, strings)
+            self.assertFalse(any(text in ("0.00", "-0.00", "0.00 V") for text in strings), strings)
+            numbers = sorted(float(text) for text in strings)
+            self.assertGreater(numbers[-1] - numbers[0], 10.0)
+            self.assertNotIn("0.00", win.view.trig_line.label.toPlainText())
+
+    def test_five_millivolt_grid_stays_readable_on_a_volt_offset(self):
+        win = self._window()
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        n = 2000
+        y = np.where(np.arange(n) % 20 < 10, 12.005, 11.995)
+        win.on_frame({"CH1": y}, 100_000.0)
+        self._app.processEvents()
+        win.screen_vdiv_cb.setCurrentText("5 mV/div")
+        self._app.processEvents()
+        self.assertEqual(win.ch_vdiv[0].currentText(), "1V")
+        self.assertEqual(win._screen_vdiv, 0.005)
+        _xr, yr = win.view.viewRange()
+        self.assertAlmostEqual(yr[1] - yr[0], 0.040, delta=0.001)
+        self.assertIn("(V/A)", win.view.getAxis("left").labelString())
+        strings = _y_tick_strings(win.view)
+        self.assertGreaterEqual(len(strings), 3, strings)
+        self.assertFalse(any(text in ("0.00", "-0.00", "0.00 V") for text in strings), strings)
+        numbers = sorted(float(text) for text in strings)
+        self.assertGreater(numbers[-1] - numbers[0], 0.01)
+        self.assertTrue(any("." in text and len(text.split(".")[-1]) >= 3 for text in strings), strings)
+        self.assertNotIn("0.00", win.view.trig_line.label.toPlainText())
 
     def test_toolbar_vertical_scale_does_not_change_hardware(self):
         win = self._window()

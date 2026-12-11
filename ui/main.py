@@ -63,6 +63,7 @@ from reference_math import (
     TIMEBASE_LABELS,
     VDIV_LABELS,
     choose_display_vdiv,
+    format_voltage,
     hardware_vdiv_volts,
     suggest_hardware_scale,
     suggest_timebase,
@@ -963,10 +964,16 @@ class OscilloscopeWindow(QMainWindow):
             if not isinstance(val, dict):
                 continue
             if "verdict" in val:
-                parts.append(f"{ch}: Match {val['duty']:.1f}% | ErrRMS {val['vrms']:.2f} | MaxDev {val['vpp']:.2f}")
+                parts.append(
+                    f"{ch}: Match {val['duty']:.1f}% | ErrRMS {format_voltage(val['vrms'])} | "
+                    f"MaxDev {format_voltage(val['vpp'])}"
+                )
             else:
                 freq = f"{val['freq']:.1f} Hz" if val.get("freq") else "--- Hz"
-                parts.append(f"{ch}: {val['vpp']:.2f} Vpp | RMS {val['vrms']:.2f} | Duty {val['duty']:.1f}% | {freq}")
+                parts.append(
+                    f"{ch}: {format_voltage(val['vpp'])}pp | RMS {format_voltage(val['vrms'])} | "
+                    f"Duty {val['duty']:.1f}% | {freq}"
+                )
         return "   ||   ".join(parts) if parts else "No active channels"
 
     def _format_bus(self, frames):
@@ -1741,7 +1748,7 @@ class OscilloscopeWindow(QMainWindow):
                 if pf.freq_max is not None and freq > pf.freq_max:
                     ok = False
                 if isinstance(vpp, float):
-                    detail.append(f"{pf.channel} {vpp:.2f} Vpp @ {freq:.0f} Hz")
+                    detail.append(f"{pf.channel} {format_voltage(vpp)}pp @ {freq:.0f} Hz")
         self._paint_badge("PASS" if ok else "FAIL", " | ".join(detail) or "Checked")
 
     def _paint_badge(self, word, detail=""):
