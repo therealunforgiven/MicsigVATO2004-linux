@@ -12,14 +12,18 @@ import time
 import unittest
 import zipfile
 
+import numpy as np
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ui"))
 
+from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from main import OscilloscopeWindow  # noqa: E402
-from scope_backend import ScopeWorker, _parse_rate  # noqa: E402
+from scope_backend import RESTART_DEBOUNCE_S, ScopeWorker, _parse_rate  # noqa: E402
+from vto_stream import VtoFrameParser, encode_vto_frame, split_config  # noqa: E402
 
 
 def _app():
@@ -90,9 +94,11 @@ class BuildCommandTests(unittest.TestCase):
             device_mode="Auto",
             timebase="1ms",
         )
-        cmd = worker._build_cmd("/tmp/ch1_live.sr")
-        self.assertEqual(cmd[0], worker._cli_bin)
-        self.assertEqual(cmd[1:3], ["-d", "micsig-vto2004"])
+        cmd = worker._build_cmd()
+        self.assertEqual(cmd[0], sys.executable)
+        self.assertEqual(cmd[1], "-u")
+        self.assertTrue(cmd[2].endswith("vto_stream.py"))
+        self.assertEqual(cmd[3:5], ["-d", "micsig-vto2004"])
         self.assertIn("-C", cmd)
         self.assertEqual(cmd[cmd.index("-C") + 1], "CH1")
         self.assertNotIn("-g", cmd)
@@ -101,8 +107,13 @@ class BuildCommandTests(unittest.TestCase):
         self.assertIn("channel_group=CH1:vdiv=1V:coupling=DC", configs)
         self.assertTrue(all("vdiv=" not in item or item.startswith("channel_group=") for item in configs))
         self.assertNotIn("triggersource=", ":".join(configs))
-        self.assertEqual(cmd[cmd.index("--frames") + 1], "8")
-        self.assertEqual(cmd[-2:], ["-o", "/tmp/ch1_live.sr"])
+        self.assertIn("--continuous", cmd)
+        self.assertNotIn("--frames", cmd)
+        self.assertNotIn("-o", cmd)
+        worker._cli_bin = "/tmp/sigrok-cli"
+        overridden = worker._build_cmd()
+        self.assertEqual(overridden[0], "/tmp/sigrok-cli")
+        self.assertIn("--continuous", overridden)
 
     def test_normal_trigger_and_several_channels(self):
         worker = self._worker(
@@ -115,8 +126,10 @@ class BuildCommandTests(unittest.TestCase):
             device_mode="Normal",
             timebase="200us",
         )
-        cmd = worker._build_cmd("out.sr")
+        cmd = worker._build_cmd()
         self.assertEqual(cmd[cmd.index("-C") + 1], "CH1,CH2,CH4")
+        self.assertIn("--continuous", cmd)
+        self.assertNotIn("-o", cmd)
         configs = _configs(cmd)
         self.assertIn(
             "timebase=200us:triggersource=CH2:triggerslope=f:triggerlevel=1.500:device_mode=Normal",
@@ -132,17 +145,21 @@ class BuildCommandTests(unittest.TestCase):
 
     def test_single_is_one_frame_and_free_run_skips_trigger_keys(self):
         worker = self._worker(device_mode="Single", timebase="1ms", triggerlevel=0.2)
-        cmd = worker._build_cmd("out.sr")
+        cmd = worker._build_cmd()
         self.assertEqual(cmd[cmd.index("--frames") + 1], "1")
+        self.assertNotIn("--continuous", cmd)
+        self.assertNotIn("-o", cmd)
         device = _configs(cmd)[0]
         self.assertIn("device_mode=Single", device)
         self.assertIn("triggerlevel=0.200", device)
 
         worker.update_settings({"device_mode": "No Trigger (Free-Run)"})
-        configs = _configs(worker._build_cmd("out.sr"))
+        free = worker._build_cmd()
+        configs = _configs(free)
         self.assertEqual(configs[0], "timebase=1ms")
         self.assertNotIn("device_mode=", configs[0])
-        self.assertEqual(worker._build_cmd("out.sr")[worker._build_cmd("out.sr").index("--frames") + 1], "8")
+        self.assertIn("--continuous", free)
+        self.assertNotIn("--frames", free)
 
     def test_windows_cli_lookup_is_unchanged(self):
         src = inspect.getsource(ScopeWorker.__init__)
@@ -258,6 +275,239 @@ class StopCaptureTests(unittest.TestCase):
         self.assertIs(win.active_worker(), win.sim_worker)
         win.stop_acq()
         self.assertTrue(win.sim_worker.wait(2000))
+
+
+def _connect(signal, sink):
+    signal.connect(sink, Qt.ConnectionType.DirectConnection)
+
+
+class FrameStreamTests(unittest.TestCase):
+    def test_exact_float32_demux_across_chunk_boundaries(self):
+        ch1 = np.array([0.012345679, -2.5, 1.0e-7, 10.125], dtype="<f4")
+        ch2 = np.array([3.25, -0.0001234567], dtype="<f4")
+        ch4 = np.array([8.0], dtype="<f4")
+        first = encode_vto_frame([("CH1", ch1), ("CH2", ch2)], 50_000_000)
+        second = encode_vto_frame([("CH1", ch1[:2]), ("CH4", ch4)], 12_500_000)
+        blob = b"\xff\x00" + first + second
+        parser = VtoFrameParser()
+        got = []
+        for offset in range(0, len(blob), 3):
+            got.extend(parser.feed(blob[offset:offset + 3]))
+        self.assertEqual(len(got), 2)
+        traces, rate = got[0]
+        self.assertEqual(rate, 50_000_000.0)
+        self.assertEqual(list(traces), ["CH1", "CH2"])
+        self.assertEqual(traces["CH1"].tobytes(), ch1.tobytes())
+        self.assertEqual(traces["CH2"].tobytes(), ch2.tobytes())
+        self.assertEqual(traces["CH1"].dtype, np.dtype("<f4"))
+        traces, rate = got[1]
+        self.assertEqual(rate, 12_500_000.0)
+        self.assertEqual(list(traces), ["CH1", "CH4"])
+        self.assertEqual(len(traces["CH1"]), 2)
+        self.assertEqual(traces["CH1"].tobytes(), ch1[:2].tobytes())
+        self.assertEqual(traces["CH4"].tobytes(), ch4.tobytes())
+        self.assertNotEqual(traces["CH1"].tobytes(), ch2.tobytes())
+
+    def test_partial_frame_is_not_emitted_until_complete(self):
+        payload = encode_vto_frame(
+            [("CH1", np.array([1.0, 2.0, 3.0], dtype="<f4"))], 1000
+        )
+        parser = VtoFrameParser()
+        self.assertEqual(parser.feed(payload[:-5]), [])
+        frames = parser.feed(payload[-5:])
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][0]["CH1"].tolist(), [1.0, 2.0, 3.0])
+
+    def test_config_splitter_keeps_channel_group_apart_from_device_keys(self):
+        group, pairs = split_config("channel_group=CH2:vdiv=2V:coupling=AC")
+        self.assertEqual(group, "CH2")
+        self.assertEqual(pairs, [("vdiv", "2V"), ("coupling", "AC")])
+        group, pairs = split_config(
+            "timebase=200us:triggersource=CH2:triggerslope=f:triggerlevel=1.500:device_mode=Normal"
+        )
+        self.assertIsNone(group)
+        self.assertEqual(pairs[0], ("timebase", "200us"))
+        self.assertEqual(pairs[-1], ("device_mode", "Normal"))
+
+
+class LiveStreamBehaviorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _app()
+
+    def _script(self, body):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "sigrok-cli")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\n")
+            fh.write(textwrap.dedent(body))
+        os.chmod(path, 0o755)
+        return path
+
+    def _wait_thread(self, worker, timeout=2.0):
+        self.assertTrue(worker.wait(int(timeout * 1000)))
+        self.assertFalse(worker.isRunning())
+
+    def test_single_emits_one_frame_then_triggered(self):
+        payload = encode_vto_frame(
+            [("CH1", np.array([1.5, -1.25], dtype="<f4")), ("CH2", np.array([0.25], dtype="<f4"))],
+            50_000_000,
+        )
+        script = self._script(
+            """
+            import sys
+            sys.stdout.buffer.write(%r)
+            sys.stdout.buffer.flush()
+            """
+            % payload
+        )
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        worker.update_settings({"device_mode": "Single", "timebase": "1ms", "triggerlevel": 0.5})
+        frames = []
+        statuses = []
+        _connect(worker.frame_ready, lambda traces, rate: frames.append((traces, rate)))
+        _connect(worker.status_changed, statuses.append)
+        worker.running = True
+        worker.start()
+        self._wait_thread(worker)
+        self.assertEqual(len(frames), 1)
+        traces, rate = frames[0]
+        self.assertEqual(rate, 50_000_000.0)
+        self.assertEqual(list(traces), ["CH1", "CH2"])
+        self.assertEqual(traces["CH1"].tolist(), [1.5, -1.25])
+        self.assertAlmostEqual(float(traces["CH2"][0]), 0.25, places=5)
+        self.assertIn("Triggered (Single)", statuses)
+        self.assertEqual(statuses[-1], "Triggered (Single)")
+        self.assertNotIn("--continuous", worker._build_cmd())
+
+    def test_settings_change_restarts_once_after_debounce(self):
+        log = tempfile.NamedTemporaryFile(prefix="sigrok-restart-", delete=False)
+        log.close()
+        self.addCleanup(lambda: os.path.exists(log.name) and os.remove(log.name))
+        script = self._script(
+            """
+            import os, sys, time
+            with open(os.environ["FAKE_CLI_LOG"], "a", encoding="utf-8") as fh:
+                fh.write("%.6f %s\\n" % (time.monotonic(), " ".join(sys.argv[1:])))
+            while True:
+                time.sleep(0.05)
+            """
+        )
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        worker._env["FAKE_CLI_LOG"] = log.name
+        worker.update_settings({"device_mode": "Auto", "timebase": "1ms"})
+        worker.running = True
+        worker.start()
+        self.addCleanup(lambda: worker.isRunning() and (worker.stop(), worker.wait(2000)))
+
+        def lines():
+            with open(log.name, encoding="utf-8") as fh:
+                return [line.strip() for line in fh if line.strip()]
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and len(lines()) < 1:
+            time.sleep(0.02)
+        self.assertEqual(len(lines()), 1, lines())
+        self.assertIn("timebase=1ms", lines()[0])
+        self.assertIn("--continuous", lines()[0])
+
+        worker.update_settings({"timebase": "2ms"})
+        time.sleep(0.04)
+        worker.update_settings({"timebase": "5ms"})
+        time.sleep(0.04)
+        changed = time.monotonic()
+        worker.update_settings({"timebase": "10ms"})
+        time.sleep(0.08)
+        self.assertEqual(len(lines()), 1, lines())
+
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline and len(lines()) < 2:
+            time.sleep(0.02)
+        got = lines()
+        self.assertEqual(len(got), 2, got)
+        stamp = float(got[1].split()[0])
+        self.assertGreaterEqual(stamp - changed, RESTART_DEBOUNCE_S - 0.05)
+        self.assertLess(stamp - changed, 0.8)
+        self.assertIn("timebase=10ms", got[1])
+        self.assertNotIn("timebase=2ms", got[1])
+        self.assertNotIn("timebase=5ms", got[1])
+        worker.stop()
+        self._wait_thread(worker)
+
+    def test_frame_is_emitted_while_the_process_stays_open(self):
+        payload = encode_vto_frame(
+            [("CH1", np.array([1.0, 2.0], dtype="<f4"))], 1000
+        )
+        script = self._script(
+            """
+            import sys, time
+            sys.stdout.buffer.write(%r)
+            sys.stdout.buffer.flush()
+            while True:
+                time.sleep(0.05)
+            """
+            % payload
+        )
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        worker.update_settings({"device_mode": "Auto", "timebase": "1ms"})
+        frames = []
+        _connect(worker.frame_ready, lambda traces, rate: frames.append((traces, rate)))
+        worker.running = True
+        worker.start()
+        self.addCleanup(lambda: worker.isRunning() and (worker.stop(), worker.wait(2000)))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not frames:
+            time.sleep(0.02)
+        self.assertTrue(frames, "frame was held until the child exited")
+        self.assertTrue(worker.isRunning())
+        self.assertIsNotNone(worker._proc)
+        self.assertIsNone(worker._proc.poll())
+        self.assertEqual(frames[0][0]["CH1"].tolist(), [1.0, 2.0])
+        self.assertEqual(frames[0][1], 1000.0)
+        worker.stop()
+        self._wait_thread(worker)
+
+    def test_waiting_for_trigger_does_not_reopen_the_stream(self):
+        log = tempfile.NamedTemporaryFile(prefix="sigrok-wait-", delete=False)
+        log.close()
+        self.addCleanup(lambda: os.path.exists(log.name) and os.remove(log.name))
+        script = self._script(
+            """
+            import os, sys, time
+            with open(os.environ["FAKE_CLI_LOG"], "a", encoding="utf-8") as fh:
+                fh.write("start\\n")
+            sys.stderr.write("Waiting for a trigger.\\n")
+            sys.stderr.flush()
+            while True:
+                time.sleep(0.05)
+            """
+        )
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        worker._env["FAKE_CLI_LOG"] = log.name
+        worker.update_settings({"device_mode": "Normal", "timebase": "1ms"})
+        statuses = []
+        _connect(worker.status_changed, statuses.append)
+        worker.running = True
+        worker.start()
+        self.addCleanup(lambda: worker.isRunning() and (worker.stop(), worker.wait(2000)))
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and "Armed (Waiting for trigger...)" not in statuses:
+            time.sleep(0.02)
+        self.assertIn("Armed (Waiting for trigger...)", statuses)
+        time.sleep(0.45)
+        with open(log.name, encoding="utf-8") as fh:
+            starts = [line for line in fh if line.strip()]
+        self.assertEqual(starts, ["start\n"])
+        stopped = time.monotonic()
+        worker.stop()
+        self._wait_thread(worker)
+        self.assertLess(time.monotonic() - stopped, 2.0)
+        self.assertEqual(statuses[-1], "Stopped")
 
 
 if __name__ == "__main__":
