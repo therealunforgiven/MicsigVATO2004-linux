@@ -1230,12 +1230,12 @@ class OscilloscopeWindow(QMainWindow):
         if not hasattr(self, "view"):
             return
         span = timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0
-        enabled = [box.isChecked() for box in self.ch_en]
-        mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        # None keeps the toolbar on Auto and lets the view fit the traces.
+        # A chosen screen V/div stays locked to that many volts per division.
         self.view.refresh_references(
             self._compare_config(),
             time_span=span,
-            volts_per_div=self._display_volts_per_div(enabled, mults),
+            volts_per_div=self._screen_vdiv,
         )
         self._publish_compare(self.view._compare_result)
         self._refresh_status()

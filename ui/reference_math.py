@@ -1106,8 +1106,18 @@ def resample_pair(t_a, y_a, t_b, y_b, max_points=MAX_COMPARE_POINTS):
     n = int(t1 * rate) + 1
     n = max(32, min(int(n), int(max_points)))
     grid = np.linspace(0.0, t1, n)
-    a = np.interp(grid, ta, ya)
-    b = np.interp(grid, tb, yb)
+    # NaN outside the source, so a trace that starts late is not held at its
+    # first sample. That clamp is a flat overhang and a full-scale step where
+    # the real samples begin.
+    a = np.interp(grid, ta, ya, left=np.nan, right=np.nan)
+    b = np.interp(grid, tb, yb, left=np.nan, right=np.nan)
+    ok = np.isfinite(a) & np.isfinite(b)
+    if int(np.count_nonzero(ok)) < 16:
+        return None
+    if not np.all(ok):
+        grid = grid[ok]
+        a = a[ok]
+        b = b[ok]
     return grid, a, b
 
 
@@ -1122,12 +1132,66 @@ def _pearson(a, b):
     return float(np.dot(a, b) / denom)
 
 
+def _period_samples(y):
+    """Dominant period in samples, or ``None`` when ``y`` is not periodic.
+
+    Rising-edge spacing has to be stable, and the waveform has to still
+    correlate with itself one period later. A single pulse fails both checks.
+    """
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    if len(y) < 16:
+        return None
+    span = float(np.max(y) - np.min(y))
+    if not math.isfinite(span) or span < 1e-6:
+        return None
+    mid = 0.5 * (float(np.max(y)) + float(np.min(y)))
+    above = y > mid
+    rises = np.where((~above[:-1]) & above[1:])[0]
+    if len(rises) < 3:
+        return None
+    gaps = np.diff(rises.astype(np.float64))
+    period = float(np.median(gaps))
+    if not math.isfinite(period) or period < 4.0:
+        return None
+    mad = float(np.median(np.abs(gaps - period)))
+    if mad > 0.2 * period:
+        return None
+    k = int(round(period))
+    if k < 4 or k >= len(y) // 2:
+        return None
+    centered = y - float(np.mean(y))
+    left = centered[:-k]
+    right = centered[k:]
+    denom = float(np.linalg.norm(left) * np.linalg.norm(right))
+    if denom < 1e-18:
+        return None
+    if float(np.dot(left, right) / denom) < 0.8:
+        return None
+    return period
+
+
+def _shared_period_samples(a, b):
+    """Period in samples when both traces repeat at nearly the same rate."""
+    pa = _period_samples(a)
+    pb = _period_samples(b)
+    if pa is None or pb is None:
+        return None
+    if abs(pa - pb) / max(pa, pb) > 0.15:
+        return None
+    return 0.5 * (pa + pb)
+
+
 def correlation_shift(a, b):
     """Samples by which A is late relative to B.
 
     Positive means A's features happen later. Shifting A earlier by that many
     samples (dropping the ends, not wrapping) lines A up with B. The search
     is limited to one third of the record, matching the auto-verify shift.
+
+    Periodic traces have a correlation peak every cycle, and a longer record
+    can make a peak one or two cycles away slightly taller than the nearest
+    one. When both traces share a period, the search stays inside ±1/2 period
+    so a 1 kHz square lines up within ±0.5 ms.
     """
     a = np.asarray(a, dtype=np.float64).reshape(-1)
     b = np.asarray(b, dtype=np.float64).reshape(-1)
@@ -1143,6 +1207,9 @@ def correlation_shift(a, b):
     nfft = 1 << int(math.ceil(math.log2(max(16, 2 * n - 1))))
     corr = np.fft.irfft(np.fft.rfft(b0, nfft) * np.conj(np.fft.rfft(a0, nfft)), nfft)
     max_lag = max(1, n // 3)
+    period = _shared_period_samples(a, b)
+    if period is not None:
+        max_lag = min(max_lag, max(1, int(round(period / 2.0))))
     pos = corr[:max_lag + 1]
     neg = corr[-max_lag:]
     best_pos = int(np.argmax(pos))
@@ -1158,7 +1225,11 @@ def correlation_shift(a, b):
 
 
 def _overlap_pair(a, b, a_late):
-    """Drop the samples that a time shift would only pad."""
+    """Drop the samples that a time shift would only pad.
+
+    The kept samples are the real overlap. Nothing is wrapped or held at the
+    end sample, so the cut does not invent a step at t = 0.
+    """
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
     k = int(a_late)
@@ -1168,6 +1239,44 @@ def _overlap_pair(a, b, a_late):
         return a[k:], b[:-k], k
     k = -k
     return a[:-k], b[k:], -k
+
+
+def _suppress_one_sample_edges(diff, a, b):
+    """Drop a one-sample error where both traces step one sample apart.
+
+    An integer lag cannot put an instantaneous edge on the same sample every
+    time. That single sample is the full amplitude and is not a voltage fault.
+    A spike that exists on only one trace is kept.
+    """
+    diff = np.array(np.asarray(diff, dtype=np.float64), copy=True)
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    n = min(len(diff), len(a), len(b))
+    if n < 3:
+        return diff
+    diff = diff[:n]
+    a = a[:n]
+    b = b[:n]
+    amp = max(float(np.max(a) - np.min(a)), float(np.max(b) - np.min(b)))
+    if not math.isfinite(amp) or amp < 1e-6:
+        return diff
+    step_a = np.abs(np.diff(a)) > 0.5 * amp
+    step_b = np.abs(np.diff(b)) > 0.5 * amp
+    on_a = np.zeros(n, dtype=bool)
+    on_b = np.zeros(n, dtype=bool)
+    on_a[:-1] |= step_a
+    on_a[1:] |= step_a
+    on_b[:-1] |= step_b
+    on_b[1:] |= step_b
+    staggered = on_a & on_b
+    small = np.abs(diff) < 0.15 * amp
+    big = np.abs(diff) > 0.5 * amp
+    isolated = np.zeros(n, dtype=bool)
+    isolated[1:-1] = big[1:-1] & small[:-2] & small[2:]
+    isolated[0] = bool(big[0] and small[1])
+    isolated[-1] = bool(big[-1] and small[-2])
+    diff[isolated & staggered] = 0.0
+    return diff
 
 
 def _span(y):
@@ -1391,7 +1500,7 @@ def compare_pair(t_a, y_a, t_b, y_b, preset="Aligned Voltage Error", tolerance_v
         t_aligned = t[-trim:-trim + len(a_aligned)]
     else:
         t_aligned = t
-    signed_aligned = a_aligned - b_aligned
+    signed_aligned = _suppress_one_sample_edges(a_aligned - b_aligned, a_aligned, b_aligned)
     signed_raw = a - b
     aligned_metrics = _voltage_error(signed_aligned, a_aligned, b_aligned)
     raw_metrics = _voltage_error(signed_raw, a, b)
@@ -1427,12 +1536,19 @@ def compare_pair(t_a, y_a, t_b, y_b, preset="Aligned Voltage Error", tolerance_v
     if duty_a is not None and duty_b is not None:
         delta_duty = float(duty_a - duty_b)
 
-    # Edge skew is measured on the unaligned traces so a constant delay is
-    # visible. Jitter is what remains after that global delay is removed.
+    # Pair edges after the global lag is removed, then put that lag back into
+    # dt so skew still shows the constant delay. Matching on the raw times
+    # drops every edge once the offset exceeds the edge window, even when
+    # nearest-cycle alignment has lined the waveforms up. Jitter is what
+    # remains after that global delay is removed.
     edges_a = find_edges(t, a)
     edges_b = find_edges(t, b)
     window = _edge_window(edges_b or edges_a, float(t[-1] - t[0]) if len(t) > 1 else 0.0)
-    pairs = match_edges(edges_a, edges_b, window)
+    shifted_a = [(pol, ta - shift_s, idx) for pol, ta, idx in edges_a]
+    pairs = match_edges(shifted_a, edges_b, window)
+    for item in pairs:
+        item["t_a"] = float(item["t_a"] + shift_s)
+        item["dt_s"] = float(item["dt_s"] + shift_s)
     residual = [item["dt_s"] - shift_s for item in pairs]
     if pairs:
         max_edge_skew = float(np.max(np.abs([item["dt_s"] for item in pairs])))
