@@ -11,7 +11,10 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from can_decoder import decode_can_trace
 from reference_math import (
     apply_probe,
+    compare_pair,
+    compare_verdict,
     compare_waveforms,
+    format_compare_status,
     format_voltage,
     format_voltage_ticks,
     load_reference_arrays,
@@ -26,9 +29,33 @@ CH_COLORS = {
     "CH4": "#69F0AE",
     "MATH": "#E040FB",
     "REF": "#8B949E",
+    "REFA": "#FFAB40",
+    "REFB": "#82B1FF",
+    "ERR": "#FF5252",
 }
 
 _CHANNEL_NAMES = ("CH1", "CH2", "CH3", "CH4")
+
+
+def _downsample(t, y, limit=4000):
+    """Thin a trace for display without dropping a narrow spike or excursion."""
+    t = np.asarray(t, dtype=np.float64).reshape(-1)
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = min(len(t), len(y))
+    t, y = t[:n], y[:n]
+    if n <= limit or n == 0:
+        return t, y
+    step = (n + limit - 1) // limit
+    bins = n // step
+    if bins < 2:
+        return t, y
+    cut = bins * step
+    tb = t[:cut].reshape(bins, step)
+    yb = y[:cut].reshape(bins, step)
+    score = np.where(np.isfinite(yb), np.abs(yb), -1.0)
+    pick = np.argmax(score, axis=1)
+    rows = np.arange(bins)
+    return tb[rows, pick], yb[rows, pick]
 
 
 class LevelAxis(pg.AxisItem):
@@ -63,15 +90,37 @@ class WaveformView(pg.PlotWidget):
 
         self.curves = {}
         for name, color in CH_COLORS.items():
-            if name == "REF":
-                pen = pg.mkPen(color=color, width=1.4, style=Qt.PenStyle.DashLine)
+            if name in ("REF", "REFA", "REFB"):
+                pen = pg.mkPen(color=color, width=1.7, style=Qt.PenStyle.DashLine)
+            elif name == "ERR":
+                pen = pg.mkPen(color=color, width=2.3)
+            elif name == "MATH":
+                pen = pg.mkPen(color=color, width=2.1)
             else:
-                pen = pg.mkPen(color=color, width=2.0 if name == "MATH" else 1.6)
-            self.curves[name] = self.plot([], [], pen=pen, name=name)
+                pen = pg.mkPen(color=color, width=1.6)
+            kwargs = {"connect": "finite"} if name == "ERR" else {}
+            self.curves[name] = self.plot([], [], pen=pen, name=name, **kwargs)
+            self.curves[name].setZValue({"REFA": 3, "REFB": 3, "REF": 3, "MATH": 5, "ERR": 6}.get(name, 1))
 
         self._last_ch1 = (None, None)
         self._ref_data = None
         self._ref_meta = None
+        self._refs = {}
+        self._ref_drawn = {"A": False, "B": False}
+        self._ref_visible = {"A": True, "B": True}
+        self._source_bank = {}
+        self._compare_result = None
+        self._compare_error = ""
+        self._compare_export = None
+        tol_pen = pg.mkPen("#FF5252", width=1.0, style=Qt.PenStyle.DotLine)
+        self.tol_pos = pg.InfiniteLine(pos=0.5, angle=0, movable=False, pen=tol_pen)
+        self.tol_neg = pg.InfiniteLine(pos=-0.5, angle=0, movable=False, pen=tol_pen)
+        self.tol_pos.setZValue(4)
+        self.tol_neg.setZValue(4)
+        self.tol_pos.setVisible(False)
+        self.tol_neg.setVisible(False)
+        self.addItem(self.tol_pos)
+        self.addItem(self.tol_neg)
         self.can_labels = []
         self.enabled_metrics = ["Mean", "High", "Low", "PK-PK", "RMS", "+Duty", "Freq.", "Period"]
         self._export = {}
@@ -112,8 +161,200 @@ class WaveformView(pg.PlotWidget):
 
     def clear_reference(self):
         self.curves["REF"].setData([], [])
+        self.curves["REF"].setVisible(True)
+        for name in ("REFA", "REFB", "ERR"):
+            self.curves[name].setData([], [])
         self._ref_data = None
         self._ref_meta = None
+        self._refs = {}
+        self._ref_drawn = {"A": False, "B": False}
+        self._compare_result = None
+        self._compare_error = ""
+        self._compare_export = None
+        self._hide_tolerance()
+
+    def store_reference(self, slot, t, y, meta=None, draw=True):
+        """Remember a reference waveform.
+
+        ``draw`` paints the orange/blue overlay. The known-good loader keeps
+        ``draw`` false so the existing gray reference trace is unchanged.
+        """
+        slot = "B" if str(slot).upper().endswith("B") else "A"
+        t = np.asarray(t, dtype=np.float64).reshape(-1)
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
+        n = min(len(t), len(y))
+        if n < 2:
+            return False
+        t, y = t[:n], y[:n]
+        self._refs[slot] = (t, y, dict(meta or {}))
+        if slot == "A":
+            self._ref_data = (t, y)
+            self._ref_meta = dict(meta or {})
+        self._ref_drawn[slot] = bool(draw)
+        if draw and slot == "A":
+            self.curves["REF"].setData([], [])
+        self._paint_ref_slot(slot)
+        return True
+
+    def clear_reference_slot(self, slot):
+        slot = "B" if str(slot).upper().endswith("B") else "A"
+        self._refs.pop(slot, None)
+        self._ref_drawn[slot] = False
+        self._paint_ref_slot(slot)
+        if slot == "A":
+            self._ref_data = None
+            self._ref_meta = None
+            self.curves["REF"].setData([], [])
+
+    def set_ref_visible(self, slot, visible):
+        slot = "B" if str(slot).upper().endswith("B") else "A"
+        self._ref_visible[slot] = bool(visible)
+        self._paint_ref_slot(slot)
+        if slot == "A":
+            self.curves["REF"].setVisible(bool(visible))
+
+    def _paint_ref_slot(self, slot):
+        curve_name = "REFA" if slot == "A" else "REFB"
+        item = self._refs.get(slot)
+        show = bool(self._ref_visible.get(slot, True) and self._ref_drawn.get(slot, False) and item)
+        if not show:
+            self.curves[curve_name].setData([], [])
+            return
+        t, y, _meta = item
+        t0 = t - float(t[0])
+        t_draw, y_draw = _downsample(t0, y)
+        self.curves[curve_name].setData(t_draw, y_draw)
+
+    def _hide_tolerance(self):
+        if hasattr(self, "tol_pos"):
+            self.tol_pos.setVisible(False)
+            self.tol_neg.setVisible(False)
+
+    def _show_tolerance(self, tol, absolute):
+        tol = abs(float(tol))
+        self.tol_pos.setValue(tol)
+        self.tol_pos.setVisible(True)
+        if absolute:
+            self.tol_neg.setVisible(False)
+        else:
+            self.tol_neg.setValue(-tol)
+            self.tol_neg.setVisible(True)
+
+    def _clear_compare_art(self):
+        self.curves["ERR"].setData([], [])
+        self._compare_export = None
+        self._hide_tolerance()
+
+    def _resolve_source(self, name):
+        if name in ("Ref A", "Ref B"):
+            item = self._refs.get("A" if name.endswith("A") else "B")
+            if not item:
+                return None
+            return item[0], item[1]
+        return self._source_bank.get(name)
+
+    def _scale_timing(self, edge_dt, reference):
+        edge_dt = np.asarray(edge_dt if edge_dt is not None else [], dtype=np.float64).reshape(-1)
+        reference = np.asarray(reference if reference is not None else [], dtype=np.float64).reshape(-1)
+        if len(edge_dt) == 0:
+            return edge_dt
+        peak = float(np.max(np.abs(edge_dt)))
+        amp = 1.0
+        if len(reference):
+            amp = max(float(np.max(reference) - np.min(reference)) * 0.35, 1e-3)
+        if peak < 1e-15:
+            return np.zeros_like(edge_dt)
+        return edge_dt / peak * amp
+
+    def _render_compare(self, compare):
+        """Draw the math comparison. Returns True when it owns the MATH curve."""
+        self._clear_compare_art()
+        preset = str((compare or {}).get("preset") or "Off")
+        if preset == "Off":
+            self._compare_result = None
+            self._compare_error = ""
+            return False
+        src_a = self._resolve_source(compare.get("source_a"))
+        src_b = self._resolve_source(compare.get("source_b"))
+        if src_a is None or src_b is None:
+            missing = []
+            if src_a is None:
+                missing.append(str(compare.get("source_a") or "A"))
+            if src_b is None:
+                missing.append(str(compare.get("source_b") or "B"))
+            self._compare_result = None
+            self._compare_error = "No waveform for " + " or ".join(missing)
+            self.curves["MATH"].setData([], [])
+            return True
+        result = compare_pair(
+            src_a[0], src_a[1], src_b[0], src_b[1],
+            preset=preset,
+            tolerance_v=compare.get("tolerance_v") or 0.0,
+            tolerance_pct=10.0 if compare.get("tolerance_pct") is None else compare.get("tolerance_pct"),
+            source_a=str(compare.get("source_a") or "A"),
+            source_b=str(compare.get("source_b") or "B"),
+        )
+        self._compare_result = result
+        if result is None:
+            self._compare_error = "Need at least 16 samples on both waveforms"
+            self.curves["MATH"].setData([], [])
+            return True
+        self._compare_error = ""
+        if result.get("display_is_time"):
+            y = self._scale_timing(result.get("edge_dt_trace"), result.get("b"))
+            t = np.asarray(result["grid_t"], dtype=np.float64)
+        else:
+            y = np.asarray(result["display"], dtype=np.float64)
+            t = np.asarray(result["t"], dtype=np.float64)
+        t_draw, y_draw = _downsample(t, y)
+        self.curves["MATH"].setData(t_draw, y_draw)
+        self._compare_export = (t_draw, y_draw)
+        if not result.get("display_is_time"):
+            ht = np.asarray(result["highlight_t"], dtype=np.float64)
+            hy = np.asarray(result["highlight"], dtype=np.float64)
+            if len(ht) == len(hy) and np.any(np.isfinite(hy)):
+                ht, hy = _downsample(ht, hy)
+                self.curves["ERR"].setData(ht, hy)
+            self._show_tolerance(result["tolerance_v"], bool(result.get("display_is_abs")))
+        return True
+
+    def refresh_references(self, compare=None, time_span=None, volts_per_div=None):
+        """Draw stored references and the math trace when no live frame is on screen."""
+        if compare:
+            self._ref_visible["A"] = bool(compare.get("show_ref_a", self._ref_visible["A"]))
+            self._ref_visible["B"] = bool(compare.get("show_ref_b", self._ref_visible["B"]))
+            self.curves["REF"].setVisible(self._ref_visible["A"])
+        self._paint_ref_slot("A")
+        self._paint_ref_slot("B")
+        preset = str((compare or {}).get("preset") or "Off")
+        if preset == "Off":
+            self._compare_result = None
+            self._compare_error = ""
+            self._clear_compare_art()
+            self.curves["MATH"].setData([], [])
+        else:
+            self._render_compare(compare)
+        pieces = []
+        xmax = 0.0
+        for key in ("REFA", "REFB", "REF", "MATH", "ERR"):
+            x, y = self.curves[key].getData()
+            if y is not None and len(y):
+                finite = np.asarray(y, dtype=np.float64)
+                finite = finite[np.isfinite(finite)]
+                if len(finite):
+                    pieces.append(finite)
+            if x is not None and len(x):
+                xmax = max(xmax, float(np.nanmax(x)))
+        if pieces:
+            span = float(time_span) if time_span else max(xmax, 1e-6)
+            joined = np.concatenate(pieces)
+            if volts_per_div:
+                vdiv = float(volts_per_div)
+            else:
+                vdiv = max(float(np.max(joined) - np.min(joined)) / 6.0, 1e-3)
+            self.apply_display_scale(max(span, 1e-6), vdiv, joined, lock_vertical=volts_per_div is not None)
+        self._update_hud({})
+        return self._compare_result
 
     def save_reference_npz(self, path, meta=None):
         t, y = getattr(self, "_last_ch1", (None, None))
@@ -241,7 +482,7 @@ class WaveformView(pg.PlotWidget):
         self._y_spacing = abs(y1 - y0) / 8.0
         self._refresh_trigger_label()
 
-    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False):
+    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None):
         stats = {}
         scaled = {}
         export = {}
@@ -249,8 +490,13 @@ class WaveformView(pg.PlotWidget):
         span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
         self._screen_span = span
         self._channel_windows = {}
+        self._source_bank = {}
         view = self.getViewBox()
         view.enableAutoRange(x=False, y=False)
+        if compare:
+            self._ref_visible["A"] = bool(compare.get("show_ref_a", self._ref_visible.get("A", True)))
+            self._ref_visible["B"] = bool(compare.get("show_ref_b", self._ref_visible.get("B", True)))
+            self.curves["REF"].setVisible(self._ref_visible["A"])
 
         for idx, name in enumerate(_CHANNEL_NAMES):
             if name not in traces or len(traces[name]) == 0:
@@ -267,6 +513,8 @@ class WaveformView(pg.PlotWidget):
 
             y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
             self._channel_windows[name] = y_win
+            t_full = self._display_time(len(y_win), dt, 1, span)
+            self._source_bank[name] = (t_full, np.asarray(y_win, dtype=np.float64))
             step = max(1, len(y_win) // 4000)
             y_vis = y_win[::step]
             t = self._display_time(len(y_vis), dt, step, span)
@@ -276,44 +524,62 @@ class WaveformView(pg.PlotWidget):
                 self._last_ch1 = (t, y_vis)
             stats[name] = self._calc_metrics(y_win, sample_rate)
 
-        math_trace = self._math_trace(scaled, math_mode, sample_rate, timebase_us, pan_pct)
-        if math_trace is None:
-            if math_mode != "CH1 vs REF (Auto-Verify)":
-                self.curves["MATH"].setData([], [])
-        else:
-            t_m, y_m, y_full = math_trace
-            self.curves["MATH"].setData(t_m, y_m)
-            export["MATH"] = (t_m, y_m)
-            stats["MATH"] = self._calc_metrics(y_full, sample_rate)
+        self._paint_ref_slot("A")
+        self._paint_ref_slot("B")
+        compare_owns_math = self._render_compare(compare)
 
-        if math_mode == "CH1 vs REF (Auto-Verify)" and self._last_ch1[0] is not None and "CH1" in scaled:
-            t_vis, y_vis = self._last_ch1
-            verdict = self._verify_against_ref(t_vis, y_vis)
-            if verdict is not None:
-                diff, match_pct, rms_err, max_dev = verdict
-                self.curves["MATH"].setData(t_vis, diff)
-                export["MATH"] = (t_vis, diff)
-                label = "PASS" if match_pct >= 88.0 else "FAIL"
-                stats[f"VERIFY [{label}]"] = {
-                    "freq": None,
-                    "vpp": max_dev,
-                    "vmin": float(np.min(diff)),
-                    "vmax": float(np.max(diff)),
-                    "vrms": rms_err,
-                    "duty": match_pct,
-                    "verdict": label,
-                }
+        if compare_owns_math:
+            if self._compare_export:
+                export["MATH"] = self._compare_export
+            verdict = compare_verdict(self._compare_result)
+            if verdict:
+                stats["COMPARE"] = verdict
+        else:
+            math_trace = self._math_trace(scaled, math_mode, sample_rate, timebase_us, pan_pct)
+            if math_trace is None:
+                if math_mode != "CH1 vs REF (Auto-Verify)":
+                    self.curves["MATH"].setData([], [])
             else:
+                t_m, y_m, y_full = math_trace
+                self.curves["MATH"].setData(t_m, y_m)
+                export["MATH"] = (t_m, y_m)
+                stats["MATH"] = self._calc_metrics(y_full, sample_rate)
+
+            if math_mode == "CH1 vs REF (Auto-Verify)" and self._last_ch1[0] is not None and "CH1" in scaled:
+                t_vis, y_vis = self._last_ch1
+                verdict = self._verify_against_ref(t_vis, y_vis)
+                if verdict is not None:
+                    diff, match_pct, rms_err, max_dev = verdict
+                    self.curves["MATH"].setData(t_vis, diff)
+                    export["MATH"] = (t_vis, diff)
+                    label = "PASS" if match_pct >= 88.0 else "FAIL"
+                    stats[f"VERIFY [{label}]"] = {
+                        "freq": None,
+                        "vpp": max_dev,
+                        "vmin": float(np.min(diff)),
+                        "vmax": float(np.max(diff)),
+                        "vrms": rms_err,
+                        "duty": match_pct,
+                        "verdict": label,
+                    }
+                else:
+                    self.curves["MATH"].setData([], [])
+            elif math_mode == "CH1 vs REF (Auto-Verify)":
                 self.curves["MATH"].setData([], [])
-        elif math_mode == "CH1 vs REF (Auto-Verify)":
-            self.curves["MATH"].setData([], [])
 
         self._export = export
         y_lock = [np.asarray(window, dtype=np.float64) for window in self._channel_windows.values() if len(window)]
         if not lock_vertical:
-            _ref_x, ref_y = self.curves["REF"].getData()
-            if ref_y is not None and len(ref_y):
-                y_lock.append(np.asarray(ref_y, dtype=np.float64))
+            for key in ("REF", "REFA", "REFB"):
+                curve = self.curves.get(key)
+                if curve is None or not curve.isVisible():
+                    continue
+                _ref_x, ref_y = curve.getData()
+                if ref_y is not None and len(ref_y):
+                    finite = np.asarray(ref_y, dtype=np.float64)
+                    finite = finite[np.isfinite(finite)]
+                    if len(finite):
+                        y_lock.append(finite)
         self.apply_display_scale(
             span, volts_per_div,
             np.concatenate(y_lock) if y_lock else None,
@@ -478,14 +744,16 @@ class WaveformView(pg.PlotWidget):
         if not hasattr(self, "hud_text"):
             return
         active = list(getattr(self, "enabled_metrics", []) or [])
-        if not stats or not active:
+        if (not stats or not active) and not getattr(self, "_compare_result", None):
             self.hud_text.setHtml("")
             return
         vr = self.viewRange()
         self.hud_text.setPos(vr[0][0] + 0.015 * (vr[0][1] - vr[0][0]), vr[1][1] - 0.02 * (vr[1][1] - vr[1][0]))
         rows = []
-        for ch, metrics in stats.items():
-            if not isinstance(metrics, dict):
+        for ch, metrics in (stats or {}).items():
+            if not isinstance(metrics, dict) or not active:
+                continue
+            if metrics.get("summary"):
                 continue
             if "verdict" in metrics:
                 color = "#00E676" if metrics["verdict"] == "PASS" else "#FF5252"
@@ -503,6 +771,12 @@ class WaveformView(pg.PlotWidget):
                     f"<span style='color:{color};font-weight:bold;'>{ch}</span> "
                     f"<span style='color:#E6EDF3;'>{' | '.join(items)}</span>"
                 )
+        if getattr(self, "_compare_result", None):
+            rows.append(
+                "<span style='color:#E040FB;font-weight:bold;'>"
+                + format_compare_status(self._compare_result)
+                + "</span>"
+            )
         self.hud_text.setHtml(
             "<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>"
         )

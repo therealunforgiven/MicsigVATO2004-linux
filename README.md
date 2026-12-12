@@ -16,10 +16,10 @@ cd ~/micsig2004-driver-gemini
   * `protocol.c` / `protocol.h`: FX2 USB control, smart `B3` FPGA-already-configured fast-open, warm-reopen Stop and EP6 drain before the init replay, `R7` hardware clock dividers, `R55` trigger words (hysteresis pair, high half = code − `0x200`), and a 3-frame settling drop only when the front end or record length changes.
   * `frame.c` / `frame.h`: Packet framing, `vto_trigger_regs()` (slope in R48 word 1 bits 20–21), and `vto_r55_level_code()` / `vto_r55_level_word()`.
 * **`ui/`**: PyQt6 Diagnostic Oscilloscope Suite:
-  * `main.py`: Main control deck, live acquisition controls, and `.npz` reference manager.
+  * `main.py`: Main control deck, live acquisition controls, drag-and-drop waveform import (settings plus Ref A / Ref B), and `.npz` reference manager.
   * `scope_backend.py`: `sigrok-cli` hardware adapter (designed for easy swap to custom STM32 hardware).
   * `simulator.py` & `presets.py`: 8 built-in automotive & HVAC test waveforms and guided presets.
-  * `waveform_view.py`: High-speed `pyqtgraph` grid, dual ΔV/Δt/Hz rulers, 720° crank phase markers, reference trace overlay, low-pass noise filter, and 5-mode diagnostic math.
+  * `waveform_view.py`: High-speed `pyqtgraph` grid, dual ΔV/Δt/Hz rulers, 720° crank phase markers, reference trace overlays, low-pass noise filter, and auto math for voltage error (A−B, |A−B|, aligned) and timing error (Δt, edge skew, tolerance band).
 * **`tests/` & `scripts/`**: Offline unit tests (`make test`) and automated `libsigrok` build script (`scripts/build-libsigrok.sh`).
 
 ## Local Directory Note
