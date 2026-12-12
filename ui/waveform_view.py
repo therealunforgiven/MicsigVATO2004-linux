@@ -11,6 +11,7 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from can_decoder import decode_can_trace
 from reference_math import (
     apply_probe,
+    choose_display_vdiv,
     compare_pair,
     compare_verdict,
     compare_waveforms,
@@ -213,6 +214,45 @@ class WaveformView(pg.PlotWidget):
         if slot == "A":
             self.curves["REF"].setVisible(bool(visible))
 
+    def _finite_curve(self, key):
+        curve = self.curves.get(key)
+        if curve is None or not curve.isVisible():
+            return None
+        _x, y = curve.getData()
+        if y is None or len(y) == 0:
+            return None
+        finite = np.asarray(y, dtype=np.float64)
+        finite = finite[np.isfinite(finite)]
+        return finite if len(finite) else None
+
+    def _overlay_levels(self):
+        """Visible reference and math samples, in display units.
+
+        Full reference arrays are used so a downsampled curve cannot hide the
+        low side of a square and leave the fit short. Returns ``(pieces, has_ref)``.
+        """
+        pieces = []
+        has_ref = False
+        for slot, key in (("A", "REFA"), ("B", "REFB")):
+            if not self._ref_visible.get(slot, True) or not self._ref_drawn.get(slot, False):
+                continue
+            item = self._refs.get(slot)
+            if item is None or not self.curves[key].isVisible():
+                continue
+            y = np.asarray(item[1], dtype=np.float64)
+            y = y[np.isfinite(y)]
+            if len(y):
+                pieces.append(y)
+                has_ref = True
+        for key in ("REF", "MATH", "ERR"):
+            finite = self._finite_curve(key)
+            if finite is None:
+                continue
+            pieces.append(finite)
+            if key == "REF":
+                has_ref = True
+        return pieces, has_ref
+
     def _paint_ref_slot(self, slot):
         curve_name = "REFA" if slot == "A" else "REFB"
         item = self._refs.get(slot)
@@ -334,25 +374,33 @@ class WaveformView(pg.PlotWidget):
             self.curves["MATH"].setData([], [])
         else:
             self._render_compare(compare)
-        pieces = []
+        pieces, _has_ref = self._overlay_levels()
         xmax = 0.0
         for key in ("REFA", "REFB", "REF", "MATH", "ERR"):
-            x, y = self.curves[key].getData()
-            if y is not None and len(y):
-                finite = np.asarray(y, dtype=np.float64)
-                finite = finite[np.isfinite(finite)]
-                if len(finite):
-                    pieces.append(finite)
+            curve = self.curves.get(key)
+            if curve is None or not curve.isVisible():
+                continue
+            x, _y = curve.getData()
             if x is not None and len(x):
                 xmax = max(xmax, float(np.nanmax(x)))
         if pieces:
             span = float(time_span) if time_span else max(xmax, 1e-6)
             joined = np.concatenate(pieces)
+            pp = float(np.max(joined) - np.min(joined))
             if volts_per_div:
                 vdiv = float(volts_per_div)
+                lock = True
             else:
-                vdiv = max(float(np.max(joined) - np.min(joined)) / 6.0, 1e-3)
-            self.apply_display_scale(max(span, 1e-6), vdiv, joined, lock_vertical=volts_per_div is not None)
+                # Auto: fit the loaded traces instead of leaving the default
+                # hardware grid (1 V/div × 10X is ±40 V) in place.
+                chosen = choose_display_vdiv(pp)
+                if chosen:
+                    vdiv = float(chosen)
+                    lock = True
+                else:
+                    vdiv = max(pp / 6.0, 1e-3)
+                    lock = False
+            self.apply_display_scale(max(span, 1e-6), vdiv, joined, lock_vertical=lock)
         self._update_hud({})
         return self._compare_result
 
@@ -570,16 +618,15 @@ class WaveformView(pg.PlotWidget):
         self._export = export
         y_lock = [np.asarray(window, dtype=np.float64) for window in self._channel_windows.values() if len(window)]
         if not lock_vertical:
-            for key in ("REF", "REFA", "REFB"):
-                curve = self.curves.get(key)
-                if curve is None or not curve.isVisible():
-                    continue
-                _ref_x, ref_y = curve.getData()
-                if ref_y is not None and len(ref_y):
-                    finite = np.asarray(ref_y, dtype=np.float64)
-                    finite = finite[np.isfinite(finite)]
-                    if len(finite):
-                        y_lock.append(finite)
+            overlay, has_ref = self._overlay_levels()
+            if has_ref and overlay:
+                y_lock.extend(overlay)
+                samples = np.concatenate(y_lock)
+                chosen = choose_display_vdiv(float(np.max(samples) - np.min(samples)))
+                if chosen:
+                    # Auto follows the traces on screen. Hardware 1 V/div with a
+                    # 10X probe would otherwise leave a 2 V square inside ±40 V.
+                    volts_per_div = float(chosen)
         self.apply_display_scale(
             span, volts_per_div,
             np.concatenate(y_lock) if y_lock else None,
