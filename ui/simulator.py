@@ -210,7 +210,9 @@ class SimulatorWorker(QThread):
         return {"CH1": sq, "CH2": z, "CH3": z, "CH4": z}, rate
 
     def run(self):
-        self.running = True
+        if not self.running:
+            self.status_changed.emit("Stopped")
+            return
         self.status_changed.emit("Simulator Running")
         while self.running:
             traces, rate = self._generate_frame()

@@ -51,7 +51,9 @@ class STM32Worker(QThread):
         return bytes(buf) if len(buf) == n else None
 
     def run(self):
-        self.running = True
+        if not self.running:
+            self.status_changed.emit("Stopped")
+            return
         port = self._find_port()
         while self.running and (serial is None or not port):
             self.status_changed.emit("STM32: Waiting for /dev/ttyACM* (install python3-serial)")

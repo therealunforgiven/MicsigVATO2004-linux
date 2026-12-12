@@ -1,5 +1,21 @@
-import os, subprocess, tempfile, zipfile, numpy as np
+import os, subprocess, tempfile, threading, time, zipfile, numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
+
+# sigrok-cli applies an unscoped --config list to the -g channel group.
+# Device keys (timebase, device_mode, triggersource, triggerslope,
+# triggerlevel) are not valid on CH1–CH4, so they must stay on their own
+# --config list. Per-channel keys use channel_group=CHx:vdiv=…:coupling=…
+# which current sigrok-cli scopes independently of -g.
+
+
+def _parse_rate(text):
+    value = str(text).strip()
+    for suffix, scale in (("GHz", 1e9), ("MHz", 1e6), ("kHz", 1e3), ("Hz", 1.0)):
+        if value.endswith(suffix):
+            number = value[: -len(suffix)].strip()
+            return float(number or "0") * scale
+    return float(value)
+
 
 class ScopeWorker(QThread):
     frame_ready = pyqtSignal(dict, float)
@@ -10,6 +26,8 @@ class ScopeWorker(QThread):
         super().__init__()
         self.driver = driver
         self.running = False
+        self._proc = None
+        self._lock = threading.Lock()
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
             "enabled": [True, False, False, False], "triggersource": "CH1",
@@ -32,25 +50,42 @@ class ScopeWorker(QThread):
     def update_settings(self, s):
         self.settings.update(s)
 
+    def _enabled_channels(self):
+        enabled = self.settings.get("enabled", [True, False, False, False])
+        return [f"CH{idx + 1}" for idx in range(4) if idx < len(enabled) and enabled[idx]]
+
     def _build_cmd(self, out_sr):
         mode = self.settings.get("device_mode", "Auto")
         vdivs = self.settings.get("vdiv", ["1V", "5V", "5V", "5V"])
         coups = self.settings.get("coupling", ["DC", "DC", "DC", "DC"])
-        enabled = self.settings.get("enabled", [True, False, False, False])
+        channels = self._enabled_channels()
         cmd = [self._cli_bin, "-d", self.driver]
+        if channels:
+            cmd += ["-C", ",".join(channels)]
+
+        device_opts = []
         tb = self.settings.get("timebase")
         if tb:
-            cmd += ["--config", f"timebase={tb}"]
+            device_opts.append(f"timebase={tb}")
         if mode in ("Normal", "Single"):
-            cmd += [
-                "--config", f"triggersource={self.settings['triggersource']}",
-                "--config", f"triggerslope={self.settings['triggerslope']}",
-                "--config", f"triggerlevel={self.settings['triggerlevel']:.3f}",
-                "--config", f"device_mode={mode}",
+            level = float(self.settings.get("triggerlevel", 0.0))
+            device_opts += [
+                f"triggersource={self.settings.get('triggersource', 'CH1')}",
+                f"triggerslope={self.settings.get('triggerslope', 'r')}",
+                f"triggerlevel={level:.3f}",
+                f"device_mode={mode}",
             ]
+        if device_opts:
+            cmd += ["--config", ":".join(device_opts)]
+
+        enabled = self.settings.get("enabled", [True, False, False, False])
         for idx in range(4):
-            if enabled[idx]:
-                cmd += ["-g", f"CH{idx + 1}", "--config", f"vdiv={vdivs[idx]}", "--config", f"coupling={coups[idx]}"]
+            if idx >= len(enabled) or not enabled[idx]:
+                continue
+            vdiv = vdivs[idx] if idx < len(vdivs) else "1V"
+            coup = coups[idx] if idx < len(coups) else "DC"
+            cmd += ["--config", f"channel_group=CH{idx + 1}:vdiv={vdiv}:coupling={coup}"]
+
         n_fr = "1" if mode == "Single" else "8"
         return cmd + ["--frames", n_fr, "-o", out_sr]
 
@@ -60,28 +95,125 @@ class ScopeWorker(QThread):
             meta = zf.read("metadata").decode("utf-8", errors="ignore")
             ch_map = {}
             for line in meta.splitlines():
+                line = line.strip()
                 if line.startswith("samplerate="):
-                    v = line.split("=", 1)[1].strip()
-                    rate = float(v[:-3]) * 1e6 if v.endswith("MHz") else float(v[:-3]) * 1e3 if v.endswith("kHz") else float(v[:-2])
+                    rate = _parse_rate(line.split("=", 1)[1])
                 elif line.startswith("analog") and "=" in line:
                     k, v = line.split("=", 1)
-                    if k[6:].isdigit():
+                    k = k.strip()
+                    if len(k) > 6 and k[6:].isdigit():
                         ch_map[int(k[6:])] = v.strip()
             frames = []
+            names = set(zf.namelist())
             for f_num in range(1, 16):
                 tr = {}
                 for idx, name in ch_map.items():
                     fn = f"analog-1-{idx}-{f_num}"
-                    if fn in zf.namelist():
-                        tr[name] = np.frombuffer(zf.read(fn), dtype="<f4")
+                    if fn in names:
+                        tr[name] = np.array(np.frombuffer(zf.read(fn), dtype="<f4"), copy=True)
                 if tr:
                     frames.append(tr)
                 else:
                     break
         return frames, rate
 
+    def _drain(self, pipe, chunks):
+        try:
+            chunks.append(pipe.read() if pipe is not None else "")
+        except Exception:
+            chunks.append("")
+
+    def _finish_proc(self, proc):
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=0.4)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=0.4)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def _backoff(self, ms):
+        left = int(ms)
+        while left > 0 and self.running:
+            step = 50 if left > 50 else left
+            self.msleep(step)
+            left -= step
+
+    def _capture(self, out_sr):
+        """Run one sigrok-cli capture.
+
+        Returns ``(rc, stdout, stderr, timed_out)``, or ``None`` when ``stop()``
+        wins before the child is adopted. Pipe readers keep the child from
+        blocking on a full stdout/stderr buffer so ``terminate()`` can reap it.
+        """
+        proc = subprocess.Popen(
+            self._build_cmd(out_sr),
+            env=self._env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        with self._lock:
+            if not self.running:
+                abandon = True
+            else:
+                self._proc = proc
+                abandon = False
+        out_chunks, err_chunks = [], []
+        readers = [
+            threading.Thread(target=self._drain, args=(proc.stdout, out_chunks), daemon=True),
+            threading.Thread(target=self._drain, args=(proc.stderr, err_chunks), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        try:
+            if abandon:
+                self._finish_proc(proc)
+                return None
+            deadline = time.monotonic() + 15.0
+            while proc.poll() is None and self.running:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                self.msleep(50)
+            if proc.poll() is None:
+                self._finish_proc(proc)
+            for reader in readers:
+                reader.join(timeout=2)
+            return proc.returncode, "".join(out_chunks), "".join(err_chunks), timed_out
+        finally:
+            for reader in readers:
+                reader.join(timeout=2)
+            for pipe in (proc.stdout, proc.stderr, proc.stdin):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+
     def run(self):
-        self.running = True
+        if not self.running:
+            self.status_changed.emit("Stopped")
+            return
         self.status_changed.emit("Running (Live USB)")
         with tempfile.TemporaryDirectory() as tmp:
             out_sr = os.path.join(tmp, "live.sr")
@@ -89,10 +221,14 @@ class ScopeWorker(QThread):
                 if os.path.exists(out_sr):
                     os.remove(out_sr)
                 try:
-                    proc = subprocess.run(self._build_cmd(out_sr), env=self._env, capture_output=True, text=True, timeout=15)
-                    if not self.running:
+                    captured = self._capture(out_sr)
+                    if not self.running or captured is None:
                         break
-                    if proc.returncode == 0 and os.path.exists(out_sr):
+                    rc, stdout, stderr, timed_out = captured
+                    if timed_out:
+                        self.status_changed.emit("Armed (Waiting for trigger...)")
+                        continue
+                    if rc == 0 and os.path.exists(out_sr):
                         frames, rate = self._parse_sr(out_sr)
                         for idx_f, traces in enumerate(frames):
                             if not self.running:
@@ -100,13 +236,16 @@ class ScopeWorker(QThread):
                             self.frame_ready.emit(traces, rate)
                             if idx_f + 1 < len(frames):
                                 self.msleep(55)
-                            if self.settings["device_mode"] == "Single":
+                            if self.settings.get("device_mode") == "Single":
                                 self.running = False
                                 self.status_changed.emit("Triggered (Single)")
                                 break
                     else:
-                        err = (proc.stderr or proc.stdout).strip()
-                        self.status_changed.emit("Armed (Waiting...)" if "Waiting" in err else (err.splitlines()[-1][:65] if err else "Busy"))
+                        err = (stderr or stdout or "").strip()
+                        self.status_changed.emit(
+                            "Armed (Waiting...)" if "Waiting" in err else (err.splitlines()[-1][:65] if err else "Busy")
+                        )
+                        self._backoff(400)
                 except subprocess.TimeoutExpired:
                     self.status_changed.emit("Armed (Waiting for trigger...)")
                 except Exception as exc:
@@ -115,4 +254,16 @@ class ScopeWorker(QThread):
         self.status_changed.emit("Stopped")
 
     def stop(self):
+        """End the capture loop and terminate the active sigrok-cli, if any.
+
+        The GUI thread calls this. It must not wait out a USB session: the
+        worker polls the child and reaps it.
+        """
         self.running = False
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass

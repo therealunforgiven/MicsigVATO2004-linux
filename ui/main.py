@@ -180,6 +180,7 @@ class OscilloscopeWindow(QMainWindow):
         self._bus = "Decoder off"
         self._rulers = "Rulers off"
         self._status = "Idle"
+        self._hw_switching = False
         self.session_notes = {
             "customer": str(self._qs.value("notes_customer", "") or ""),
             "vehicle": str(self._qs.value("notes_vehicle", "") or ""),
@@ -775,14 +776,22 @@ class OscilloscopeWindow(QMainWindow):
         return self.usb_worker
 
     def _on_hw_changed(self, _text):
-        if hasattr(self, "_src_group"):
-            for act in self._src_group.actions():
-                act.setChecked(act.text() == self.hw_cb.currentText())
-        was = any(worker.isRunning() for worker in (self.usb_worker, self.sim_worker, self.stm_worker))
-        self.stop_acq()
-        self._wait_workers(1000)
-        if was:
-            self.start_acq()
+        # processEvents() while waiting can deliver another source change.
+        # Ignore the nested call; start_acq() below reads the combo again.
+        if self._hw_switching:
+            return
+        self._hw_switching = True
+        try:
+            was = any(worker.isRunning() for worker in (self.usb_worker, self.sim_worker, self.stm_worker))
+            self.stop_acq()
+            self._wait_workers(1000)
+            if hasattr(self, "_src_group"):
+                for act in self._src_group.actions():
+                    act.setChecked(act.text() == self.hw_cb.currentText())
+            if was:
+                self.start_acq()
+        finally:
+            self._hw_switching = False
 
     def push_settings(self, *_args):
         slope_i = min(2, max(0, self.edge_cb.currentIndex()))
@@ -804,6 +813,9 @@ class OscilloscopeWindow(QMainWindow):
         self.push_settings()
         worker = self.active_worker()
         if not worker.isRunning():
+            # Arm before start() so stop() during thread startup is not undone
+            # by run() forcing the flag back on.
+            worker.running = True
             worker.start()
 
     def stop_acq(self):
@@ -814,9 +826,24 @@ class OscilloscopeWindow(QMainWindow):
         self._refresh_status()
 
     def _wait_workers(self, ms):
-        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
-            if worker.isRunning():
-                worker.wait(ms)
+        """Let acquisition threads exit without freezing the window.
+
+        ``QThread.wait()`` blocks the GUI thread for the whole timeout.
+        ``ScopeWorker.stop()`` terminates the active ``sigrok-cli``, so this
+        only pumps events until that thread notices.
+        """
+        app = QApplication.instance()
+        deadline = time.monotonic() + (ms / 1000.0)
+        workers = (self.usb_worker, self.sim_worker, self.stm_worker)
+        while any(worker.isRunning() for worker in workers):
+            if time.monotonic() >= deadline:
+                break
+            if app is not None:
+                app.processEvents()
+            time.sleep(0.02)
+        for worker in workers:
+            if not worker.isRunning():
+                worker.wait(50)
 
     def _reset_ring_buffer(self, *_args):
         if hasattr(self, "_ring_group"):
