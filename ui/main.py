@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import os
 import sys
 import tempfile
@@ -55,6 +54,9 @@ from guided_tests import (
     repo_root,
 )
 from reference_math import (
+    COMPARE_PRESETS,
+    COMPARE_PRESET_TIPS,
+    COMPARE_SOURCES,
     DISPLAY_VDIV_BY_LABEL,
     DISPLAY_VDIV_STEPS,
     MATH_MODES,
@@ -63,11 +65,20 @@ from reference_math import (
     TIMEBASE_LABELS,
     VDIV_LABELS,
     choose_display_vdiv,
+    compare_verdict,
+    dump_settings,
+    format_compare_summary,
+    format_delta_t,
     format_voltage,
     hardware_vdiv_volts,
+    is_waveform_path,
+    load_waveform_file,
     suggest_hardware_scale,
     suggest_timebase,
     timebase_to_us,
+    write_waveform_csv,
+    write_waveform_json,
+    write_waveform_npz,
 )
 from scope_backend import ScopeWorker
 from simulator import SimulatorWorker
@@ -134,9 +145,13 @@ timebase, trigger, math, and decoder settings, opens the panels that test asks f
 and fills the Test Guide. <b>Save Current Setup as Test…</b> writes JSON to
 <code>~/.config/micsig-scope/my_tests/</code>, which shows under My Tests.</p>
 <h3>References</h3>
-<p>Drop a <code>.npz</code> known-good capture on the window. Auto-setup picks a timebase
-and a probe / V/div that can hold the waveform (a 10X probe for coil primary, for example)
-and arms CH1 vs REF. PASS is a match of 88% or better after a small time shift.</p>
+<p>Drop one or two waveform files (<code>.csv</code>, <code>.npz</code>, or <code>.json</code>) on the
+scope window. The capture’s timebase, V/div, coupling, probe, and trigger are applied
+when <b>Apply settings from file</b> is checked. Ref A and Ref B draw as dashed overlays.
+<b>Compare</b> then arms a math channel: raw A−B, absolute error, aligned voltage error,
+timing / edge error, or a tolerance band. The summary reports Max +ΔV / −ΔV, RMS, ΔVpp,
+ΔVmean, Δt, phase, ΔFreq, pulse width, duty, and edge skew. PASS is an aligned voltage
+match of 88% or better, so a pure timing shift does not hide a good waveform.</p>
 <h3>Input</h3>
 <p><b>Tools → Input Source</b> selects the live VTO2004, a custom STM32 USB CDC stream,
 or the built-in simulator. The ring buffer keeps 100k, 1M, or 5M samples; the pan
@@ -168,6 +183,8 @@ class OscilloscopeWindow(QMainWindow):
         self._active_test = None
         self._sim_signal = "cal"
         self._math_mode = "Off"
+        self._compare_preset = "Off"
+        self._in_compare_set = False
         self._decoder = "Off"
         self._decoder_baud = None
         self._pan_follow = True
@@ -209,6 +226,9 @@ class OscilloscopeWindow(QMainWindow):
         if notice:
             self._status = notice[:240]
             self._refresh_status()
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     # ----- construction -------------------------------------------------
     def _build_central(self):
@@ -299,6 +319,22 @@ class OscilloscopeWindow(QMainWindow):
         self.screen_vdiv_cb.currentTextChanged.connect(self._on_screen_vdiv)
         self.toolbar.addWidget(self.screen_vdiv_cb)
         self._screen_vdiv = None
+        self.toolbar.addSeparator()
+        load_ref = QPushButton("Load Waveform")
+        load_ref.setToolTip("Load one or two reference waveforms (.csv, .npz, .json)")
+        load_ref.clicked.connect(self._load_ref_dialog)
+        self.toolbar.addWidget(load_ref)
+        clear_ref = QPushButton("Clear Refs")
+        clear_ref.setToolTip("Remove Ref A and Ref B")
+        clear_ref.clicked.connect(self._clear_reference)
+        self.toolbar.addWidget(clear_ref)
+        self.toolbar.addWidget(QLabel(" Compare "))
+        self.compare_preset_tb = QComboBox()
+        self.compare_preset_tb.setObjectName("comparePresetToolbar")
+        self.compare_preset_tb.addItems(list(COMPARE_PRESETS))
+        self.compare_preset_tb.setToolTip(COMPARE_PRESET_TIPS["Off"])
+        self.compare_preset_tb.currentTextChanged.connect(self._set_compare_preset)
+        self.toolbar.addWidget(self.compare_preset_tb)
 
     def _scroll(self, inner):
         scroll = QScrollArea()
@@ -473,9 +509,102 @@ class OscilloscopeWindow(QMainWindow):
             btn.clicked.connect(slot)
             row.addWidget(btn)
         lay.addLayout(row)
-        self.ref_notes = QLabel("Drop a .npz file on the window to auto-setup and compare CH1.")
+        self.ref_notes = QLabel("Drop one or two waveforms on the scope to overlay them and compare.")
         self.ref_notes.setWordWrap(True)
         lay.addWidget(self.ref_notes)
+        self.apply_settings_cb = QCheckBox("Apply settings from file")
+        self.apply_settings_cb.setObjectName("applySettingsCheck")
+        self.apply_settings_cb.setChecked(True)
+        self.apply_settings_cb.setToolTip(
+            "Copy timebase, V/div, coupling, probe, labels, and trigger from the dropped file. "
+            "Live USB restarts on its own debounce; the window does not wait on the scope."
+        )
+        lay.addWidget(self.apply_settings_cb)
+        show_row = QHBoxLayout()
+        self.show_ref_a = QCheckBox("Ref A")
+        self.show_ref_a.setObjectName("showRefA")
+        self.show_ref_a.setChecked(True)
+        self.show_ref_a.setStyleSheet("color: #FFAB40; font-weight: bold;")
+        self.show_ref_a.toggled.connect(lambda on: self._on_ref_visible("A", on))
+        self.show_ref_b = QCheckBox("Ref B")
+        self.show_ref_b.setObjectName("showRefB")
+        self.show_ref_b.setChecked(True)
+        self.show_ref_b.setStyleSheet("color: #82B1FF; font-weight: bold;")
+        self.show_ref_b.toggled.connect(lambda on: self._on_ref_visible("B", on))
+        show_row.addWidget(self.show_ref_a)
+        show_row.addWidget(self.show_ref_b)
+        lay.addLayout(show_row)
+        lay.addWidget(QLabel("Auto math"))
+        self.compare_preset = QComboBox()
+        self.compare_preset.setObjectName("comparePreset")
+        self.compare_preset.addItems(list(COMPARE_PRESETS))
+        self.compare_preset.setToolTip(COMPARE_PRESET_TIPS["Off"])
+        self.compare_preset.currentTextChanged.connect(self._set_compare_preset)
+        lay.addWidget(self.compare_preset)
+        presets = QGridLayout()
+        self._preset_buttons = {}
+        preset_buttons = (
+            ("A−B", "Raw Diff (A-B)"),
+            ("|A−B|", "Abs Error |A-B|"),
+            ("Align V", "Aligned Voltage Error"),
+            ("Timing", "Timing / Edge Error"),
+            ("Tol", "Envelope / Tolerance Check"),
+        )
+        for index, (label, preset) in enumerate(preset_buttons):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setToolTip(COMPARE_PRESET_TIPS[preset])
+            btn.clicked.connect(lambda checked, mode=preset: self._set_compare_preset(mode if checked else "Off"))
+            presets.addWidget(btn, index // 3, index % 3)
+            self._preset_buttons[preset] = btn
+        lay.addLayout(presets)
+        form = QFormLayout()
+        self.compare_source_a = QComboBox()
+        self.compare_source_a.setObjectName("compareSourceA")
+        self.compare_source_a.addItems(list(COMPARE_SOURCES))
+        self.compare_source_a.setCurrentText("CH1")
+        self.compare_source_a.currentTextChanged.connect(lambda _t: self._redisplay())
+        self.compare_source_b = QComboBox()
+        self.compare_source_b.setObjectName("compareSourceB")
+        self.compare_source_b.addItems(list(COMPARE_SOURCES))
+        self.compare_source_b.setCurrentText("Ref A")
+        self.compare_source_b.currentTextChanged.connect(lambda _t: self._redisplay())
+        form.addRow("A", self.compare_source_a)
+        form.addRow("B", self.compare_source_b)
+        lay.addLayout(form)
+        tol_row = QHBoxLayout()
+        self.tol_percent = QDoubleSpinBox()
+        self.tol_percent.setObjectName("tolPercent")
+        self.tol_percent.setRange(0.1, 100.0)
+        self.tol_percent.setDecimals(1)
+        self.tol_percent.setValue(10.0)
+        self.tol_percent.setSuffix(" % Vpp")
+        self.tol_percent.setToolTip("Flag |ΔV| beyond this fraction of the larger waveform's peak to peak")
+        self.tol_percent.valueChanged.connect(lambda _v: self._redisplay())
+        self.tol_abs_cb = QCheckBox("Absolute")
+        self.tol_abs_cb.setObjectName("tolAbsolute")
+        self.tol_abs_cb.setToolTip("Use a fixed volt band instead of a percent of Vpp")
+        self.tol_volts = QDoubleSpinBox()
+        self.tol_volts.setObjectName("tolVolts")
+        self.tol_volts.setRange(0.001, 500.0)
+        self.tol_volts.setDecimals(3)
+        self.tol_volts.setValue(0.5)
+        self.tol_volts.setSuffix(" V")
+        self.tol_volts.setEnabled(False)
+        self.tol_volts.valueChanged.connect(lambda _v: self._redisplay())
+        self.tol_abs_cb.toggled.connect(self.tol_volts.setEnabled)
+        self.tol_abs_cb.toggled.connect(self.tol_percent.setDisabled)
+        self.tol_abs_cb.toggled.connect(lambda _on: self._redisplay())
+        tol_row.addWidget(self.tol_percent)
+        tol_row.addWidget(self.tol_abs_cb)
+        tol_row.addWidget(self.tol_volts)
+        lay.addLayout(tol_row)
+        self.compare_summary = QLabel("Comparison is off.")
+        self.compare_summary.setObjectName("compareSummary")
+        self.compare_summary.setWordWrap(True)
+        self.compare_summary.setTextFormat(Qt.TextFormat.RichText)
+        self.compare_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.compare_summary)
         lay.addStretch(1)
         self._make_dock("Reference / Auto-Verify", inner)
 
@@ -537,6 +666,10 @@ class OscilloscopeWindow(QMainWindow):
         open_act = QAction("Open Capture…", self)
         open_act.setShortcut(QKeySequence.StandardKey.Open)
         open_act.triggered.connect(self._open_capture)
+        load_ref = QAction("Load Reference Waveform(s)…", self)
+        load_ref.triggered.connect(self._load_ref_dialog)
+        clear_ref = QAction("Clear Reference Waveforms", self)
+        clear_ref.triggered.connect(self._clear_reference)
         save_act = QAction("Save Capture…", self)
         save_act.setShortcut(QKeySequence.StandardKey.Save)
         save_act.triggered.connect(self._save_capture)
@@ -547,6 +680,8 @@ class OscilloscopeWindow(QMainWindow):
         quit_act.triggered.connect(self.close)
         menu.addAction(new_act)
         menu.addAction(open_act)
+        menu.addAction(load_ref)
+        menu.addAction(clear_ref)
         menu.addAction(save_act)
         menu.addAction(shot_act)
         menu.addSeparator()
@@ -607,6 +742,19 @@ class OscilloscopeWindow(QMainWindow):
             self._math_group.addAction(act)
             math_menu.addAction(act)
         self._math_group.triggered.connect(lambda act: self._set_math(str(act.data()), redisplay=True))
+        menu.addSeparator()
+        compare_menu = menu.addMenu("Waveform Compare")
+        self._compare_group = QActionGroup(self)
+        self._compare_group.setExclusive(True)
+        for preset in COMPARE_PRESETS:
+            act = QAction(preset, self)
+            act.setCheckable(True)
+            act.setData(preset)
+            act.setChecked(preset == "Off")
+            act.setToolTip(COMPARE_PRESET_TIPS.get(preset, ""))
+            self._compare_group.addAction(act)
+            compare_menu.addAction(act)
+        self._compare_group.triggered.connect(lambda act: self._set_compare_preset(str(act.data())))
         self.act_lp = QAction("Low-Pass Filter", self)
         self.act_lp.setCheckable(True)
         self.act_lp.toggled.connect(lambda _on: self._redisplay())
@@ -910,6 +1058,7 @@ class OscilloscopeWindow(QMainWindow):
             pan_pct=pan,
             volts_per_div=self._display_volts_per_div(enabled, mults),
             lock_vertical=self._screen_vdiv is not None,
+            compare=self._compare_config(),
         )
         self._readout = self._format_readout(stats)
         frames = self.view.decode_and_show_bus(
@@ -919,6 +1068,7 @@ class OscilloscopeWindow(QMainWindow):
         self._bus = self._format_bus(frames)
         self._fill_decoder_table(frames)
         self._update_badge(stats)
+        self._publish_compare(self.view._compare_result)
         self._update_meter(stats)
         self._refresh_status()
         return stats
@@ -989,6 +1139,9 @@ class OscilloscopeWindow(QMainWindow):
         parts = []
         for ch, val in stats.items():
             if not isinstance(val, dict):
+                continue
+            if val.get("summary"):
+                parts.append(val["summary"])
                 continue
             if "verdict" in val:
                 parts.append(
@@ -1073,6 +1226,19 @@ class OscilloscopeWindow(QMainWindow):
     def _redisplay(self):
         if self._last_traces is not None and self._last_rate:
             self.on_frame(self._last_traces, self._last_rate, from_pan=True)
+            return
+        if not hasattr(self, "view"):
+            return
+        span = timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0
+        enabled = [box.isChecked() for box in self.ch_en]
+        mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        self.view.refresh_references(
+            self._compare_config(),
+            time_span=span,
+            volts_per_div=self._display_volts_per_div(enabled, mults),
+        )
+        self._publish_compare(self.view._compare_result)
+        self._refresh_status()
 
     def on_status(self, msg):
         self._status = msg
@@ -1154,8 +1320,94 @@ class OscilloscopeWindow(QMainWindow):
             act.blockSignals(True)
             act.setChecked(act.data() == self._math_mode)
             act.blockSignals(False)
+        if self._math_mode != "Off" and self._compare_preset != "Off":
+            self._set_compare_preset("Off", redisplay=False)
         if redisplay:
             self._redisplay()
+
+    def _compare_config(self):
+        absolute = bool(getattr(self, "tol_abs_cb", None) and self.tol_abs_cb.isChecked())
+        return {
+            "preset": self._compare_preset,
+            "source_a": self.compare_source_a.currentText() if hasattr(self, "compare_source_a") else "CH1",
+            "source_b": self.compare_source_b.currentText() if hasattr(self, "compare_source_b") else "Ref A",
+            "tolerance_v": float(self.tol_volts.value()) if absolute else 0.0,
+            "tolerance_pct": float(self.tol_percent.value()) if hasattr(self, "tol_percent") else 10.0,
+            "show_ref_a": self.show_ref_a.isChecked() if hasattr(self, "show_ref_a") else True,
+            "show_ref_b": self.show_ref_b.isChecked() if hasattr(self, "show_ref_b") else True,
+        }
+
+    def _set_compare_preset(self, name, redisplay=True):
+        """Select a time/voltage compare preset without restarting acquisition."""
+        if not isinstance(name, str):
+            name = str(getattr(name, "data", lambda: name)() or name)
+        if name not in COMPARE_PRESETS:
+            name = "Off"
+        if self._in_compare_set:
+            self._compare_preset = name
+            return
+        self._in_compare_set = True
+        try:
+            self._compare_preset = name
+            for combo_name in ("compare_preset", "compare_preset_tb"):
+                combo = getattr(self, combo_name, None)
+                if combo is None:
+                    continue
+                combo.blockSignals(True)
+                combo.setCurrentText(name)
+                combo.setToolTip(COMPARE_PRESET_TIPS.get(name, ""))
+                combo.blockSignals(False)
+            for preset, btn in getattr(self, "_preset_buttons", {}).items():
+                btn.blockSignals(True)
+                btn.setChecked(preset == name)
+                btn.blockSignals(False)
+            group = getattr(self, "_compare_group", None)
+            if group is not None:
+                for act in group.actions():
+                    act.blockSignals(True)
+                    act.setChecked(act.data() == name)
+                    act.blockSignals(False)
+            if name != "Off" and self._math_mode != "Off":
+                self._math_mode = "Off"
+                for act in self._math_group.actions():
+                    act.blockSignals(True)
+                    act.setChecked(act.data() == "Off")
+                    act.blockSignals(False)
+        finally:
+            self._in_compare_set = False
+        if redisplay:
+            self._redisplay()
+
+    def _set_compare_sources(self, source_a, source_b):
+        for combo, value in ((self.compare_source_a, source_a), (self.compare_source_b, source_b)):
+            combo.blockSignals(True)
+            if combo.findText(value) >= 0:
+                combo.setCurrentText(value)
+            combo.blockSignals(False)
+
+    def _on_ref_visible(self, slot, visible):
+        self.view.set_ref_visible(slot, bool(visible))
+        self._redisplay()
+
+    def _publish_compare(self, result):
+        if not hasattr(self, "compare_summary"):
+            return
+        if result is None:
+            if self._compare_preset == "Off":
+                self.compare_summary.setText("Comparison is off. Drop a waveform or pick an auto math preset.")
+            elif getattr(self.view, "_compare_error", ""):
+                self.compare_summary.setText("<p>" + str(self.view._compare_error) + "</p>")
+            else:
+                self.compare_summary.setText(format_compare_summary(None))
+            return
+        self.compare_summary.setText(format_compare_summary(result))
+        verdict = compare_verdict(result)
+        if verdict:
+            detail = (
+                f"match {verdict['duty']:.0f}% | Δt {format_delta_t(result['shift_s'])} | "
+                f"peak {format_voltage(result['aligned_peak_abs_v'])}"
+            )
+            self._paint_badge(verdict["verdict"], detail)
 
     def _on_decoder_action(self, act):
         proto, _, baud = str(act.data()).partition("|")
@@ -1206,6 +1458,7 @@ class OscilloscopeWindow(QMainWindow):
         self.lvl_spin.blockSignals(False)
         self.view.set_trigger_level(test.trigger.level)
         self._set_combo(self.mode_cb, test.trigger.mode)
+        self._set_compare_preset("Off", redisplay=False)
         self._set_math(test.math, redisplay=False)
         self._set_decoder(test.decoder, test.decoder_baud)
         self._set_metric_checks(test.measurements)
@@ -1357,13 +1610,16 @@ class OscilloscopeWindow(QMainWindow):
         self._sim_signal = "cal"
         self._last_traces = None
         self._last_rate = 0.0
+        self._set_compare_preset("Off", redisplay=False)
         self._set_math("Off", redisplay=False)
         self._set_decoder("Off", None)
         self.decoder_table.setRowCount(0)
-        for name in ("CH1", "CH2", "CH3", "CH4", "MATH", "REF"):
+        for name in ("CH1", "CH2", "CH3", "CH4", "MATH", "REF", "REFA", "REFB", "ERR"):
             self.view.curves[name].setData([], [])
         self.guide.setHtml("<p>New session. Select a test or press Run.</p>")
         self.ref_notes.setText("No reference loaded.")
+        if hasattr(self, "compare_summary"):
+            self.compare_summary.setText("Comparison is off.")
         self._paint_badge("—", "No reference")
         self._readout = "Ready"
         self._bus = "Decoder off"
@@ -1379,61 +1635,30 @@ class OscilloscopeWindow(QMainWindow):
     def _open_capture(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Capture", self._capture_start(),
-            "Captures (*.npz *.csv);;NumPy (*.npz);;CSV (*.csv)",
+            "Captures (*.npz *.csv *.json);;NumPy (*.npz);;CSV (*.csv);;JSON (*.json)",
         )
         if path:
             self._load_capture(path)
 
     def _load_capture(self, path):
         self.stop_acq()
-        if path.lower().endswith(".csv"):
-            traces, rate = self._read_csv(path)
-            if not traces:
-                self._status = "Could not read CSV"
-                self._refresh_status()
-                return
-            self.on_frame(traces, rate)
+        loaded = load_waveform_file(path)
+        if loaded is None:
+            self._status = "Could not read capture"
+            self._refresh_status()
+            return
+        # BNC captures become the on-screen waveform. Display-unit references
+        # (known-good t/y files and plain CSVs) stay overlays.
+        names = [name for name in ("CH1", "CH2", "CH3", "CH4") if name in loaded.channels]
+        if loaded.units == "bnc" and names:
+            if self.apply_settings_cb.isChecked():
+                self.apply_file_settings(loaded.scope_settings())
+            traces = {name: np.asarray(loaded.channels[name], dtype=np.float64) for name in names}
+            self.on_frame(traces, loaded.sample_rate or 1_000_000.0)
             self._status = f"Opened {os.path.basename(path)}"
             self._refresh_status()
             return
-        data = np.load(path, allow_pickle=False)
-        if any(name in data.files for name in ("CH1", "CH2", "CH3", "CH4")):
-            traces = {name: np.asarray(data[name], dtype=np.float64) for name in ("CH1", "CH2", "CH3", "CH4") if name in data.files}
-            rate = float(np.asarray(data["sample_rate"]).reshape(-1)[0]) if "sample_rate" in data.files else 1_000_000.0
-            if "timebase" in data.files:
-                label = str(np.asarray(data["timebase"]).reshape(-1)[0])
-                self._set_timebase(label)
-            self.on_frame(traces, rate)
-            self._status = f"Opened {os.path.basename(path)}"
-            self._refresh_status()
-            return
-        if "t" in data.files and "y" in data.files:
-            self._apply_reference_file(path, auto_setup=True)
-
-    def _read_csv(self, path):
-        with open(path, newline="", encoding="utf-8") as handle:
-            rows = [row for row in csv.reader(handle) if row and not row[0].startswith("#")]
-        if len(rows) < 2:
-            return {}, 0.0
-        header = [cell.strip() for cell in rows[0]]
-        index = {name: header.index(name) for name in header}
-        needed = [name for name in ("CH1", "CH2", "CH3", "CH4") if name in index]
-        if not needed or "time_s" not in index:
-            return {}, 0.0
-        cols = {name: [] for name in needed}
-        times = []
-        for row in rows[1:]:
-            if len(row) < len(header):
-                continue
-            times.append(float(row[index["time_s"]]))
-            for name in needed:
-                cols[name].append(float(row[index[name]]))
-        if len(times) < 2:
-            return {}, 0.0
-        dt = float(np.median(np.diff(times)))
-        rate = 1.0 / dt if dt > 0 else 1.0
-        traces = {name: np.asarray(values, dtype=np.float64) for name, values in cols.items()}
-        return traces, rate
+        self._load_dropped_waveforms([path])
 
     def _save_capture(self):
         if not self._last_traces:
@@ -1442,35 +1667,57 @@ class OscilloscopeWindow(QMainWindow):
             return
         path, selected = QFileDialog.getSaveFileName(
             self, "Save Capture", os.path.join(self._capture_start(), f"capture_{int(time.time())}.npz"),
-            "NumPy (*.npz);;CSV (*.csv)",
+            "NumPy (*.npz);;CSV (*.csv);;JSON (*.json)",
         )
         if not path:
             return
-        wants_csv = path.lower().endswith(".csv") or "CSV" in selected
-        if wants_csv:
-            if not path.lower().endswith(".csv"):
+        selected_l = selected.lower()
+        path_l = path.lower()
+        if path_l.endswith(".csv") or ("csv" in selected_l and not path_l.endswith((".npz", ".json"))):
+            if not path_l.endswith(".csv"):
                 path += ".csv"
-            self._write_csv(path)
+            write_waveform_csv(path, self._last_traces, self._last_rate, self._capture_settings())
+        elif path_l.endswith(".json") or "json" in selected_l:
+            if not path_l.endswith(".json"):
+                path += ".json"
+            write_waveform_json(path, self._last_traces, self._last_rate, self._capture_settings())
         else:
-            if not path.lower().endswith(".npz"):
+            if not path_l.endswith(".npz"):
                 path += ".npz"
-            payload = {name: np.asarray(arr, dtype=np.float32) for name, arr in self._last_traces.items()}
-            payload["sample_rate"] = np.float64(self._last_rate)
-            payload["timebase"] = self.tb_cb.currentText()
-            payload["title"] = self._active_test.title if self._active_test else "capture"
-            np.savez_compressed(path, **payload)
+            write_waveform_npz(path, self._last_traces, self._last_rate, self._capture_settings())
         self._status = f"Saved {os.path.basename(path)}"
         self._refresh_status()
 
-    def _write_csv(self, path):
-        names = [name for name in ("CH1", "CH2", "CH3", "CH4") if name in self._last_traces]
-        n = min(len(self._last_traces[name]) for name in names)
-        dt = 1.0 / self._last_rate if self._last_rate else 0.0
-        with open(path, "w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["time_s", *names])
-            for i in range(n):
-                writer.writerow([f"{i * dt:.9g}", *[f"{float(self._last_traces[name][i]):.6g}" for name in names]])
+    def _capture_settings(self):
+        """Scope setup written into a capture so a later drop can restore it."""
+        slope = ["r", "f", "e"][min(2, max(0, self.edge_cb.currentIndex()))]
+        channels = []
+        for index in range(4):
+            probe = self.ch_probe[index].currentText()
+            channels.append({
+                "name": f"CH{index + 1}",
+                "enabled": self.ch_en[index].isChecked(),
+                "vdiv": self.ch_vdiv[index].currentText(),
+                "coupling": self.ch_coup[index].currentText(),
+                "probe": probe,
+                "label": self.ch_label[index].text().strip(),
+                "probe_factor": float(PROBE_SCALES.get(probe, 1.0)),
+            })
+        return {
+            "sample_rate": float(self._last_rate or 0.0),
+            "timebase": self.tb_cb.currentText(),
+            "trigger_mode": self.mode_cb.currentText(),
+            "trigger_source": self.src_cb.currentText(),
+            "trigger_level": float(self.lvl_spin.value()),
+            "trigger_slope": slope,
+            "title": self._active_test.title if self._active_test else "capture",
+            "notes": self.session_notes.get("notes", ""),
+            "customer": self.session_notes.get("customer", ""),
+            "vehicle": self.session_notes.get("vehicle", ""),
+            "vin": self.session_notes.get("vin", ""),
+            "units": "bnc",
+            "channels": channels,
+        }
 
     def _save_screenshot(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -1600,21 +1847,26 @@ class OscilloscopeWindow(QMainWindow):
             "customer": self.session_notes.get("customer", ""),
             "vehicle": self.session_notes.get("vehicle", ""),
             "vin": self.session_notes.get("vin", ""),
+            "units": "display",
+            "settings_json": dump_settings(self._capture_settings()),
         }
         ok = self.view.save_reference_npz(path, meta=meta)
         self._status = f"Reference saved: {os.path.basename(path)}" if ok else "No CH1 data to save"
         self._refresh_status()
 
     def _load_ref_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load Known-Good Reference", self._ref_dir(), "Waveform Reference (*.npz)",
+        paths, _selected = QFileDialog.getOpenFileNames(
+            self, "Load Reference Waveforms", self._ref_dir(),
+            "Waveforms (*.npz *.csv *.json);;NumPy (*.npz);;CSV (*.csv);;JSON (*.json)",
         )
-        if path:
-            self._apply_reference_file(path, auto_setup=True)
+        if paths:
+            self._load_dropped_waveforms(paths)
 
     def _clear_reference(self):
         self.view.clear_reference()
         self.ref_notes.setText("Reference cleared.")
+        if hasattr(self, "compare_summary"):
+            self.compare_summary.setText(format_compare_summary(None))
         self._paint_badge("—", "No reference")
         self._redisplay()
 
@@ -1623,21 +1875,166 @@ class OscilloscopeWindow(QMainWindow):
         os.makedirs(path, exist_ok=True)
         return path
 
+    def _waveform_paths(self, mime):
+        if mime is None or not mime.hasUrls():
+            return []
+        found = []
+        for url in mime.urls():
+            path = url.toLocalFile()
+            if path and is_waveform_path(path):
+                found.append(path)
+        return found
+
+    def _drop_target_is_scope(self, obj):
+        widget = obj if hasattr(obj, "window") else None
+        if widget is None or widget.window() is not self:
+            return False
+        parent = widget
+        while parent is not None and parent is not self:
+            if isinstance(parent, QDialog):
+                return False
+            parent = parent.parentWidget()
+        return True
+
+    def eventFilter(self, obj, event):
+        etype = event.type()
+        if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop) and self._drop_target_is_scope(obj):
+            paths = self._waveform_paths(event.mimeData())
+            if paths:
+                event.acceptProposedAction()
+                if etype == QEvent.Type.Drop:
+                    self._load_dropped_waveforms(paths)
+                return True
+        return super().eventFilter(obj, event)
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            for url in event.mimeData().urls():
-                if url.toLocalFile().lower().endswith(".npz"):
-                    event.acceptProposedAction()
-                    return
+        if self._waveform_paths(event.mimeData()):
+            event.acceptProposedAction()
+            return
         event.ignore()
 
     def dropEvent(self, event):
-        for url in event.mimeData().urls():
-            path = url.toLocalFile()
-            if path.lower().endswith(".npz") and os.path.isfile(path):
-                self._apply_reference_file(path, auto_setup=True)
-                event.acceptProposedAction()
+        paths = [path for path in self._waveform_paths(event.mimeData()) if os.path.isfile(path)]
+        if not paths:
+            event.ignore()
+            return
+        self._load_dropped_waveforms(paths)
+        event.acceptProposedAction()
+
+    def _show_reference_panel(self):
+        dock = self._docks.get("Reference / Auto-Verify")
+        if dock is None:
+            return
+        dock.setVisible(True)
+        dock.raise_()
+
+    def apply_file_settings(self, settings):
+        """Push file settings onto the controls.
+
+        This does not stop the scope and does not wait. ``push_settings`` only
+        updates the worker dictionaries. A running Live USB stream restarts
+        itself after its existing debounce once the new command is stable.
+        """
+        if not settings:
+            return
+        timebase = settings.get("timebase")
+        if timebase and self.tb_cb.findText(str(timebase)) >= 0:
+            self._set_timebase(str(timebase))
+        mode = settings.get("trigger_mode")
+        if mode and self.mode_cb.findText(str(mode)) >= 0:
+            self.mode_cb.blockSignals(True)
+            self.mode_cb.setCurrentText(str(mode))
+            self.mode_cb.blockSignals(False)
+        source = settings.get("trigger_source")
+        if source and self.src_cb.findText(str(source)) >= 0:
+            self._set_combo(self.src_cb, str(source))
+        slope = str(settings.get("trigger_slope") or "")
+        if slope in ("r", "f", "e"):
+            self.edge_cb.blockSignals(True)
+            self.edge_cb.setCurrentIndex({"r": 0, "f": 1, "e": 2}[slope])
+            self.edge_cb.blockSignals(False)
+        if settings.get("trigger_level") not in (None, ""):
+            try:
+                level = float(settings["trigger_level"])
+            except (TypeError, ValueError):
+                level = None
+            if level is not None:
+                self.lvl_spin.blockSignals(True)
+                self.lvl_spin.setValue(level)
+                self.lvl_spin.blockSignals(False)
+                self.view.set_trigger_level(level)
+        for ch in settings.get("channels") or []:
+            name = str(ch.get("name") or "")
+            if name not in ("CH1", "CH2", "CH3", "CH4"):
+                continue
+            index = int(name[2]) - 1
+            if ch.get("vdiv") and self.ch_vdiv[index].findText(str(ch["vdiv"])) >= 0:
+                self._set_combo(self.ch_vdiv[index], str(ch["vdiv"]))
+            if ch.get("coupling") and self.ch_coup[index].findText(str(ch["coupling"])) >= 0:
+                self._set_combo(self.ch_coup[index], str(ch["coupling"]))
+            if ch.get("probe") and self.ch_probe[index].findText(str(ch["probe"])) >= 0:
+                self._set_combo(self.ch_probe[index], str(ch["probe"]))
+            if "label" in ch:
+                self.ch_label[index].setText(str(ch.get("label") or ""))
+            if "enabled" in ch:
+                self._set_channel_enabled(index, bool(ch.get("enabled")), notify=False)
+        self.push_settings()
+
+    def _install_loaded_reference(self, slot, loaded):
+        factor = PROBE_SCALES.get(self.ch_probe[0].currentText(), 1.0)
+        y = loaded.display_y(fallback_factor=factor)
+        meta = {
+            "title": loaded.title,
+            "notes": loaded.notes,
+            "timebase": str((loaded.settings or {}).get("timebase") or ""),
+            "inferred": "1" if loaded.inferred else "0",
+        }
+        self.view.store_reference(slot, loaded.t, y, meta, draw=True)
+        box = self.show_ref_a if slot == "A" else self.show_ref_b
+        box.blockSignals(True)
+        box.setChecked(True)
+        box.blockSignals(False)
+        self.view.set_ref_visible(slot, True)
+
+    def _load_dropped_waveforms(self, paths):
+        paths = [path for path in paths if path and os.path.isfile(path) and is_waveform_path(path)]
+        if not paths:
+            self._status = "No waveform in that drop"
+            self._refresh_status()
+            return
+        extra = ""
+        if len(paths) > 2:
+            extra = f" (first 2 of {len(paths)})"
+            paths = paths[:2]
+        loaded = []
+        for path in paths:
+            item = load_waveform_file(path)
+            if item is None:
+                self._status = f"Could not read {os.path.basename(path)}"
+                self._refresh_status()
                 return
+            loaded.append(item)
+        if self.apply_settings_cb.isChecked():
+            self.apply_file_settings(loaded[0].scope_settings())
+        self._install_loaded_reference("A", loaded[0])
+        if len(loaded) == 2:
+            self._install_loaded_reference("B", loaded[1])
+            self._set_compare_sources("Ref A", "Ref B")
+        else:
+            self.view.clear_reference_slot("B")
+            self._set_compare_sources("CH1", "Ref A")
+        self._set_compare_preset("Aligned Voltage Error", redisplay=False)
+        self._show_reference_panel()
+        if len(loaded) == 2:
+            note = f"{loaded[0].title}  vs  {loaded[1].title}"
+        else:
+            note = loaded[0].title
+        if loaded[0].inferred:
+            note += "\nTimebase and scale were inferred from the waveform."
+        self.ref_notes.setText(note + extra)
+        self._status = f"Loaded {len(loaded)} waveform{'s' if len(loaded) != 1 else ''}{extra}"
+        self._refresh_status()
+        self._redisplay()
 
     def _apply_reference_file(self, path, auto_setup=True):
         meta = self.view.load_reference_npz(path)
@@ -1645,6 +2042,9 @@ class OscilloscopeWindow(QMainWindow):
             self._status = "Invalid reference file"
             self._refresh_status()
             return None
+        if self.view._ref_data:
+            ref_t, ref_y = self.view._ref_data
+            self.view.store_reference("A", ref_t, ref_y, meta, draw=False)
         if auto_setup:
             tb = meta.get("timebase")
             if not tb or self.tb_cb.findText(str(tb)) < 0:
@@ -1788,6 +2188,9 @@ class OscilloscopeWindow(QMainWindow):
             self.badge_detail.setText(detail)
 
     def closeEvent(self, event):
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         self._save_layout()
         self.stop_acq()
         self._wait_workers(1500)
