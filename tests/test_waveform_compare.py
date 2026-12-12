@@ -228,6 +228,51 @@ class CompareMathTests(unittest.TestCase):
     def test_short_inputs_return_none(self):
         self.assertIsNone(compare_pair([0, 1], [0, 1], [0, 1], [0, 1]))
 
+    def test_periodic_square_aligns_to_nearest_cycle(self):
+        """A small phase offset must not lock onto another cycle.
+
+        A longer record makes a peak one period away slightly taller than the
+        true lag. That shift slices the overlap on an edge and reports a
+        full-scale error at t = 0, and the raw edge window then misses most
+        edges.
+        """
+        cases = (
+            dict(rate=50_000.0, dur=0.05, freq=1006.7, delay=50e-6),
+            dict(rate=50_000.0, dur=0.04, freq=1000.0, delay=-80e-6),
+            dict(rate=100_000.0, dur=0.01, freq=1000.0, delay=350e-6),
+            dict(rate=100_000.0, dur=0.02, freq=1000.0, delay=80e-6),
+        )
+        high = 2.27
+        for case in cases:
+            rate = case["rate"]
+            freq = case["freq"]
+            delay = case["delay"]
+            t = np.arange(0.0, case["dur"], 1.0 / rate)
+            phase_a = np.mod((t - delay) * freq, 1.0)
+            phase_b = np.mod(t * freq, 1.0)
+            a = np.where(phase_a < 0.5, high, 0.0)
+            b = np.where(phase_b < 0.5, high, 0.0)
+            result = compare_pair(t, a, t, b, preset="Aligned Voltage Error")
+            self.assertIsNotNone(result, case)
+            self.assertLessEqual(abs(result["shift_s"]), (0.5 / freq) + 1e-9, case)
+            self.assertAlmostEqual(
+                result["shift_s"], delay, delta=(3.0 / rate) + 1e-9, msg=str(case),
+            )
+            self.assertLess(result["aligned_peak_abs_v"], 0.15 * high, case)
+            self.assertGreater(result["match_pct"], 97.0, case)
+            shown_t = np.asarray(result["t"], dtype=np.float64)
+            shown = np.abs(np.asarray(result["display"], dtype=np.float64))
+            self.assertEqual(len(shown_t), len(shown), case)
+            at_boundary = (shown_t <= shown_t[0] + 2e-4) | (shown_t >= shown_t[-1] - 2e-4)
+            self.assertGreater(int(np.count_nonzero(at_boundary)), 0, case)
+            self.assertLess(float(np.max(shown[at_boundary])), 0.15 * high, case)
+            self.assertGreaterEqual(result["edge_count"], 8, case)
+            self.assertLessEqual(
+                result["unmatched_edges"],
+                max(4, result["edge_count"] // 5),
+                case,
+            )
+
 
 class ScopeDropTests(unittest.TestCase):
     @classmethod
@@ -366,6 +411,87 @@ class ScopeDropTests(unittest.TestCase):
         self.assertIsNone(win.view._refs.get("A"))
         _xa, ya = win.view.curves["REFA"].getData()
         self.assertTrue(ya is None or len(ya) == 0)
+
+    def _y_span(self, win):
+        _xr, yr = win.view.viewRange()
+        return float(yr[0]), float(yr[1]), float(yr[1] - yr[0])
+
+    def _assert_vertical_fit(self, win):
+        y0, y1, span = self._y_span(win)
+        self.assertEqual(win.screen_vdiv_cb.currentText(), "Auto")
+        self.assertIsNone(win._screen_vdiv)
+        self.assertGreater(y0, -15.0)
+        self.assertLess(y1, 15.0)
+        self.assertLess(span, 16.0)
+        pieces = []
+        for key in ("CH1", "REFA", "MATH"):
+            _x, y = win.view.curves[key].getData()
+            if y is None or len(y) == 0:
+                continue
+            finite = np.asarray(y, dtype=np.float64)
+            finite = finite[np.isfinite(finite)]
+            if len(finite) == 0:
+                continue
+            self.assertGreaterEqual(float(np.min(finite)), y0 - 1e-3, key)
+            self.assertLessEqual(float(np.max(finite)), y1 + 1e-3, key)
+            pieces.append(finite)
+        self.assertGreaterEqual(len(pieces), 1)
+        joined = np.concatenate(pieces)
+        pp = float(np.max(joined) - np.min(joined))
+        self.assertGreater(pp, 1.5)
+        self.assertGreater(pp / span, 0.45)
+        self.assertLessEqual(pp / span, 0.82)
+
+    def test_drop_fits_low_voltage_square_on_auto_scale(self):
+        """A ~2.3 V square dropped onto the default ±40 V Auto grid must fill the plot."""
+        win, folder = self._window()
+        traces, rate = win.sim_worker._generate_frame()
+        win.on_frame(traces, rate)
+        self._app.processEvents()
+        y0, y1, span = self._y_span(win)
+        self.assertEqual(win.screen_vdiv_cb.currentText(), "Auto")
+        self.assertAlmostEqual(span, 80.0, delta=1.0)
+        self.assertLess(y0, -30.0)
+        self.assertGreater(y1, 30.0)
+
+        # Metadata keeps the wide 1 V/div × 10X front end. The plot still has to fit.
+        path = os.path.join(folder, "square.npz")
+        t = np.arange(int(0.02 * rate)) / rate
+        bnc = np.where(np.mod(t * 1000.0, 1.0) < 0.5, 0.227, 0.0)
+        settings = _settings()
+        settings["sample_rate"] = float(rate)
+        settings["timebase"] = "1 ms/div"
+        settings["units"] = "bnc"
+        settings["channels"] = [{
+            "name": "CH1", "enabled": True, "vdiv": "1V", "coupling": "DC",
+            "probe": "x10 (10:1)", "label": "sq", "probe_factor": 10.0,
+        }]
+        self.assertTrue(write_waveform_npz(path, {"CH1": bnc}, rate, settings))
+        win.dropEvent(self._make_drop([path]))
+        self._app.processEvents()
+        self.assertEqual(win.ch_vdiv[0].currentText(), "1V")
+        self.assertEqual(win.ch_probe[0].currentText(), "x10 (10:1)")
+        _x, ref_y = win.view.curves["REFA"].getData()
+        self.assertGreater(float(np.max(ref_y) - np.min(ref_y)), 2.0)
+        self._assert_vertical_fit(win)
+
+        # Plain CSV has no V/div. Inference must not leave the default ±40 V grid.
+        win2, folder2 = self._window()
+        traces, rate = win2.sim_worker._generate_frame()
+        win2.on_frame(traces, rate)
+        self._app.processEvents()
+        _y0, _y1, wide = self._y_span(win2)
+        self.assertAlmostEqual(wide, 80.0, delta=1.0)
+        csv_path = os.path.join(folder2, "plain.csv")
+        tt = np.arange(0.0, 0.02, 1.0 / 100_000.0)
+        volts = np.where(np.mod(tt * 1000.0, 1.0) < 0.5, 2.30, 0.0)
+        with open(csv_path, "w", encoding="utf-8") as handle:
+            for ts, value in zip(tt, volts):
+                handle.write(f"{ts:.9g},{value:.6g}\n")
+        win2.dropEvent(self._make_drop([csv_path]))
+        self._app.processEvents()
+        self.assertNotEqual(win2.ch_probe[0].currentText(), "x10 (10:1)")
+        self._assert_vertical_fit(win2)
 
     def test_known_good_npz_drop_infers_scale(self):
         win, _folder = self._window()
