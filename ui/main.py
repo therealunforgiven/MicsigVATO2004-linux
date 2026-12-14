@@ -1536,7 +1536,7 @@ class OscilloscopeWindow(QMainWindow):
 
     def _on_trigger_dragged(self, val):
         self.lvl_spin.blockSignals(True)
-        self.lvl_spin.setValue(round(val, 2))
+        self.lvl_spin.setValue(round(val, 3))
         self.lvl_spin.blockSignals(False)
         self.push_settings()
 
