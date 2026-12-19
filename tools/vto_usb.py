@@ -75,6 +75,7 @@ def capture_frames(bitstream_path, steps_path, nframes, progress=log,
     """
     import usb.core
     import usb.util
+    from usb_support import get_libusb_backend
 
     steps = load_steps(steps_path)
     validate_steps(steps)
@@ -83,7 +84,11 @@ def capture_frames(bitstream_path, steps_path, nframes, progress=log,
     progress("bitstream ok, sha256(wire) =",
              hashlib.sha256(fpga_wire).hexdigest()[:16])
 
-    dev = usb.core.find(idVendor=VID, idProduct=PID)
+    find_kwargs = {"idVendor": VID, "idProduct": PID}
+    backend = get_libusb_backend()
+    if backend is not None:
+        find_kwargs["backend"] = backend
+    dev = usb.core.find(**find_kwargs)
     if dev is None:
         raise RuntimeError("scope 04b4:1004 not found")
     progress("scope at bus %s addr %s" % (dev.bus, dev.address))

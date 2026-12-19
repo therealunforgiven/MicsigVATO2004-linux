@@ -22,30 +22,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up MSYS2 (MINGW64)
+      - name: Set up MSYS2 (UCRT64)
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            base-devel
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-pkg-config
-            mingw-w64-x86_64-autotools
-            mingw-w64-x86_64-glib2
-            mingw-w64-x86_64-glibmm
-            mingw-w64-x86_64-libusb
-            mingw-w64-x86_64-libzip
-            mingw-w64-x86_64-libftdi
-            mingw-w64-x86_64-libserialport
-            mingw-w64-x86_64-python
-            mingw-w64-x86_64-python-pip
-            mingw-w64-x86_64-python-numpy
-            mingw-w64-x86_64-python-pyqt6
-            mingw-w64-x86_64-python-pyqtgraph
-            mingw-w64-x86_64-python-pyserial
             zip
+            base-devel
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-autotools
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-libzip
+            mingw-w64-ucrt-x86_64-libserialport
+            mingw-w64-ucrt-x86_64-python
+
+      - name: Set up Python for the Windows UI package
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Build libsigrok + micsig-vto2004 driver
         run: |
@@ -63,7 +61,7 @@ jobs:
             git -C "$SRC" checkout --detach "$PIN"
           fi
 
-          python3 "$REPO_DIR/scripts/integrate_driver.py" "$SRC" "$REPO_DIR"
+          python "$REPO_DIR/scripts/integrate_driver.py" "$SRC" "$REPO_DIR"
 
           cd "$SRC"
           ./autogen.sh
@@ -99,60 +97,55 @@ jobs:
           echo "---- Verify micsig-vto2004 driver registration ----"
           PATH="$PREFIX_DIR/bin:$PATH" "$PREFIX_DIR/bin/sigrok-cli.exe" --list-supported | grep -i micsig
 
-      - name: Bundle Runtime DLLs, UI, and Windows Launcher
+      - name: Bundle native DLLs, UI, and Windows launcher
+        run: bash scripts/package-windows.sh
+
+      - name: Bundle portable Python runtime
+        shell: pwsh
         run: |
-          set -euo pipefail
-          REPO_DIR="$(pwd)"
-          PKG_DIR="$REPO_DIR/dist/CarComputerScope-win64"
-          PREFIX_BIN="$PKG_DIR/prefix/bin"
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade pip
+          python -m pip install pyqt6 pyqtgraph numpy pyserial pyusb
+          $src = python -c "import sys; print(sys.prefix)"
+          $dst = "dist/CarComputerScope-win64/python"
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          Copy-Item -Recurse -Force $src $dst
+          Write-Host "Bundled Python from $src"
 
-          ldd "$PREFIX_BIN/sigrok-cli.exe" "$PREFIX_BIN/"*.dll 2>/dev/null \
+      - name: Smoke-test the Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "dist/CarComputerScope-win64"
+          $py = Join-Path $pkg "python/python.exe"
+          $cli = Join-Path $pkg "prefix/bin/sigrok-cli.exe"
+          foreach ($path in @(
+              $py, $cli,
+              (Join-Path $pkg "Launch_CarComputerScope.bat"),
+              (Join-Path $pkg "WINDOWS_QUICKSTART.txt"),
+              (Join-Path $pkg "ui/main.py"),
+              (Join-Path $pkg "ui/hantek1008c/usb_link.py"),
+              (Join-Path $pkg "tools/usb_support.py"),
+              (Join-Path $pkg "prefix/bin/libusb-1.0.dll")
+            )) {
+            if (-not (Test-Path $path)) { throw "Missing package file: $path" }
+          }
+          $env:PATH = "$(Resolve-Path (Join-Path $pkg 'prefix/bin'));$env:PATH"
+          $env:SIGROK_FIRMWARE_DIR = (Resolve-Path (Join-Path $pkg "firmware")).Path
+          $supported = & $cli --list-supported | Out-String
+          if ($supported -notmatch "micsig") { throw "micsig-vto2004 driver was not registered:`n$supported" }
+          & $py -c "import PyQt6.QtWidgets, pyqtgraph, numpy, serial, usb.core; print('python deps ok')"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          & $py -c "from PyQt6.QtWidgets import QApplication; app = QApplication([]); print('qt ok')"
+          & $py -c "import sys; sys.path.insert(0, r'dist/CarComputerScope-win64/ui'); sys.path.insert(0, r'dist/CarComputerScope-win64/tools'); import main; import hantek1008c.usb_link; import usb_support; print('ui import ok')"
 
-            | awk '/\/mingw64\/bin\// {print $3}' | sort -u \
-            | xargs -r -I{} cp -u "{}" "$PREFIX_BIN/"
-
-          cp -r "$REPO_DIR/ui" "$PKG_DIR/"
-          cp -r "$REPO_DIR/tools" "$PKG_DIR/"
-          cp -r "$REPO_DIR/references" "$PKG_DIR/"
-          cp -r "$REPO_DIR/tests_catalog" "$PKG_DIR/"
-          cp "$REPO_DIR/README.md" "$PKG_DIR/"
-          mkdir -p "$PKG_DIR/firmware"
-
-          cat << 'BAT' > "$PKG_DIR/Launch_CarComputerScope.bat"
-          @echo off
-          setlocal
-          set "ROOT=%~dp0"
-          set "PATH=%ROOT%prefix\bin;%PATH%"
-          set "SIGROK_FIRMWARE_DIR=%ROOT%firmware"
-          echo Starting Car & Computer Electric Diagnostic Oscilloscope...
-          python "%ROOT%ui\main.py"
-          if errorlevel 1 pause
-          BAT
-
-          cat << 'TXT' > "$PKG_DIR/WINDOWS_QUICKSTART.txt"
-          Car & Computer Electric - Diagnostic Oscilloscope (Windows x64)
-          ===============================================================
-
-          1. USB Driver (One-Time Setup):
-             - Plug in your Micsig VTO2004 / VATO2004 via USB.
-             - Download and run Zadig (https://zadig.akeo.ie/).
-             - Click Options -> List All Devices, select "Micsig VTO2004" (VID 04B4, PID 1004).
-             - Select "WinUSB" as the target driver and click "Replace Driver".
-
-          2. FPGA Bitstream:
-             - Extract fpga_top.bin from your Micsig APK using:
-               python tools\extract_fpga.py your-app.apk -o firmware
-             - Place "micsig-vto2004-fpga-top.bin" inside the "firmware\" folder.
-
-          3. Python Dependencies (if using system Python instead of MSYS2):
-             - pip install pyqt6 pyqtgraph numpy pyserial
-
-          4. Launch:
-             - Double-click "Launch_CarComputerScope.bat".
-          TXT
-
-          cd "$REPO_DIR/dist"
-          zip -r "$REPO_DIR/CarComputerScope-win64.zip" CarComputerScope-win64
+      - name: Zip Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path CarComputerScope-win64.zip) { Remove-Item -Force CarComputerScope-win64.zip }
+          Compress-Archive -Path dist/CarComputerScope-win64 -DestinationPath CarComputerScope-win64.zip
+          Get-Item CarComputerScope-win64.zip | Format-List Name, Length
 
       - name: Upload Windows Build Artifact
         uses: actions/upload-artifact@v4

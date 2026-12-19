@@ -1,4 +1,7 @@
-import glob, struct, numpy as np
+import glob
+import os
+import struct
+import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 try:
     import serial
@@ -32,6 +35,26 @@ class STM32Worker(QThread):
 
     def _find_port(self):
         if self.port: return self.port
+        if os.name == "nt":
+            if serial is None:
+                return None
+            try:
+                from serial.tools import list_ports
+            except ImportError:
+                return None
+            ports = list(list_ports.comports())
+            preferred = []
+            others = []
+            for info in ports:
+                text = " ".join(
+                    str(part) for part in (info.device, info.description, info.hwid) if part
+                ).lower()
+                if "acm" in text or "usb" in text or "cdc" in text or "stm" in text:
+                    preferred.append(info.device)
+                else:
+                    others.append(info.device)
+            ordered = preferred or others
+            return ordered[0] if ordered else None
         cands = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
         return cands[0] if cands else None
 
@@ -62,7 +85,12 @@ class STM32Worker(QThread):
     def _run_connected(self):
         port = self._find_port()
         while self.running and (serial is None or not port):
-            self.status_changed.emit("STM32: Waiting for /dev/ttyACM* (install python3-serial)")
+            waiting = (
+                "STM32: Waiting for a USB CDC COM port (install pyserial)"
+                if os.name == "nt"
+                else "STM32: Waiting for /dev/ttyACM* (install python3-serial)"
+            )
+            self.status_changed.emit(waiting)
             self.msleep(400); port = self._find_port()
         if not self.running:
             self.status_changed.emit("Stopped"); return

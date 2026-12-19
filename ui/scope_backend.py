@@ -87,6 +87,9 @@ class ScopeWorker(QThread):
         bundled_cli = os.path.join(bin_dir, cli_name)
         self._sigrok_bin = bundled_cli if os.path.isfile(bundled_cli) else cli_name
         self._cli_bin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vto_stream.py")
+        firmware_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "firmware"))
+        if os.name == "nt" and os.path.isdir(firmware_dir):
+            self._env.setdefault("SIGROK_FIRMWARE_DIR", firmware_dir)
 
     def update_settings(self, s):
         with self._settings_lock:
@@ -274,12 +277,17 @@ class ScopeWorker(QThread):
             left -= step
 
     def _open_capture(self, args):
+        popen_kwargs = {
+            "env": self._env,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
             self._spawn_argv(list(args)),
-            env=self._env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            **popen_kwargs,
         )
         with self._lock:
             if not self.running:
