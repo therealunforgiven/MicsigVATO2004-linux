@@ -273,7 +273,7 @@ class StopCaptureTests(unittest.TestCase):
         self.assertFalse(win.usb_worker.isRunning())
         self.assertTrue(win.sim_worker.isRunning())
         self.assertIs(win.active_worker(), win.sim_worker)
-        win.stop_acq()
+        win._shutdown_workers()
         self.assertTrue(win.sim_worker.wait(2000))
 
 
@@ -468,6 +468,73 @@ class LiveStreamBehaviorTests(unittest.TestCase):
         self.assertIsNone(worker._proc.poll())
         self.assertEqual(frames[0][0]["CH1"].tolist(), [1.0, 2.0])
         self.assertEqual(frames[0][1], 1000.0)
+        worker.stop()
+        self._wait_thread(worker)
+
+    def test_pause_resume_keeps_the_same_child_and_drops_stale_frames(self):
+        payload = encode_vto_frame([("CH1", np.array([0.5, -0.5], dtype="<f4"))], 1000)
+        log = tempfile.NamedTemporaryFile(prefix="sigrok-pause-", delete=False)
+        log.close()
+        self.addCleanup(lambda: os.path.exists(log.name) and os.remove(log.name))
+        script = self._script(
+            """
+            import os, sys, time
+            with open(os.environ["FAKE_CLI_LOG"], "a", encoding="utf-8") as fh:
+                fh.write("start\\n")
+                fh.flush()
+            payload = %r
+            state = {"paused": False, "quit": False}
+            import threading
+            def watch():
+                for raw in sys.stdin:
+                    cmd = raw.strip()
+                    if cmd == "pause":
+                        state["paused"] = True
+                    elif cmd == "resume":
+                        state["paused"] = False
+                    elif cmd == "quit":
+                        state["quit"] = True
+                        break
+            threading.Thread(target=watch, daemon=True).start()
+            while not state["quit"]:
+                if not state["paused"]:
+                    sys.stdout.buffer.write(payload)
+                    sys.stdout.buffer.flush()
+                time.sleep(0.03)
+            """
+            % payload
+        )
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        worker._env["FAKE_CLI_LOG"] = log.name
+        worker.update_settings({"device_mode": "Off", "timebase": "1ms"})
+        frames = []
+        _connect(worker.frame_ready, lambda traces, rate: frames.append(traces))
+        worker.running = True
+        worker.start()
+        self.addCleanup(lambda: worker.isRunning() and (worker.stop(), worker.wait(2000)))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not frames:
+            time.sleep(0.02)
+        self.assertTrue(frames)
+        worker.pause()
+        time.sleep(0.15)
+        paused_count = len(frames)
+        time.sleep(0.15)
+        self.assertEqual(len(frames), paused_count, "frames leaked after pause")
+        self.assertTrue(worker.isRunning())
+        self.assertIsNotNone(worker._proc)
+        self.assertIsNone(worker._proc.poll())
+        t0 = time.monotonic()
+        worker.resume()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and len(frames) <= paused_count:
+            time.sleep(0.01)
+        self.assertGreater(len(frames), paused_count)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        with open(log.name, encoding="utf-8") as fh:
+            starts = [line for line in fh if line.strip()]
+        self.assertEqual(starts, ["start\n"])
         worker.stop()
         self._wait_thread(worker)
 

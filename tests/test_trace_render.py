@@ -315,8 +315,40 @@ class TraceRenderWindowTests(unittest.TestCase):
         self.assertIsNotNone(win.view._last_ch1[0])
         win.stop_btn.click()
         self.assertTrue(win._status.startswith("Stopping"), win._status)
+        self.assertFalse(win.sim_worker.running)
+        # Immediate Run must resume without waiting for a thread teardown.
+        win.view._last_ch1 = (None, None)
+        t0 = time.perf_counter()
+        win.run_btn.click()
+        deadline = time.perf_counter() + 1.0
+        while time.perf_counter() < deadline and win.view._last_ch1[0] is None:
+            self._app.processEvents()
+        self.assertIsNotNone(win.view._last_ch1[0])
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertTrue(win.sim_worker.running)
+        win._shutdown_workers()
         win._wait_workers(1500)
         self.assertFalse(win.sim_worker.isRunning())
+
+    def test_stop_then_immediate_run_resumes_simulator(self):
+        win = self._window()
+        win.hw_cb.setCurrentText("Simulator")
+        win.start_acq()
+        deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < deadline and not win.sim_worker.running:
+            self._app.processEvents()
+        win.stop_btn.click()
+        t0 = time.perf_counter()
+        win.run_btn.click()
+        self.assertTrue(win.sim_worker.running)
+        win.view._last_ch1 = (None, None)
+        deadline = time.perf_counter() + 1.0
+        while time.perf_counter() < deadline and win.view._last_ch1[0] is None:
+            self._app.processEvents()
+        self.assertIsNotNone(win.view._last_ch1[0])
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        win._shutdown_workers()
+        win._wait_workers(1500)
 
     def test_saved_reference_still_uses_the_verify_series(self):
         win = self._window()

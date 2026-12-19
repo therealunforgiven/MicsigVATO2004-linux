@@ -8,14 +8,19 @@ stops at once when stdin is ``/dev/null`` (its any-key watch sees EOF).
 
 This process opens the scope once, applies the same ``--config`` lists the
 worker used to pass to sigrok-cli, and writes one ``VTOF`` frame per
-``SR_DF_FRAME_END``. Auto and Normal run until the process is killed. Single
-passes ``--frames 1`` and exits after that frame.
+``SR_DF_FRAME_END``. Auto and Normal keep the USB device open across Stop.
+A ``pause`` line on stdin stops the session without closing the scope, and
+``resume`` starts a new session on that same open device so Stop → Run does
+not replay the multi-second init sequence. ``quit`` or stdin EOF closes it.
+Single passes ``--frames 1`` and exits after that frame.
 """
 
 import argparse
 import os
 import struct
 import sys
+import threading
+import time
 
 import numpy as np
 
@@ -545,9 +550,7 @@ def run_session(argv):
 
     samplerate_key, _datatype = _key_info(api, "samplerate")
     state = {"rate": 0, "channels": []}
-    session = ctypes.c_void_p()
-    if api["sr_session_new"](ctx, ctypes.byref(session)) != SR_OK:
-        _fail("Failed to create session.")
+    control = {"paused": False, "quit": False, "session": None}
 
     def read_meta(payload):
         # struct sr_datafeed_meta.config is a GSList of struct sr_config.
@@ -588,8 +591,13 @@ def run_session(argv):
             if not state["rate"]:
                 owner = api["sr_dev_inst_driver_get"](sdi)
                 state["rate"] = _read_rate(api, owner, sdi, samplerate_key)
+            if control["paused"] or control["quit"]:
+                state["channels"] = []
+                return
             if not _write_all(encode_vto_frame(state["channels"], state["rate"])):
-                api["sr_session_stop"](session)
+                session_now = control["session"]
+                if session_now:
+                    api["sr_session_stop"](session_now)
             state["channels"] = []
 
     feed_cb = api["FEED"](on_feed)
@@ -597,16 +605,57 @@ def run_session(argv):
     # only reference is the one handed to C.
     run_session._feed_cb = feed_cb
 
-    if api["sr_session_dev_add"](session, sdi) != SR_OK:
-        _fail("Failed to add device to session.")
-    if api["sr_session_datafeed_callback_add"](session, feed_cb, None) != SR_OK:
-        _fail("Failed to register datafeed callback.")
-    if api["sr_session_start"](session) != SR_OK:
-        _fail("Failed to start session.")
-    api["sr_session_run"](session)
-    api["sr_session_destroy"](session)
-    api["sr_dev_close"](sdi)
-    api["sr_exit"](ctx)
+    def watch_stdin():
+        try:
+            for raw in sys.stdin:
+                cmd = raw.strip().lower()
+                if cmd == "pause":
+                    control["paused"] = True
+                    session_now = control["session"]
+                    if session_now:
+                        api["sr_session_stop"](session_now)
+                elif cmd == "resume":
+                    control["paused"] = False
+                elif cmd in ("quit", "exit"):
+                    control["quit"] = True
+                    control["paused"] = False
+                    session_now = control["session"]
+                    if session_now:
+                        api["sr_session_stop"](session_now)
+                    break
+        except Exception:
+            control["quit"] = True
+            session_now = control["session"]
+            if session_now:
+                api["sr_session_stop"](session_now)
+
+    # The GUI keeps this pipe open for pause/resume. A closed stdin means the
+    # parent is gone, so the watcher exits and the process shuts the scope down.
+    threading.Thread(target=watch_stdin, daemon=True).start()
+
+    try:
+        while not control["quit"]:
+            if control["paused"]:
+                time.sleep(0.01)
+                continue
+            session = ctypes.c_void_p()
+            if api["sr_session_new"](ctx, ctypes.byref(session)) != SR_OK:
+                _fail("Failed to create session.")
+            control["session"] = session
+            if api["sr_session_dev_add"](session, sdi) != SR_OK:
+                _fail("Failed to add device to session.")
+            if api["sr_session_datafeed_callback_add"](session, feed_cb, None) != SR_OK:
+                _fail("Failed to register datafeed callback.")
+            if api["sr_session_start"](session) != SR_OK:
+                _fail("Failed to start session.")
+            api["sr_session_run"](session)
+            control["session"] = None
+            api["sr_session_destroy"](session)
+            if args.frames > 0:
+                break
+    finally:
+        api["sr_dev_close"](sdi)
+        api["sr_exit"](ctx)
 
 
 def main(argv=None):

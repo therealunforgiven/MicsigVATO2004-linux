@@ -21,6 +21,7 @@ class STM32Worker(QThread):
     def __init__(self, port=None, baud=921600):
         super().__init__()
         self.port, self.baud, self.running, self._dirty = port, baud, False, True
+        self._quit = False
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
             "enabled": [True, False, False, False], "device_mode": "Off", "timebase": "1ms",
@@ -51,9 +52,14 @@ class STM32Worker(QThread):
         return bytes(buf) if len(buf) == n else None
 
     def run(self):
-        if not self.running:
-            self.status_changed.emit("Stopped")
-            return
+        self._quit = False
+        while not self._quit:
+            if not self.running:
+                self.msleep(15)
+                continue
+            self._run_connected()
+
+    def _run_connected(self):
         port = self._find_port()
         while self.running and (serial is None or not port):
             self.status_changed.emit("STM32: Waiting for /dev/ttyACM* (install python3-serial)")
@@ -100,4 +106,8 @@ class STM32Worker(QThread):
         self.status_changed.emit("Stopped")
 
     def stop(self):
+        self.running = False
+
+    def shutdown(self):
+        self._quit = True
         self.running = False

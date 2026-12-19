@@ -957,7 +957,7 @@ class OscilloscopeWindow(QMainWindow):
         self._hw_switching = True
         try:
             was = any(worker.isRunning() for worker in (self.usb_worker, self.sim_worker, self.stm_worker))
-            self.stop_acq()
+            self._shutdown_workers()
             self._wait_workers(1000)
             if hasattr(self, "_src_group"):
                 for act in self._src_group.actions():
@@ -986,19 +986,39 @@ class OscilloscopeWindow(QMainWindow):
     def start_acq(self):
         self.push_settings()
         worker = self.active_worker()
-        if not worker.isRunning():
-            # Arm before start() so stop() during thread startup is not undone
-            # by run() forcing the flag back on.
-            worker.running = True
-            worker.start()
+        if worker.isRunning():
+            # Stop only paused the worker. Resume the warm session instead of
+            # waiting for a teardown that would drop this Run click.
+            resume = getattr(worker, "resume", None)
+            if resume is not None:
+                resume()
+            else:
+                worker.running = True
+            return
+        # Arm before start() so stop() during thread startup is not undone
+        # by run() forcing the flag back on.
+        worker.running = True
+        worker.start()
 
     def stop_acq(self):
         self._pending_live_frame = None
-        self.usb_worker.stop()
-        self.sim_worker.stop()
-        self.stm_worker.stop()
+        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+            pause = getattr(worker, "pause", None)
+            if pause is not None:
+                pause()
+            else:
+                worker.stop()
         self._status = "Stopping…"
         self._refresh_status()
+
+    def _shutdown_workers(self):
+        self._pending_live_frame = None
+        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+            shutdown = getattr(worker, "shutdown", None)
+            if shutdown is not None:
+                shutdown()
+            else:
+                worker.stop()
 
     def _queue_live_frame(self, traces, rate):
         """Keep only the newest live frame so Stop and menus stay reachable."""
@@ -2277,7 +2297,7 @@ class OscilloscopeWindow(QMainWindow):
         if app is not None:
             app.removeEventFilter(self)
         self._save_layout()
-        self.stop_acq()
+        self._shutdown_workers()
         self._wait_workers(1500)
         event.accept()
 
