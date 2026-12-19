@@ -28,6 +28,10 @@ CH_COLORS = {
     "CH2": "#00E5FF",
     "CH3": "#FF4081",
     "CH4": "#69F0AE",
+    "CH5": "#FF9100",
+    "CH6": "#B388FF",
+    "CH7": "#18FFFF",
+    "CH8": "#F4FF81",
     "MATH": "#E040FB",
     "REF": "#8B949E",
     "REFA": "#FFAB40",
@@ -35,7 +39,7 @@ CH_COLORS = {
     "ERR": "#FF5252",
 }
 
-_CHANNEL_NAMES = ("CH1", "CH2", "CH3", "CH4")
+_CHANNEL_NAMES = ("CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7", "CH8")
 
 # Live traces stay inside the previous 4000-point draw budget. Peak detect
 # emits a min/max pair per bin, so the bin count is half that budget.
@@ -731,14 +735,17 @@ class WaveformView(pg.PlotWidget):
 
         for idx, name in enumerate(_CHANNEL_NAMES):
             if name not in traces or len(traces[name]) == 0:
-                self.curves[name].setData([], [])
+                if name in self.curves:
+                    self.curves[name].setData([], [])
                 continue
-            y = apply_probe(traces[name], probe_mults[idx])
+            probe = probe_mults[idx] if idx < len(probe_mults) else 1.0
+            y = apply_probe(traces[name], probe)
             if lowpass and len(y) > 9:
                 kernel = np.ones(9) / 9.0
                 y = np.convolve(y, kernel, mode="same")
             scaled[name] = y
-            if not enabled_flags[idx]:
+            enabled = enabled_flags[idx] if idx < len(enabled_flags) else False
+            if not enabled:
                 self.curves[name].setData([], [])
                 continue
 
@@ -980,7 +987,10 @@ class WaveformView(pg.PlotWidget):
         vr = self.viewRange()
         self.hud_text.setPos(vr[0][0] + 0.015 * (vr[0][1] - vr[0][0]), vr[1][1] - 0.02 * (vr[1][1] - vr[1][0]))
         rows = []
-        for ch, metrics in (stats or {}).items():
+        ordered = [name for name in _CHANNEL_NAMES if name in (stats or {})]
+        ordered.extend(name for name in (stats or {}) if name not in ordered)
+        for ch in ordered:
+            metrics = stats[ch]
             if not isinstance(metrics, dict) or not active:
                 continue
             if metrics.get("summary"):

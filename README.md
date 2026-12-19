@@ -22,6 +22,28 @@ cd ~/micsig2004-driver-gemini
   * `waveform_view.py`: High-speed `pyqtgraph` grid with anti-aliased peak-detect traces, dual ΔV/Δt/Hz rulers, 720° crank phase markers, reference trace overlays, optional display-only Hi-Res averaging, low-pass noise filter, and auto math for voltage error (A−B, |A−B|, aligned) and timing error (Δt, edge skew, tolerance band).
 * **`tests/` & `scripts/`**: Offline unit tests (`make test`) and automated `libsigrok` build script (`scripts/build-libsigrok.sh`).
 
+## Hantek 1008C (8-Channel Automotive Scope — Beta)
+This suite now includes an open-source **Beta** driver for the Hantek 1008C, an 8-channel automotive simulator (`Hantek 1008C (Sim)`), and dual-monitor / detachable PyQt6 windows. Pick the Hantek source from **Tools → Input Source** or the Controls dock. The Micsig VTO2004 4-channel path is unchanged.
+
+Linux udev rule:
+```
+ACTION=="add", SUBSYSTEM=="usb", ATTRS{idVendor}=="0783", ATTR{idProduct}=="5725", MODE="0666"
+```
+A copy lives in `contrib/60-hantek-1008c.rules`. Live USB also needs `python3-usb` (`pyusb`). Tests and non-USB installs import the driver without requiring the package.
+
+Honest hardware limits, up front:
+* 8 analog channels, 12-bit samples, DC coupling only
+* 2.4 MSa/s aggregate; about 300 kS/s per channel when all 8 channels are on
+* roughly 100 kHz analog bandwidth
+* 4K samples total (500 samples per channel at 8 channels)
+
+Hantek 1008C owners: please try this Beta branch and open a GitHub Issue with your board revision, a capture, and what you saw. Warm **Stop** keeps the USB session and the `F3` keep-alive running; **Run** resumes without a full re-init.
+
+## Share Clean Known-Good Waveforms
+This software is free and open source. If you are using it on a Micsig, a Hantek 1008C, or another scope, the most useful thing you can send back is a few clean, known-good waveforms — crank, cam, injectors, ignition, CAN/LIN, sensors, and similar shop captures. Those files grow a shared reference library that helps every mechanic compare a live trace against a healthy one.
+
+Please leave customer personal information and full VINs out of public submissions. Year / make / model / engine, the scope and probe setup, the signal on each channel, and the operating condition (idle, crank, KOEO, and so on) are enough. Use **[Share a clean known-good waveform](.github/ISSUE_TEMPLATE/waveform-submission.md)** so a submission takes about 30 seconds: attach the saved waveform file and a screenshot.
+
 ## Local Directory Note
 * **`~/micsig-driver-test/`** (local baseline capture directory) remains completely untouched.
 
