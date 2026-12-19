@@ -80,7 +80,12 @@ from reference_math import (
     write_waveform_json,
     write_waveform_npz,
 )
-from battery_gauge import BatteryBorderGauge, BatteryWarningState, critical_warning_text
+from battery_gauge import (
+    GAUGE_HEIGHT,
+    BatteryBorderGauge,
+    BatteryWarningState,
+    critical_warning_text,
+)
 from scope_backend import ScopeWorker
 from simulator import SimulatorWorker
 from stm32_backend import STM32Worker
@@ -224,7 +229,7 @@ class OscilloscopeWindow(QMainWindow):
         self._build_menus()
         self._build_statusbar()
         self.battery_gauge = BatteryBorderGauge(self)
-        self.battery_gauge.setGeometry(0, 0, self.width(), 24)
+        self.battery_gauge.setGeometry(0, 0, self.width(), GAUGE_HEIGHT)
         self.battery_gauge.raise_()
         self._install_docks()
         self._restore_layout()
@@ -914,7 +919,7 @@ class OscilloscopeWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "battery_gauge"):
-            self.battery_gauge.setGeometry(0, 0, self.width(), 24)
+            self.battery_gauge.setGeometry(0, 0, self.width(), GAUGE_HEIGHT)
             self.battery_gauge.raise_()
 
     def _save_layout(self):

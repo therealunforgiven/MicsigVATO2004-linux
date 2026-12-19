@@ -1414,6 +1414,10 @@ static void log_battery(struct dev_context *devc)
 	if (!devc->battery.have_level && !devc->battery.have_charge)
 		return;
 	present = devc->battery.present;
+	if (devc->battery.have_charge &&
+			devc->battery.charge != devc->battery_logged_charge)
+		sr_info("VTO charge byte=%d charging=%d",
+			devc->battery.charge, devc->battery.charging);
 	if (devc->battery.have_level &&
 			devc->battery.level == devc->battery_logged_level &&
 			devc->battery.charge == devc->battery_logged_charge &&

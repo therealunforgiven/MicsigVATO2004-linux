@@ -337,7 +337,7 @@ class ScopeWorker(QThread):
         _fresh, tail = self._pull_stderr(cap)
         lines = [
             line for line in tail.splitlines()
-            if line.strip() and "VTO battery " not in line
+            if line.strip() and "VTO battery " not in line and "VTO charge byte=" not in line
         ]
         err = "\n".join(lines).strip()
         rc = cap.proc.returncode

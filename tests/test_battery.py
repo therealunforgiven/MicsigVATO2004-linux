@@ -17,6 +17,7 @@ from battery_gauge import (  # noqa: E402
     BatteryBorderGauge,
     BatteryWarningState,
     battery_band,
+    battery_label,
     critical_warning_text,
 )
 from main import OscilloscopeWindow  # noqa: E402
@@ -171,6 +172,10 @@ class UiWarningTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._app = _app()
+
+    def test_label_names_the_battery(self):
+        self.assertEqual(battery_label(38), "BAT 38%")
+        self.assertEqual(battery_label(38, charging=True), "⚡ BAT 38%")
 
     def test_color_bands_and_hide(self):
         self.assertEqual(battery_band(None), "hidden")
