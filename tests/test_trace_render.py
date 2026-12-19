@@ -260,6 +260,64 @@ class TraceRenderWindowTests(unittest.TestCase):
         self.assertEqual(win.usb_worker.settings.get("device_mode"), "Off")
         self.assertNotIn("device_mode=", " ".join(win.usb_worker._build_args()))
 
+    def test_live_frame_flood_keeps_stop_responsive_with_trigger_off_and_hires(self):
+        win = self._window()
+        self.assertEqual(win.mode_cb.currentText(), "Off")
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        drawn = {"n": 0}
+        original = win.on_frame
+
+        def counted(traces, rate, from_pan=False):
+            drawn["n"] += 1
+            return original(traces, rate, from_pan)
+
+        win.on_frame = counted
+        rate = 10_000_000.0
+        y = np.random.default_rng(8).normal(0.0, 0.2, 80_000).astype(np.float32)
+        traces = {"CH1": y, "CH2": y, "CH3": y, "CH4": y}
+        for _ in range(30):
+            win.usb_worker.frame_ready.emit(traces, rate)
+        win.act_hires.setChecked(True)
+        win.act_hires.setChecked(False)
+        win.act_hires.setChecked(True)
+
+        stopped = {"ok": False}
+
+        def click_stop():
+            win.stop_btn.click()
+            stopped["ok"] = win._status.startswith("Stopping")
+
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(0, click_stop)
+        deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < deadline and not stopped["ok"]:
+            self._app.processEvents()
+        self.assertTrue(stopped["ok"], win._status)
+        self.assertLess(drawn["n"], 30, f"live frames were not coalesced: {drawn['n']}")
+        self.assertGreaterEqual(drawn["n"], 1)
+        self.assertFalse(win.usb_worker.isRunning())
+        # A bad display transform must not block a later Stop.
+        win._queue_live_frame(traces, rate)
+        win.on_frame = lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("display boom"))
+        self._app.processEvents()
+        win.stop_btn.click()
+        self.assertTrue(win._status.startswith("Stopping"), win._status)
+
+    def test_simulator_run_stop_with_trigger_off(self):
+        win = self._window()
+        win.hw_cb.setCurrentText("Simulator")
+        self.assertEqual(win.mode_cb.currentText(), "Off")
+        win.start_acq()
+        deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < deadline and win.view._last_ch1[0] is None:
+            self._app.processEvents()
+        self.assertIsNotNone(win.view._last_ch1[0])
+        win.stop_btn.click()
+        self.assertTrue(win._status.startswith("Stopping"), win._status)
+        win._wait_workers(1500)
+        self.assertFalse(win.sim_worker.isRunning())
+
     def test_saved_reference_still_uses_the_verify_series(self):
         win = self._window()
         win.ch_probe[0].setCurrentText("x1 (1:1)")

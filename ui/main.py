@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QEvent, QSettings, Qt
+from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -194,6 +194,8 @@ class OscilloscopeWindow(QMainWindow):
         self._pan_follow = True
         self._last_traces = None
         self._last_rate = 0.0
+        self._pending_live_frame = None
+        self._live_flush_scheduled = False
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_dir = None
@@ -213,7 +215,9 @@ class OscilloscopeWindow(QMainWindow):
         self.sim_worker = SimulatorWorker()
         self.stm_worker = STM32Worker()
         for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
-            worker.frame_ready.connect(self.on_frame)
+            # Queue live frames and draw only the newest one. A slow paint must
+            # not pile frame_ready slots in front of Stop or the next trace.
+            worker.frame_ready.connect(self._queue_live_frame)
             worker.status_changed.connect(self.on_status)
             worker.error_occurred.connect(self.on_error)
 
@@ -989,11 +993,36 @@ class OscilloscopeWindow(QMainWindow):
             worker.start()
 
     def stop_acq(self):
+        self._pending_live_frame = None
         self.usb_worker.stop()
         self.sim_worker.stop()
         self.stm_worker.stop()
         self._status = "Stopping…"
         self._refresh_status()
+
+    def _queue_live_frame(self, traces, rate):
+        """Keep only the newest live frame so Stop and menus stay reachable."""
+        self._pending_live_frame = (traces, rate)
+        if self._live_flush_scheduled:
+            return
+        self._live_flush_scheduled = True
+        QTimer.singleShot(0, self._flush_live_frame)
+
+    def _flush_live_frame(self):
+        self._live_flush_scheduled = False
+        pending = self._pending_live_frame
+        self._pending_live_frame = None
+        if pending is None:
+            return
+        try:
+            self.on_frame(pending[0], pending[1])
+        except Exception as exc:
+            # A display transform must never wedge acquisition or Stop.
+            self._status = f"Display error: {exc}"
+            self._refresh_status()
+        if self._pending_live_frame is not None and not self._live_flush_scheduled:
+            self._live_flush_scheduled = True
+            QTimer.singleShot(0, self._flush_live_frame)
 
     def _wait_workers(self, ms):
         """Let acquisition threads exit without freezing the window.
@@ -1330,6 +1359,9 @@ class OscilloscopeWindow(QMainWindow):
             # are queued can stall the GUI on a 100k–1M sample record.
             if not self.view.redraw_cached_display():
                 self._redisplay()
+        except Exception as exc:
+            self._status = f"Display error: {exc}"
+            self._refresh_status()
         finally:
             self._hires_toggle_busy = False
 
@@ -1659,6 +1691,7 @@ class OscilloscopeWindow(QMainWindow):
         self._sim_signal = "cal"
         self._last_traces = None
         self._last_rate = 0.0
+        self._pending_live_frame = None
         self._set_compare_preset("Off", redisplay=False)
         self._set_math("Off", redisplay=False)
         self._set_decoder("Off", None)
