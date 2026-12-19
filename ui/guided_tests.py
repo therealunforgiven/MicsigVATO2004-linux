@@ -60,7 +60,15 @@ TRIGGER_SOURCES = ("CH1", "CH2", "CH3", "CH4")
 TRIGGER_SLOPES = ("r", "f", "e")
 TRIGGER_MODES = ("Off", "No Trigger (Free-Run)", "Auto", "Normal", "Single")
 
-USER_TEST_DIR = os.path.expanduser("~/.config/micsig-scope/my_tests")
+def user_config_dir():
+    """Per-user settings folder. Linux keeps ~/.config; Windows uses %APPDATA%."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "micsig-scope")
+    return os.path.expanduser("~/.config/micsig-scope")
+
+
+USER_TEST_DIR = os.path.join(user_config_dir(), "my_tests")
 
 
 def repo_root():

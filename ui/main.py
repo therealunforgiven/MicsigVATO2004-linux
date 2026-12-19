@@ -197,6 +197,9 @@ def _capture_dir(settings):
     path = settings.value("capture_dir", "")
     if isinstance(path, str) and path:
         return path
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "micsig-scope", "captures")
     return os.path.join(os.path.expanduser("~"), ".local", "share", "micsig-scope", "captures")
 
 
