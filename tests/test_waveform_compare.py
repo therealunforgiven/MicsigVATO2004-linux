@@ -527,6 +527,8 @@ class ScopeDropTests(unittest.TestCase):
         self.assertEqual(win.sim_worker.settings["timebase"], "10ms")
         self.assertTrue(win.sim_worker.isRunning())
         win.stop_acq()
+        self.assertFalse(win.sim_worker.running)
+        win._shutdown_workers()
         win._wait_workers(1000)
         self.assertFalse(win.sim_worker.isRunning())
 

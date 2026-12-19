@@ -378,6 +378,22 @@ and the calibration coefficients stored in EEPROM.
 temperature, keyboard and battery messages (MCU messages starting with `0xAA`).
 Temperature: `(((word >> 4) & 0xFFF) × 503.975 / 4096) − 273.15`.
 
+Battery and charge, confirmed on four saved VTO2004 captures (66%, 65%, 61%,
+61% then 60%, all charge `00`):
+
+- MCU payload length is a little-endian uint32 at offset 64; bytes start at 68
+  (VATO). If that length is 0, length is at 128 and bytes at 132 (VTO).
+- MCU frames: `AA <len> <cmd> <data...> <sum8>`. `len` counts the bytes after
+  the length field. A bad sum is ignored. The early `AA 03 02 1A C6` packet
+  fails that check.
+- Charge poll `AA 03 01 1D CB`, reply `AA 03 02 <charge> <sum>`. Charging is
+  `charge != 0 && charge != 3`.
+- Battery poll `AA 04 51 AA 2C D5`, reply `AA 04 52 <A> <B> <sum>`. Level is
+  `max(A, B)`. `FF FF` or a max above 109 is 110 (no battery, icon hidden).
+- The official app sends the pair on command type `0x03033307` about every
+  3.8 s (first after about 900 ms). The driver does the same while streaming
+  and never sends auto power-off `AA 03 01 1B`.
+
 ## 9. Where the protocol lives
 
 The USB protocol is handled in the app's Java code. The app's native libraries do math
@@ -451,7 +467,8 @@ One usbmon capture of the official app (VATO 1.00.006) driving a unit whose EEPR
 - ✅ Register 54 trigger coupling (1 = DC, 0x10 = noise reject seen). Register 0 bits 21–24 set for GND coupling; bit 3 set at slow timebases.
 - ✅ EP6 frame = **2,012,160 bytes**, read as 30 × 65,536 + 1 × 46,080; about 57 ms per frame, about 7.7 frames/s.
 - ✅ EP4 reads always complete with 256 bytes.
-- ❓ Frame header, sample format and scaling; EP4 status contents; register 244 (AD_COEF) role; registers 98/99/112/128; the 0x0303330B unlock.
+- ✅ EP4 AGPF packets carry MCU battery and charge replies (length at offset 64, payload at 68 on this VATO layout). Four saved captures decode to 66%, 65%, 61%, and 61% then 60%, charge `00`.
+- ❓ Frame header, sample format and scaling; EP4 temperature and key fields; register 244 (AD_COEF) role; registers 98/99/112/128; the 0x0303330B unlock; the charge byte while the official charger is plugged in.
 
 ## 14. Hardware capture results (session 2, with screen recordings)
 

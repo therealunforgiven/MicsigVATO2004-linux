@@ -8,6 +8,11 @@ import zipfile
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
+_TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools"))
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from vto_ep4 import parse_driver_line  # noqa: E402
 from vto_stream import VtoFrameParser
 
 # sigrok-cli applies an unscoped --config list to the -g channel group.
@@ -47,12 +52,17 @@ class ScopeWorker(QThread):
     frame_ready = pyqtSignal(dict, float)
     status_changed = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
+    battery_changed = pyqtSignal(dict)
 
     def __init__(self, driver="micsig-vto2004"):
         super().__init__()
         self.driver = driver
         self.running = False
+        self._quit = False
+        self._paused = False
+        self._active_sig = None
         self._proc = None
+        self._stderr_hold = ""
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._user_stop = False
@@ -60,7 +70,7 @@ class ScopeWorker(QThread):
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
             "enabled": [True, False, False, False],
             "probe_factor": [10, 10, 10, 10], "triggersource": "CH1",
-            "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Auto",
+            "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Off",
         }
         self._env = os.environ.copy()
         repo_prefix = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "prefix"))
@@ -97,7 +107,7 @@ class ScopeWorker(QThread):
 
     def _build_args(self, settings=None):
         settings = self._settings_view() if settings is None else settings
-        mode = settings.get("device_mode", "Auto")
+        mode = settings.get("device_mode", "Off")
         vdivs = settings.get("vdiv", ["1V", "5V", "5V", "5V"])
         coups = settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = settings.get("enabled", [True, False, False, False])
@@ -277,7 +287,7 @@ class ScopeWorker(QThread):
         proc = subprocess.Popen(
             self._spawn_argv(list(args)),
             env=self._env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -301,15 +311,38 @@ class ScopeWorker(QThread):
             reader.start()
         return cap
 
+    def _send_child(self, cap, command):
+        if cap is None or cap.proc is None or cap.proc.stdin is None:
+            return False
+        if cap.proc.poll() is not None:
+            return False
+        try:
+            cap.proc.stdin.write((command + "\n").encode("ascii"))
+            cap.proc.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+    def _drop_buffered_frames(self, cap):
+        if cap is None:
+            return
+        with cap.lock:
+            cap.stdout_buf.clear()
+        cap.parser = VtoFrameParser()
+
     def _emit_frames(self, cap):
         """Push complete frames. Return 'single', 'data', or None."""
         data = self._take_stdout(cap)
         if not data:
             return None
+        if not self.running or self._paused:
+            return None
         emitted = None
         for traces, rate in cap.parser.feed(data):
             if not traces:
                 continue
+            if not self.running or self._paused:
+                return emitted
             self.frame_ready.emit(traces, float(rate))
             emitted = "data"
             if cap.single:
@@ -322,9 +355,27 @@ class ScopeWorker(QThread):
             return True
         return waiting
 
+    def _note_battery(self, text):
+        if not text:
+            return
+        self._stderr_hold += text
+        lines = self._stderr_hold.split("\n")
+        self._stderr_hold = lines[-1]
+        latest = None
+        for line in lines[:-1]:
+            parsed = parse_driver_line(line)
+            if parsed:
+                latest = parsed
+        if latest:
+            self.battery_changed.emit(latest)
+
     def _report_exit(self, cap):
         _fresh, tail = self._pull_stderr(cap)
-        err = tail.strip()
+        lines = [
+            line for line in tail.splitlines()
+            if line.strip() and "VTO battery " not in line and "VTO charge byte=" not in line
+        ]
+        err = "\n".join(lines).strip()
         rc = cap.proc.returncode
         if rc == 0 and not err:
             return
@@ -334,20 +385,48 @@ class ScopeWorker(QThread):
 
     def run(self):
         self._user_stop = False
+        self._quit = False
         single_triggered = False
-        if not self.running:
-            self.status_changed.emit("Stopped")
-            return
-        self.status_changed.emit("Running (Live USB)")
         cap = None
         active = None
         pending_sig = None
         pending_since = None
         waiting = False
         try:
-            while self.running:
+            while not self._quit:
+                if not self.running:
+                    if cap is not None and not self._paused:
+                        if self._send_child(cap, "pause"):
+                            self._drop_buffered_frames(cap)
+                            self._paused = True
+                            self.status_changed.emit("Stopped")
+                        else:
+                            self._close_capture(cap)
+                            cap = None
+                            self._paused = False
+                            self.status_changed.emit("Stopped")
+                    self.msleep(15)
+                    continue
+                if self._paused:
+                    signature = self._command_signature()
+                    if cap is None or cap.proc.poll() is not None or signature != active:
+                        if cap is not None:
+                            self._close_capture(cap)
+                            cap = None
+                        self._paused = False
+                    elif self._send_child(cap, "resume"):
+                        self._paused = False
+                        self._drop_buffered_frames(cap)
+                        self.status_changed.emit("Running (Live USB)")
+                    else:
+                        self._close_capture(cap)
+                        cap = None
+                        self._paused = False
+                    continue
                 if cap is None:
+                    self.status_changed.emit("Running (Live USB)")
                     active = self._command_signature()
+                    self._active_sig = active
                     try:
                         cap = self._open_capture(active)
                     except Exception as exc:
@@ -369,8 +448,10 @@ class ScopeWorker(QThread):
                     waiting = False
                     self.status_changed.emit("Running (Live USB)")
                 fresh, _tail = self._pull_stderr(cap)
-                if fresh and "Waiting" in fresh:
-                    waiting = self._note_waiting(fresh, waiting)
+                if fresh:
+                    self._note_battery(fresh)
+                    if "Waiting" in fresh:
+                        waiting = self._note_waiting(fresh, waiting)
 
                 signature = self._command_signature()
                 if signature != active:
@@ -393,9 +474,9 @@ class ScopeWorker(QThread):
                         self.running = False
                         self._close_capture(cap)
                         cap = None
-                        break
+                        continue
                     if not self.running:
-                        break
+                        continue
                     self._report_exit(cap)
                     self._close_capture(cap)
                     cap = None
@@ -406,11 +487,27 @@ class ScopeWorker(QThread):
             self.error_occurred.emit(str(exc))
         finally:
             if cap is not None:
+                self._send_child(cap, "quit")
                 self._close_capture(cap)
+            self.battery_changed.emit(
+                {"level": -1, "charge": -1, "charging": False, "present": False}
+            )
             if single_triggered and not self._user_stop:
                 self.status_changed.emit("Triggered (Single)")
             else:
                 self.status_changed.emit("Stopped")
+
+    def pause(self):
+        """Stop streaming but keep the worker and USB child alive for a fast Run."""
+        self._user_stop = True
+        self.running = False
+
+    def resume(self):
+        self._user_stop = False
+        self.running = True
+
+    def shutdown(self):
+        self.stop()
 
     def stop(self):
         """End the capture loop and terminate the active stream, if any.
@@ -419,10 +516,17 @@ class ScopeWorker(QThread):
         worker polls the child and reaps it.
         """
         self._user_stop = True
+        self._quit = True
         self.running = False
         with self._lock:
             proc = self._proc
         if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(b"quit\n")
+                    proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
             try:
                 proc.terminate()
             except OSError:

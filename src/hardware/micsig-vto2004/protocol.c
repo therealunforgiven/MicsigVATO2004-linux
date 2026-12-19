@@ -38,7 +38,10 @@
  * session poll.
  *
  * Never writes the EEPROM (control OUT 0xB5) and never sends command
- * type 0x0303330B (the unlock).
+ * type 0x0303330B (the unlock). Never sends the MCU auto power-off
+ * command AA 03 01 1B. While streaming, EP4 AGPF packets are parsed
+ * for battery level and charge state, and the charge/level polls go
+ * out on EP2 about every 3.8 s.
  */
 
 #include <config.h>
@@ -55,6 +58,8 @@
 #define VTO_EP_DATA		0x86
 #define VTO_CMD_FPGA		0x02022201u
 #define VTO_CMD_UNLOCK		0x0303330bu
+#define VTO_CMD_MCU_VATO	0x03033307u
+#define VTO_CMD_MCU_VTO		0x03033308u
 #define VTO_FW_TOP		"micsig-vto2004-fpga-top.bin"
 #define VTO_FW_TOP7		"micsig-vto2004-fpga-top7.bin"
 #define VTO_TIMEOUT_MS		3000
@@ -154,6 +159,10 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 	devc->r0_prog = VTO_R0_BASE;
 	devc->reported_rate = vto_delivered_hz(VTO_ACQ_HZ,
 			VTO_DEPTH_CONFIRMED, VTO_DEPTH_CONFIRMED / 5u);
+	vto_battery_clear(&devc->battery);
+	devc->battery_logged_level = -1;
+	devc->battery_logged_charge = -1;
+	devc->battery_logged_present = -1;
 }
 
 static libusb_device_handle *vto_hdl(const struct sr_dev_inst *sdi)
@@ -164,6 +173,28 @@ static libusb_device_handle *vto_hdl(const struct sr_dev_inst *sdi)
 	if (!usb)
 		return NULL;
 	return usb->devhdl;
+}
+
+static int mcu_blob_has_poweroff(const uint8_t *data, int len)
+{
+	int o;
+
+	if (!data || len < 24 || memcmp(data, vto_sig, 16) != 0)
+		return 0;
+	o = 0;
+	while (o + 24 <= len) {
+		uint32_t type, plen;
+
+		type = rd32(data + o + 16);
+		plen = rd32(data + o + 20);
+		if (o + 24 + (int)plen > len)
+			break;
+		if ((type == VTO_CMD_MCU_VATO || type == VTO_CMD_MCU_VTO) &&
+				vto_mcu_is_poweroff(data + o + 24, plen))
+			return 1;
+		o += 24 + (int)plen;
+	}
+	return 0;
 }
 
 static int bulk_out(const struct sr_dev_inst *sdi, const uint8_t *data,
@@ -177,6 +208,10 @@ static int bulk_out(const struct sr_dev_inst *sdi, const uint8_t *data,
 		return SR_ERR_DEV_CLOSED;
 	if (len >= 20 && rd32(data + 16) == VTO_CMD_UNLOCK) {
 		sr_err("Refusing unlock command 0x0303330B.");
+		return SR_ERR;
+	}
+	if (mcu_blob_has_poweroff(data, len)) {
+		sr_err("Refusing MCU auto power-off command AA 03 01 1B.");
 		return SR_ERR;
 	}
 	transferred = 0;
@@ -288,6 +323,11 @@ static int send_bytes_cmd(const struct sr_dev_inst *sdi, uint32_t type,
 
 	if (type == VTO_CMD_UNLOCK) {
 		sr_err("Refusing unlock command 0x0303330B.");
+		return SR_ERR;
+	}
+	if ((type == VTO_CMD_MCU_VATO || type == VTO_CMD_MCU_VTO) &&
+			vto_mcu_is_poweroff(payload, plen)) {
+		sr_err("Refusing MCU auto power-off command AA 03 01 1B.");
 		return SR_ERR;
 	}
 	if (plen > 16)
@@ -1361,6 +1401,83 @@ static int warm_stop(const struct sr_dev_inst *sdi)
 	return SR_ERR_IO;
 }
 
+static void log_battery(struct dev_context *devc)
+{
+	int present;
+
+	if (!devc->battery.have_level && !devc->battery.have_charge)
+		return;
+	present = devc->battery.present;
+	if (devc->battery.have_charge &&
+			devc->battery.charge != devc->battery_logged_charge)
+		sr_info("VTO charge byte=%d charging=%d",
+			devc->battery.charge, devc->battery.charging);
+	if (devc->battery.have_level &&
+			devc->battery.level == devc->battery_logged_level &&
+			devc->battery.charge == devc->battery_logged_charge &&
+			present == devc->battery_logged_present)
+		return;
+	sr_info("VTO battery level=%d charge=%d charging=%d present=%d",
+		devc->battery.have_level ? devc->battery.level : -1,
+		devc->battery.have_charge ? devc->battery.charge : -1,
+		devc->battery.charging, present);
+	devc->battery_logged_level = devc->battery.have_level ?
+		devc->battery.level : -1;
+	devc->battery_logged_charge = devc->battery.have_charge ?
+		devc->battery.charge : -1;
+	devc->battery_logged_present = present;
+}
+
+static void read_ep4_status(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	libusb_device_handle *hdl;
+	int i;
+
+	devc = sdi->priv;
+	hdl = vto_hdl(sdi);
+	if (!hdl)
+		return;
+	for (i = 0; i < 8; i++) {
+		uint8_t st[512];
+		int transferred, ret;
+
+		transferred = 0;
+		ret = libusb_bulk_transfer(hdl, VTO_EP_STATUS, st, sizeof(st),
+				&transferred, 2);
+		if (ret == LIBUSB_ERROR_TIMEOUT && transferred == 0)
+			break;
+		if (ret != 0 && ret != LIBUSB_ERROR_TIMEOUT)
+			break;
+		if (transferred < (int)VTO_EP4_BYTES)
+			continue;
+		if (vto_ep4_apply(st, (size_t)transferred, &devc->battery))
+			log_battery(devc);
+	}
+}
+
+static void maybe_poll_battery(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	gint64 now;
+	uint8_t pkt[8];
+	unsigned n;
+
+	devc = sdi->priv;
+	now = g_get_monotonic_time();
+	if (devc->battery_next_us == 0)
+		devc->battery_next_us = devc->acq_started_us + VTO_BATTERY_FIRST_US;
+	if (now < devc->battery_next_us)
+		return;
+	n = vto_mcu_charge_poll(pkt, sizeof(pkt));
+	if (n && send_bytes_cmd(sdi, VTO_CMD_MCU, pkt, n) != SR_OK)
+		sr_dbg("Charge poll was not sent.");
+	n = vto_mcu_battery_poll(pkt, sizeof(pkt));
+	if (n && send_bytes_cmd(sdi, VTO_CMD_MCU, pkt, n) != SR_OK)
+		sr_dbg("Battery poll was not sent.");
+	devc->battery_next_us = now + VTO_BATTERY_POLL_US;
+}
+
 static int frontend_dirty(const struct dev_context *devc)
 {
 	const struct vto_tb_step *step;
@@ -1450,14 +1567,9 @@ static int receive_data(int fd, int revents, void *cb_data)
 		return TRUE;
 	}
 
-	/* Keep the status endpoint from filling up. */
-	{
-		uint8_t st[512];
-		int transferred = 0;
-
-		libusb_bulk_transfer(hdl, VTO_EP_STATUS, st, sizeof(st),
-				&transferred, 1);
-	}
+	/* Parse EP4 instead of discarding it, then keep the endpoint empty. */
+	maybe_poll_battery(sdi);
+	read_ep4_status(sdi);
 
 	/*
 	 * Read every remaining piece of this frame before returning.
@@ -1583,6 +1695,12 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->header_sent = 0;
 	devc->stop_requested = 0;
 	devc->acq_state = VTO_ACQ_RUNNING;
+	vto_battery_clear(&devc->battery);
+	devc->acq_started_us = g_get_monotonic_time();
+	devc->battery_next_us = devc->acq_started_us + VTO_BATTERY_FIRST_US;
+	devc->battery_logged_level = -1;
+	devc->battery_logged_charge = -1;
+	devc->battery_logged_present = -1;
 	sr_sw_limits_acquisition_start(&devc->limits);
 
 	drvc = sdi->driver->context;

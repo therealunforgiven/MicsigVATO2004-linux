@@ -1187,3 +1187,165 @@ SR_PRIV void vto_cal_merge(struct vto_cal *dst, const struct vto_cal *factory,
 	out.source = used_user ? VTO_CAL_USER : factory->source;
 	*dst = out;
 }
+
+SR_PRIV uint8_t vto_mcu_sum8(const uint8_t *pkt, unsigned n)
+{
+	unsigned i;
+	unsigned sum;
+
+	sum = 0;
+	if (!pkt)
+		return 0;
+	for (i = 0; i < n; i++)
+		sum += pkt[i];
+	return (uint8_t)sum;
+}
+
+SR_PRIV int vto_mcu_checksum_ok(const uint8_t *pkt, unsigned n)
+{
+	unsigned flen;
+	unsigned total;
+
+	if (!pkt || n < 4 || pkt[0] != 0xaa)
+		return 0;
+	flen = pkt[1];
+	total = 2u + flen;
+	if (flen < 2 || total > n)
+		return 0;
+	return vto_mcu_sum8(pkt, total - 1u) == pkt[total - 1u];
+}
+
+SR_PRIV int vto_mcu_is_poweroff(const uint8_t *pkt, unsigned n)
+{
+	if (!pkt || n < 4)
+		return 0;
+	return pkt[0] == 0xaa && pkt[1] == 0x03 && pkt[2] == 0x01 &&
+		pkt[3] == 0x1b;
+}
+
+SR_PRIV unsigned vto_mcu_charge_poll(uint8_t *out, unsigned cap)
+{
+	static const uint8_t pkt[] = { 0xaa, 0x03, 0x01, 0x1d, 0xcb };
+
+	if (!out || cap < sizeof(pkt))
+		return 0;
+	memcpy(out, pkt, sizeof(pkt));
+	return (unsigned)sizeof(pkt);
+}
+
+SR_PRIV unsigned vto_mcu_battery_poll(uint8_t *out, unsigned cap)
+{
+	static const uint8_t pkt[] = { 0xaa, 0x04, 0x51, 0xaa, 0x2c, 0xd5 };
+
+	if (!out || cap < sizeof(pkt))
+		return 0;
+	memcpy(out, pkt, sizeof(pkt));
+	return (unsigned)sizeof(pkt);
+}
+
+SR_PRIV int vto_battery_charging(int charge)
+{
+	return charge != 0 && charge != 3;
+}
+
+SR_PRIV int vto_battery_level_from_pair(uint8_t a, uint8_t b)
+{
+	unsigned level;
+
+	if (a == 0xff && b == 0xff)
+		return VTO_BATTERY_NONE;
+	level = a > b ? a : b;
+	if (level > 109u)
+		return VTO_BATTERY_NONE;
+	return (int)level;
+}
+
+SR_PRIV void vto_battery_clear(struct vto_battery *st)
+{
+	if (!st)
+		return;
+	st->have_level = 0;
+	st->have_charge = 0;
+	st->level = VTO_BATTERY_NONE;
+	st->charge = 0;
+	st->charging = 0;
+	st->present = 0;
+}
+
+static void battery_refresh(struct vto_battery *st)
+{
+	st->charging = st->have_charge ? vto_battery_charging(st->charge) : 0;
+	st->present = st->have_level && st->level >= 0 &&
+		st->level <= 100;
+}
+
+static int mcu_apply_frame(const uint8_t *pkt, unsigned n, struct vto_battery *st)
+{
+	unsigned flen;
+	uint8_t cmd;
+
+	if (!vto_mcu_checksum_ok(pkt, n))
+		return 0;
+	flen = pkt[1];
+	cmd = pkt[2];
+	if (cmd == 0x02 && flen == 3) {
+		st->charge = pkt[3];
+		st->have_charge = 1;
+		battery_refresh(st);
+		return 1;
+	}
+	if (cmd == 0x52 && flen == 4) {
+		st->level = vto_battery_level_from_pair(pkt[3], pkt[4]);
+		st->have_level = 1;
+		battery_refresh(st);
+		return 1;
+	}
+	return 0;
+}
+
+static int mcu_apply_payload(const uint8_t *payload, unsigned n,
+		struct vto_battery *st)
+{
+	unsigned i;
+	int updated;
+
+	updated = 0;
+	i = 0;
+	while (i + 2u <= n) {
+		unsigned flen;
+		unsigned total;
+
+		if (payload[i] != 0xaa) {
+			i++;
+			continue;
+		}
+		flen = payload[i + 1u];
+		total = 2u + flen;
+		if (flen < 2 || i + total > n)
+			break;
+		if (mcu_apply_frame(payload + i, total, st))
+			updated = 1;
+		i += total;
+	}
+	return updated;
+}
+
+SR_PRIV int vto_ep4_apply(const uint8_t *pkt, size_t len, struct vto_battery *st)
+{
+	uint32_t klen;
+	unsigned off;
+
+	if (!pkt || !st || len < VTO_EP4_BYTES)
+		return 0;
+	if (pkt[0] != 'A' || pkt[1] != 'G' || pkt[2] != 'P' || pkt[3] != 'F')
+		return 0;
+	klen = rd_le32_pair(pkt + 64);
+	off = 68;
+	if (klen == 0) {
+		klen = rd_le32_pair(pkt + 128);
+		off = 132;
+	}
+	if (klen == 0 || klen > (uint32_t)(VTO_EP4_BYTES - off))
+		return 0;
+	return mcu_apply_payload(pkt + off, klen, st);
+}

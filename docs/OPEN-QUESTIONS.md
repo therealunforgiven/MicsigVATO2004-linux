@@ -105,16 +105,18 @@ volts-versus-code sweep is the part that is still open.
     uploads again on each connect even when byte 3 is already 2. Whether a
     cable unplug also leaves the FPGA configured is still open.
 
-8. **EP4.** Status reads are 256 bytes and start with `AGPF` in the app.
-    The driver discards them so the endpoint does not stall. The fields
-    (temperature, battery, keys) are not decoded.
+8. **EP4.** Status reads are 256 bytes and start with `AGPF`. The driver
+    now parses MCU battery and charge replies from those packets (see
+    protocol.md). Temperature and key fields are still unused. The exact
+    charge byte while the official charger is plugged in still needs a
+    live check on hardware.
 
 9. **Per-unit calibration.** A valid factory or user EEPROM block replaces
     the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
-    The Dec 2026 app does not write R12 when V/div changes, and scaling R12
-    from the EEPROM gain railed 500 mV and 10 V, so the driver leaves R12 at
-    the init replay. Live V/div changes now rewrite R12 from those gain
-    floats and program running-mode R241 on every enabled channel.
+    Live V/div changes rewrite R12 from those gain floats and program
+    running-mode R241 on every enabled channel. Scaling only the old 1 V
+    high half by EEPROM gain / 2.26835 railed 500 mV and 10 V; the live
+    path now packs n = round(gain * 256) and m from centre position.
 
 10. **Header words 14 and 18–31**, register 244's coefficient sets, and the
     xingka frame size (1,979,392 bytes) are still undescribed.
