@@ -333,4 +333,40 @@ SR_PRIV uint32_t vto_r55_level_word(uint16_t code);
 /* Set or clear R0 bits 21..24 for GND coupling. base is usually VTO_R0_BASE. */
 SR_PRIV uint32_t vto_r0_with_gnd(uint32_t base, const int coupling[4]);
 
+/*
+ * EP4 AGPF status and MCU battery replies. Length is a little-endian
+ * uint32 at offset 64 with payload at 68 (VATO). If that length is 0,
+ * length is at 128 and payload at 132 (VTO). MCU frames are
+ * AA <len> <cmd> <data...> <sum8>, where len counts the bytes after
+ * the length field. Charge is cmd 0x02. Battery is cmd 0x52, level
+ * max(A, B); FF FF or a max above 109 is 110 (no battery).
+ * Charging is charge != 0 && charge != 3.
+ */
+#define VTO_EP4_BYTES		256u
+#define VTO_BATTERY_NONE	110
+#define VTO_CMD_MCU		0x03033307u
+#define VTO_BATTERY_FIRST_US	900000
+#define VTO_BATTERY_POLL_US	3767000
+
+struct vto_battery {
+	int have_level;
+	int have_charge;
+	int level;
+	int charge;
+	int charging;
+	int present;
+};
+
+SR_PRIV uint8_t vto_mcu_sum8(const uint8_t *pkt, unsigned n);
+SR_PRIV int vto_mcu_checksum_ok(const uint8_t *pkt, unsigned n);
+/* 1 if pkt is the auto power-off command AA 03 01 1B. */
+SR_PRIV int vto_mcu_is_poweroff(const uint8_t *pkt, unsigned n);
+SR_PRIV unsigned vto_mcu_charge_poll(uint8_t *out, unsigned cap);
+SR_PRIV unsigned vto_mcu_battery_poll(uint8_t *out, unsigned cap);
+SR_PRIV int vto_battery_charging(int charge);
+SR_PRIV int vto_battery_level_from_pair(uint8_t a, uint8_t b);
+SR_PRIV void vto_battery_clear(struct vto_battery *st);
+/* Apply one 256-byte AGPF packet. Returns 1 if a valid MCU reply updated st. */
+SR_PRIV int vto_ep4_apply(const uint8_t *pkt, size_t len, struct vto_battery *st);
+
 #endif

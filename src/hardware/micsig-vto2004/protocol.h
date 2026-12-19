@@ -87,6 +87,13 @@ struct dev_context {
 	int acq_state;
 	int stop_requested;
 	int source_added;
+
+	struct vto_battery battery;
+	gint64 acq_started_us;
+	gint64 battery_next_us;
+	int battery_logged_level;
+	int battery_logged_charge;
+	int battery_logged_present;
 };
 
 SR_PRIV void vto_state_init(struct dev_context *devc);
