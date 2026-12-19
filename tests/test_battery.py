@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""EP4 battery decoder, real captures, and UI warning thresholds."""
+
+import os
+import sys
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "ui"))
+
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from battery_gauge import (  # noqa: E402
+    BatteryBorderGauge,
+    BatteryWarningState,
+    battery_band,
+    battery_label,
+    critical_warning_text,
+)
+from main import OscilloscopeWindow  # noqa: E402
+from PyQt6.QtCore import QSettings  # noqa: E402
+import tempfile  # noqa: E402
+from vto_ep4 import (  # noqa: E402
+    BATTERY_NONE,
+    BATTERY_POLL,
+    CHARGE_POLL,
+    apply_ep4_packet,
+    battery_charging,
+    battery_level_from_pair,
+    decode_capture,
+    empty_battery,
+    mcu_checksum_ok,
+    mcu_is_poweroff,
+    parse_driver_line,
+)
+
+FIXTURES = os.path.join(ROOT, "tests", "fixtures", "ep4")
+
+
+def _app():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    return app
+
+
+def _agpf(payload, vto=False):
+    pkt = bytearray(256)
+    pkt[0:4] = b"AGPF"
+    if vto:
+        pkt[128:132] = len(payload).to_bytes(4, "little")
+        pkt[132:132 + len(payload)] = payload
+    else:
+        pkt[64:68] = len(payload).to_bytes(4, "little")
+        pkt[68:68 + len(payload)] = payload
+    return bytes(pkt)
+
+
+def _sum(frame):
+    body = bytearray(frame)
+    body[-1] = sum(body[:-1]) & 0xFF
+    return bytes(body)
+
+
+class CaptureDecodeTests(unittest.TestCase):
+    def _decode(self, name):
+        path = os.path.join(FIXTURES, name)
+        with open(path, "rb") as fh:
+            return decode_capture(fh.read())
+
+    def test_poll_bytes_and_poweroff_guard(self):
+        self.assertEqual(CHARGE_POLL, bytes.fromhex("aa03011dcb"))
+        self.assertEqual(BATTERY_POLL, bytes.fromhex("aa0451aa2cd5"))
+        self.assertTrue(mcu_checksum_ok(CHARGE_POLL))
+        self.assertTrue(mcu_checksum_ok(BATTERY_POLL))
+        self.assertTrue(mcu_is_poweroff(bytes.fromhex("aa03011bc9")))
+        self.assertFalse(mcu_is_poweroff(CHARGE_POLL))
+
+    def test_probe_66(self):
+        state, history = self._decode("probe.bin")
+        self.assertEqual(state["level"], 66)
+        self.assertEqual(state["charge"], 0)
+        self.assertFalse(state["charging"])
+        self.assertTrue(state["present"])
+        self.assertTrue(history)
+
+    def test_probe2_65(self):
+        state, _history = self._decode("probe2.bin")
+        self.assertEqual(state["level"], 65)
+        self.assertEqual(state["charge"], 0)
+        self.assertFalse(state["charging"])
+
+    def test_probe1v_61(self):
+        state, _history = self._decode("probe1v.bin")
+        self.assertEqual(state["level"], 61)
+        self.assertEqual(state["charge"], 0)
+
+    def test_probe1v_b_61_then_60(self):
+        state, history = self._decode("probe1v_b.bin")
+        levels = [item["level"] for item in history if item["have_level"]]
+        self.assertIn(61, levels)
+        self.assertEqual(state["level"], 60)
+        self.assertEqual(state["charge"], 0)
+        self.assertFalse(state["charging"])
+
+    def test_early_bad_checksum_is_ignored(self):
+        path = os.path.join(FIXTURES, "probe.bin")
+        with open(path, "rb") as fh:
+            blob = fh.read()
+        # Second record holds AA 03 02 1A C6, whose sum is not C6.
+        pkt = blob[12 + 12 + 256 : 12 + 12 + 256 + 256]
+        self.assertEqual(pkt[68:73], bytes.fromhex("aa03021ac6"))
+        self.assertFalse(mcu_checksum_ok(pkt[68:73]))
+        updated, state = apply_ep4_packet(pkt, empty_battery())
+        self.assertFalse(updated)
+        self.assertFalse(state["have_charge"])
+
+
+class EdgeCaseDecodeTests(unittest.TestCase):
+    def test_charging_states(self):
+        self.assertFalse(battery_charging(0))
+        self.assertTrue(battery_charging(1))
+        self.assertTrue(battery_charging(2))
+        self.assertFalse(battery_charging(3))
+        payload = _sum(bytes.fromhex("aa03020100")) + _sum(bytes.fromhex("aa04522a2800"))
+        updated, state = apply_ep4_packet(_agpf(payload), empty_battery())
+        self.assertTrue(updated)
+        self.assertEqual(state["level"], 42)
+        self.assertEqual(state["charge"], 1)
+        self.assertTrue(state["charging"])
+
+        payload = _sum(bytes.fromhex("aa03020300")) + _sum(bytes.fromhex("aa04522a2800"))
+        _updated, state = apply_ep4_packet(_agpf(payload), empty_battery())
+        self.assertEqual(state["charge"], 3)
+        self.assertFalse(state["charging"])
+
+    def test_no_battery_ffff(self):
+        self.assertEqual(battery_level_from_pair(0xFF, 0xFF), BATTERY_NONE)
+        self.assertEqual(battery_level_from_pair(110, 4), BATTERY_NONE)
+        payload = _sum(bytes.fromhex("aa03020000")) + _sum(bytes.fromhex("aa0452ffff00"))
+        _updated, state = apply_ep4_packet(_agpf(payload), empty_battery())
+        self.assertEqual(state["level"], 110)
+        self.assertFalse(state["present"])
+
+    def test_bad_checksum_does_not_update(self):
+        payload = bytes.fromhex("aa03020000") + bytes.fromhex("aa04522a28ff")
+        updated, state = apply_ep4_packet(_agpf(payload), empty_battery())
+        self.assertFalse(updated)
+        self.assertFalse(state["have_level"])
+
+    def test_vto_offset_fallback(self):
+        payload = _sum(bytes.fromhex("aa03020000")) + _sum(bytes.fromhex("aa0452373700"))
+        updated, state = apply_ep4_packet(_agpf(payload, vto=True), empty_battery())
+        self.assertTrue(updated)
+        self.assertEqual(state["level"], 55)
+        self.assertTrue(state["present"])
+
+    def test_driver_line_parser(self):
+        parsed = parse_driver_line(
+            "sr: micsig-vto2004: VTO battery level=66 charge=0 charging=0 present=1"
+        )
+        self.assertEqual(parsed["level"], 66)
+        self.assertTrue(parsed["present"])
+        hidden = parse_driver_line("VTO battery level=110 charge=0 charging=0 present=0")
+        self.assertFalse(hidden["present"])
+        self.assertIsNone(parse_driver_line("Waiting for a trigger."))
+
+
+class UiWarningTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _app()
+
+    def test_label_names_the_battery(self):
+        self.assertEqual(battery_label(38), "BAT 38%")
+        self.assertEqual(battery_label(38, charging=True), "⚡ BAT 38%")
+
+    def test_color_bands_and_hide(self):
+        self.assertEqual(battery_band(None), "hidden")
+        self.assertEqual(battery_band(110), "hidden")
+        self.assertEqual(battery_band(66), "healthy")
+        self.assertEqual(battery_band(51), "healthy")
+        self.assertEqual(battery_band(50), "mid")
+        self.assertEqual(battery_band(21), "mid")
+        self.assertEqual(battery_band(20), "low")
+        self.assertEqual(battery_band(10), "low")
+
+    def test_gauge_hides_until_valid_and_on_no_battery(self):
+        gauge = BatteryBorderGauge()
+        self.addCleanup(gauge.close)
+        self.assertFalse(gauge.isVisible())
+        gauge.set_reading(66, False, True)
+        self.assertTrue(gauge.isVisible())
+        gauge.set_reading(110, False, False)
+        self.assertFalse(gauge.isVisible())
+        gauge.set_reading(None, False, False)
+        self.assertFalse(gauge.isVisible())
+
+    def test_critical_warning_is_throttled(self):
+        warn = BatteryWarningState()
+        self.assertTrue(warn.update(9, False, True))
+        self.assertTrue(warn.visible)
+        self.assertFalse(warn.update(8, False, True))
+        warn.dismiss()
+        self.assertFalse(warn.visible)
+        self.assertFalse(warn.update(7, False, True))
+        self.assertFalse(warn.update(40, False, True))
+        self.assertTrue(warn.update(10, False, True))
+        self.assertFalse(warn.update(9, True, True))
+        text = critical_warning_text(9)
+        self.assertIn("way below where the battery should be", text)
+        self.assertIn("charge to at least 50%", text)
+        self.assertIn("come back", text)
+
+    def test_window_shows_border_gauge_for_live_usb_reading(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = QSettings(os.path.join(tmp.name, "scope.ini"), QSettings.Format.IniFormat)
+        win = OscilloscopeWindow(settings=settings, user_test_dir=os.path.join(tmp.name, "my_tests"))
+        self.addCleanup(win.close)
+        win.show()
+        win.hw_cb.setCurrentText("Live USB VTO2004")
+        self._app.processEvents()
+        self.assertFalse(win.battery_gauge.isVisible())
+        win.on_battery({"level": 66, "charge": 0, "charging": False, "present": True})
+        self._app.processEvents()
+        self.assertTrue(win.battery_gauge.isVisible())
+        win.on_battery({"level": 110, "charge": 0, "charging": False, "present": False})
+        self._app.processEvents()
+        self.assertFalse(win.battery_gauge.isVisible())
+
+
+if __name__ == "__main__":
+    unittest.main()

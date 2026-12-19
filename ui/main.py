@@ -80,6 +80,12 @@ from reference_math import (
     write_waveform_json,
     write_waveform_npz,
 )
+from battery_gauge import (
+    GAUGE_HEIGHT,
+    BatteryBorderGauge,
+    BatteryWarningState,
+    critical_warning_text,
+)
 from scope_backend import ScopeWorker
 from simulator import SimulatorWorker
 from stm32_backend import STM32Worker
@@ -220,6 +226,9 @@ class OscilloscopeWindow(QMainWindow):
             worker.frame_ready.connect(self._queue_live_frame)
             worker.status_changed.connect(self.on_status)
             worker.error_occurred.connect(self.on_error)
+        self.usb_worker.battery_changed.connect(self.on_battery)
+        self._battery_warn = BatteryWarningState()
+        self._battery_dlg = None
 
         self._docks = {}
         self._build_central()
@@ -227,6 +236,9 @@ class OscilloscopeWindow(QMainWindow):
         self._build_toolbar()
         self._build_menus()
         self._build_statusbar()
+        self.battery_gauge = BatteryBorderGauge(self)
+        self.battery_gauge.setGeometry(0, 0, self.width(), GAUGE_HEIGHT)
+        self.battery_gauge.raise_()
         self._install_docks()
         self._restore_layout()
         self._sync_trigger_line()
@@ -929,6 +941,12 @@ class OscilloscopeWindow(QMainWindow):
                 self.act_full.blockSignals(False)
         super().changeEvent(event)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "battery_gauge"):
+            self.battery_gauge.setGeometry(0, 0, self.width(), GAUGE_HEIGHT)
+            self.battery_gauge.raise_()
+
     def _save_layout(self):
         self._qs.setValue("geometry", self.saveGeometry())
         self._qs.setValue("windowState", self.saveState())
@@ -962,6 +980,9 @@ class OscilloscopeWindow(QMainWindow):
             if hasattr(self, "_src_group"):
                 for act in self._src_group.actions():
                     act.setChecked(act.text() == self.hw_cb.currentText())
+            if hasattr(self, "battery_gauge"):
+                self.battery_gauge.clear()
+                self._battery_warn.reset()
             if was:
                 self.start_acq()
         finally:
@@ -1008,6 +1029,12 @@ class OscilloscopeWindow(QMainWindow):
                 pause()
             else:
                 worker.stop()
+        if hasattr(self, "battery_gauge"):
+            self.battery_gauge.clear()
+        self._battery_warn.reset()
+        if self._battery_dlg is not None:
+            self._battery_dlg.close()
+            self._battery_dlg = None
         self._status = "Stopping…"
         self._refresh_status()
 
@@ -1319,6 +1346,35 @@ class OscilloscopeWindow(QMainWindow):
     def on_error(self, msg):
         self._status = f"Error: {msg}"
         self._refresh_status()
+
+    def on_battery(self, reading):
+        if self.active_worker() is not self.usb_worker:
+            self.battery_gauge.clear()
+            return
+        present = bool(reading.get("present"))
+        level = reading.get("level")
+        charging = bool(reading.get("charging"))
+        self.battery_gauge.set_reading(level, charging, present)
+        if charging or not present:
+            if self._battery_dlg is not None:
+                self._battery_dlg.close()
+                self._battery_dlg = None
+        if self._battery_warn.update(level, charging, present):
+            self._show_critical_battery(level)
+        self.battery_gauge.raise_()
+
+    def _show_critical_battery(self, level):
+        if self._battery_dlg is not None:
+            self._battery_dlg.close()
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Scope battery")
+        box.setText(critical_warning_text(level))
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.setModal(False)
+        box.finished.connect(lambda _result: self._battery_warn.dismiss())
+        box.show()
+        self._battery_dlg = box
 
     def _refresh_status(self):
         if not hasattr(self, "status_lbl"):

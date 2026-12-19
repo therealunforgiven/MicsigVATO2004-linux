@@ -8,6 +8,11 @@ import zipfile
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
+_TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools"))
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
+
+from vto_ep4 import parse_driver_line  # noqa: E402
 from vto_stream import VtoFrameParser
 
 # sigrok-cli applies an unscoped --config list to the -g channel group.
@@ -47,6 +52,7 @@ class ScopeWorker(QThread):
     frame_ready = pyqtSignal(dict, float)
     status_changed = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
+    battery_changed = pyqtSignal(dict)
 
     def __init__(self, driver="micsig-vto2004"):
         super().__init__()
@@ -56,6 +62,7 @@ class ScopeWorker(QThread):
         self._paused = False
         self._active_sig = None
         self._proc = None
+        self._stderr_hold = ""
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._user_stop = False
@@ -338,9 +345,27 @@ class ScopeWorker(QThread):
             return True
         return waiting
 
+    def _note_battery(self, text):
+        if not text:
+            return
+        self._stderr_hold += text
+        lines = self._stderr_hold.split("\n")
+        self._stderr_hold = lines[-1]
+        latest = None
+        for line in lines[:-1]:
+            parsed = parse_driver_line(line)
+            if parsed:
+                latest = parsed
+        if latest:
+            self.battery_changed.emit(latest)
+
     def _report_exit(self, cap):
         _fresh, tail = self._pull_stderr(cap)
-        err = tail.strip()
+        lines = [
+            line for line in tail.splitlines()
+            if line.strip() and "VTO battery " not in line and "VTO charge byte=" not in line
+        ]
+        err = "\n".join(lines).strip()
         rc = cap.proc.returncode
         if rc == 0 and not err:
             return
@@ -413,8 +438,10 @@ class ScopeWorker(QThread):
                     waiting = False
                     self.status_changed.emit("Running (Live USB)")
                 fresh, _tail = self._pull_stderr(cap)
-                if fresh and "Waiting" in fresh:
-                    waiting = self._note_waiting(fresh, waiting)
+                if fresh:
+                    self._note_battery(fresh)
+                    if "Waiting" in fresh:
+                        waiting = self._note_waiting(fresh, waiting)
 
                 signature = self._command_signature()
                 if signature != active:
@@ -452,6 +479,9 @@ class ScopeWorker(QThread):
             if cap is not None:
                 self._send_child(cap, "quit")
                 self._close_capture(cap)
+            self.battery_changed.emit(
+                {"level": -1, "charge": -1, "charging": False, "present": False}
+            )
             if single_triggered and not self._user_stop:
                 self.status_changed.emit("Triggered (Single)")
             else:
