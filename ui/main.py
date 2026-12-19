@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QEvent, QSettings, Qt
+from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -144,7 +144,11 @@ The toolbar channel buttons use the same colors as the traces and stay in step w
 <p><b>Default Workspace</b> hides every dock and restores this layout.
 <b>View → Panels</b> toggles Controls, Channels &amp; Probes, Trigger, Measurements,
 the decoder table, reference / auto-verify, the graphing meter, and the test guide.
-Rulers, the grid, and the timebase + pan strip remember with the window.</p>
+Rulers, the grid, Hi-Res Display, and the timebase + pan strip remember with the window.
+The live trace uses peak-detect drawing so a narrow spike stays visible. <b>Hi-Res Display</b>
+is an optional display-only per-pixel average; measurements and saved captures stay on the raw samples.
+The Trigger dropdown starts at <b>Off</b> (free-run) and the orange TRIG line stays hidden until
+Auto, Normal, or Single is selected.</p>
 <h3>Tests</h3>
 <p>The Tests menu is built from <code>tests_catalog/</code>. Choosing a test loads channel,
 timebase, trigger, math, and decoder settings, opens the panels that test asks for,
@@ -196,6 +200,8 @@ class OscilloscopeWindow(QMainWindow):
         self._pan_follow = True
         self._last_traces = None
         self._last_rate = 0.0
+        self._pending_live_frame = None
+        self._live_flush_scheduled = False
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_dir = None
@@ -215,7 +221,9 @@ class OscilloscopeWindow(QMainWindow):
         self.sim_worker = SimulatorWorker()
         self.stm_worker = STM32Worker()
         for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
-            worker.frame_ready.connect(self.on_frame)
+            # Queue live frames and draw only the newest one. A slow paint must
+            # not pile frame_ready slots in front of Stop or the next trace.
+            worker.frame_ready.connect(self._queue_live_frame)
             worker.status_changed.connect(self.on_status)
             worker.error_occurred.connect(self.on_error)
         self.usb_worker.battery_changed.connect(self.on_battery)
@@ -233,6 +241,7 @@ class OscilloscopeWindow(QMainWindow):
         self.battery_gauge.raise_()
         self._install_docks()
         self._restore_layout()
+        self._sync_trigger_line()
         self.push_settings()
         notice = os.environ.get("MICSIG_UPDATE_NOTICE", "").strip()
         if notice:
@@ -310,9 +319,9 @@ class OscilloscopeWindow(QMainWindow):
         self.toolbar.addSeparator()
         self.toolbar.addWidget(QLabel(" Trigger "))
         self.mode_cb = QComboBox()
-        self.mode_cb.addItems(["No Trigger (Free-Run)", "Auto", "Normal", "Single"])
-        self.mode_cb.setCurrentText("Auto")
-        self.mode_cb.currentTextChanged.connect(self.push_settings)
+        self.mode_cb.addItems(["Off", "Auto", "Normal", "Single"])
+        self.mode_cb.setCurrentText("Off")
+        self.mode_cb.currentTextChanged.connect(self._on_trigger_mode_changed)
         self.toolbar.addWidget(self.mode_cb)
         self.toolbar.addSeparator()
         self.auto_scale_btn = QPushButton("Auto-Scale")
@@ -728,6 +737,15 @@ class OscilloscopeWindow(QMainWindow):
         self.act_grid.setCheckable(True)
         self.act_grid.setChecked(True)
         self.act_grid.toggled.connect(lambda on: self.view.showGrid(x=bool(on), y=bool(on), alpha=0.25))
+        self.act_hires = QAction("Hi-Res Display", self)
+        self.act_hires.setCheckable(True)
+        self.act_hires.setChecked(False)
+        self.act_hires.setToolTip(
+            "Display-only boxcar average for a quieter trace. "
+            "Measurements, cursors, and saved captures stay on the raw samples. "
+            "Leave this off to keep peak-detect drawing of every narrow spike."
+        )
+        self.act_hires.toggled.connect(self._on_hires_toggled)
         self.act_pan = QAction("Timebase Slider + Pan", self)
         self.act_pan.setCheckable(True)
         self.act_pan.setChecked(True)
@@ -738,6 +756,7 @@ class OscilloscopeWindow(QMainWindow):
         self.act_full.toggled.connect(self._toggle_fullscreen)
         menu.addAction(self.act_rulers)
         menu.addAction(self.act_grid)
+        menu.addAction(self.act_hires)
         menu.addAction(self.act_pan)
         menu.addSeparator()
         menu.addAction(self.act_full)
@@ -877,6 +896,9 @@ class OscilloscopeWindow(QMainWindow):
             rulers = self._qs.value("rulers", False) in (True, "true", "1", 1)
             self.act_rulers.setChecked(rulers)
             self.view.set_rulers_visible(rulers)
+            hires = self._qs.value("hires", False) in (True, "true", "1", 1)
+            self.act_hires.setChecked(hires)
+            self.view.set_hires_display(hires)
         else:
             self.view.showGrid(x=True, y=True, alpha=0.25)
 
@@ -887,6 +909,7 @@ class OscilloscopeWindow(QMainWindow):
         self._qs.remove("panBar")
         self._qs.remove("grid")
         self._qs.remove("rulers")
+        self._qs.remove("hires")
         if self.isFullScreen():
             self.act_full.setChecked(False)
         self._install_docks()
@@ -898,6 +921,8 @@ class OscilloscopeWindow(QMainWindow):
         self.view.showGrid(x=True, y=True, alpha=0.25)
         self.act_rulers.setChecked(False)
         self.view.set_rulers_visible(False)
+        self.act_hires.setChecked(False)
+        self.view.set_hires_display(False)
         self.resize(1360, 820)
         self._status = "Default workspace"
         self._refresh_status()
@@ -928,6 +953,7 @@ class OscilloscopeWindow(QMainWindow):
         self._qs.setValue("panBar", self.pan_bar.isVisible())
         self._qs.setValue("grid", self.act_grid.isChecked())
         self._qs.setValue("rulers", self.act_rulers.isChecked())
+        self._qs.setValue("hires", self.act_hires.isChecked())
         for key, field in (("notes_customer", "customer"), ("notes_vehicle", "vehicle"), ("notes_vin", "vin"), ("notes_body", "notes")):
             self._qs.setValue(key, self.session_notes.get(field, ""))
         self._qs.sync()
@@ -949,7 +975,7 @@ class OscilloscopeWindow(QMainWindow):
         self._hw_switching = True
         try:
             was = any(worker.isRunning() for worker in (self.usb_worker, self.sim_worker, self.stm_worker))
-            self.stop_acq()
+            self._shutdown_workers()
             self._wait_workers(1000)
             if hasattr(self, "_src_group"):
                 for act in self._src_group.actions():
@@ -981,16 +1007,28 @@ class OscilloscopeWindow(QMainWindow):
     def start_acq(self):
         self.push_settings()
         worker = self.active_worker()
-        if not worker.isRunning():
-            # Arm before start() so stop() during thread startup is not undone
-            # by run() forcing the flag back on.
-            worker.running = True
-            worker.start()
+        if worker.isRunning():
+            # Stop only paused the worker. Resume the warm session instead of
+            # waiting for a teardown that would drop this Run click.
+            resume = getattr(worker, "resume", None)
+            if resume is not None:
+                resume()
+            else:
+                worker.running = True
+            return
+        # Arm before start() so stop() during thread startup is not undone
+        # by run() forcing the flag back on.
+        worker.running = True
+        worker.start()
 
     def stop_acq(self):
-        self.usb_worker.stop()
-        self.sim_worker.stop()
-        self.stm_worker.stop()
+        self._pending_live_frame = None
+        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+            pause = getattr(worker, "pause", None)
+            if pause is not None:
+                pause()
+            else:
+                worker.stop()
         if hasattr(self, "battery_gauge"):
             self.battery_gauge.clear()
         self._battery_warn.reset()
@@ -999,6 +1037,39 @@ class OscilloscopeWindow(QMainWindow):
             self._battery_dlg = None
         self._status = "Stopping…"
         self._refresh_status()
+
+    def _shutdown_workers(self):
+        self._pending_live_frame = None
+        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+            shutdown = getattr(worker, "shutdown", None)
+            if shutdown is not None:
+                shutdown()
+            else:
+                worker.stop()
+
+    def _queue_live_frame(self, traces, rate):
+        """Keep only the newest live frame so Stop and menus stay reachable."""
+        self._pending_live_frame = (traces, rate)
+        if self._live_flush_scheduled:
+            return
+        self._live_flush_scheduled = True
+        QTimer.singleShot(0, self._flush_live_frame)
+
+    def _flush_live_frame(self):
+        self._live_flush_scheduled = False
+        pending = self._pending_live_frame
+        self._pending_live_frame = None
+        if pending is None:
+            return
+        try:
+            self.on_frame(pending[0], pending[1])
+        except Exception as exc:
+            # A display transform must never wedge acquisition or Stop.
+            self._status = f"Display error: {exc}"
+            self._refresh_status()
+        if self._pending_live_frame is not None and not self._live_flush_scheduled:
+            self._live_flush_scheduled = True
+            QTimer.singleShot(0, self._flush_live_frame)
 
     def _wait_workers(self, ms):
         """Let acquisition threads exit without freezing the window.
@@ -1081,6 +1152,7 @@ class OscilloscopeWindow(QMainWindow):
             traces, rate, enabled, mults,
             math_mode=self._math_mode,
             lowpass=self.act_lp.isChecked(),
+            hires=self.act_hires.isChecked(),
             timebase_us=tb_us,
             pan_pct=pan,
             volts_per_div=self._display_volts_per_div(enabled, mults),
@@ -1353,6 +1425,34 @@ class OscilloscopeWindow(QMainWindow):
             self._rulers = "Rulers off"
             self._refresh_status()
 
+    def _on_hires_toggled(self, on):
+        if getattr(self, "_hires_toggle_busy", False):
+            return
+        self._hires_toggle_busy = True
+        try:
+            self.view.set_hires_display(bool(on))
+            # Redraw the cached windows only. A full on_frame() while USB frames
+            # are queued can stall the GUI on a 100k–1M sample record.
+            if not self.view.redraw_cached_display():
+                self._redisplay()
+        except Exception as exc:
+            self._status = f"Display error: {exc}"
+            self._refresh_status()
+        finally:
+            self._hires_toggle_busy = False
+
+    def _trigger_is_off(self):
+        mode = self.mode_cb.currentText() if hasattr(self, "mode_cb") else "Off"
+        return mode in ("Off", "No Trigger (Free-Run)")
+
+    def _sync_trigger_line(self):
+        if hasattr(self, "view"):
+            self.view.set_trigger_visible(not self._trigger_is_off())
+
+    def _on_trigger_mode_changed(self, _text=None):
+        self._sync_trigger_line()
+        self.push_settings()
+
     def _on_rulers_moved(self, dv, dt, hz):
         self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
         self._refresh_status()
@@ -1514,6 +1614,7 @@ class OscilloscopeWindow(QMainWindow):
         self.lvl_spin.blockSignals(False)
         self.view.set_trigger_level(test.trigger.level)
         self._set_combo(self.mode_cb, test.trigger.mode)
+        self._sync_trigger_line()
         self._set_compare_preset("Off", redisplay=False)
         self._set_math(test.math, redisplay=False)
         self._set_decoder(test.decoder, test.decoder_baud)
@@ -1666,6 +1767,7 @@ class OscilloscopeWindow(QMainWindow):
         self._sim_signal = "cal"
         self._last_traces = None
         self._last_rate = 0.0
+        self._pending_live_frame = None
         self._set_compare_preset("Off", redisplay=False)
         self._set_math("Off", redisplay=False)
         self._set_decoder("Off", None)
@@ -1997,10 +2099,13 @@ class OscilloscopeWindow(QMainWindow):
         if timebase and self.tb_cb.findText(str(timebase)) >= 0:
             self._set_timebase(str(timebase))
         mode = settings.get("trigger_mode")
+        if str(mode) in ("No Trigger (Free-Run)", "Off"):
+            mode = "Off"
         if mode and self.mode_cb.findText(str(mode)) >= 0:
             self.mode_cb.blockSignals(True)
             self.mode_cb.setCurrentText(str(mode))
             self.mode_cb.blockSignals(False)
+            self._sync_trigger_line()
         source = settings.get("trigger_source")
         if source and self.src_cb.findText(str(source)) >= 0:
             self._set_combo(self.src_cb, str(source))
@@ -2248,7 +2353,7 @@ class OscilloscopeWindow(QMainWindow):
         if app is not None:
             app.removeEventFilter(self)
         self._save_layout()
-        self.stop_acq()
+        self._shutdown_workers()
         self._wait_workers(1500)
         event.accept()
 
