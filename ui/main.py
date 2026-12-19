@@ -138,7 +138,9 @@ The toolbar channel buttons use the same colors as the traces and stay in step w
 <p><b>Default Workspace</b> hides every dock and restores this layout.
 <b>View → Panels</b> toggles Controls, Channels &amp; Probes, Trigger, Measurements,
 the decoder table, reference / auto-verify, the graphing meter, and the test guide.
-Rulers, the grid, and the timebase + pan strip remember with the window.</p>
+Rulers, the grid, Hi-Res Display, and the timebase + pan strip remember with the window.
+The live trace uses peak-detect drawing so a narrow spike stays visible. <b>Hi-Res Display</b>
+is an optional display-only boxcar average; measurements and saved captures stay on the raw samples.</p>
 <h3>Tests</h3>
 <p>The Tests menu is built from <code>tests_catalog/</code>. Choosing a test loads channel,
 timebase, trigger, math, and decoder settings, opens the panels that test asks for,
@@ -716,6 +718,15 @@ class OscilloscopeWindow(QMainWindow):
         self.act_grid.setCheckable(True)
         self.act_grid.setChecked(True)
         self.act_grid.toggled.connect(lambda on: self.view.showGrid(x=bool(on), y=bool(on), alpha=0.25))
+        self.act_hires = QAction("Hi-Res Display", self)
+        self.act_hires.setCheckable(True)
+        self.act_hires.setChecked(False)
+        self.act_hires.setToolTip(
+            "Display-only boxcar average for a quieter trace. "
+            "Measurements, cursors, and saved captures stay on the raw samples. "
+            "Leave this off to keep peak-detect drawing of every narrow spike."
+        )
+        self.act_hires.toggled.connect(self._on_hires_toggled)
         self.act_pan = QAction("Timebase Slider + Pan", self)
         self.act_pan.setCheckable(True)
         self.act_pan.setChecked(True)
@@ -726,6 +737,7 @@ class OscilloscopeWindow(QMainWindow):
         self.act_full.toggled.connect(self._toggle_fullscreen)
         menu.addAction(self.act_rulers)
         menu.addAction(self.act_grid)
+        menu.addAction(self.act_hires)
         menu.addAction(self.act_pan)
         menu.addSeparator()
         menu.addAction(self.act_full)
@@ -865,6 +877,9 @@ class OscilloscopeWindow(QMainWindow):
             rulers = self._qs.value("rulers", False) in (True, "true", "1", 1)
             self.act_rulers.setChecked(rulers)
             self.view.set_rulers_visible(rulers)
+            hires = self._qs.value("hires", False) in (True, "true", "1", 1)
+            self.act_hires.setChecked(hires)
+            self.view.set_hires_display(hires)
         else:
             self.view.showGrid(x=True, y=True, alpha=0.25)
 
@@ -875,6 +890,7 @@ class OscilloscopeWindow(QMainWindow):
         self._qs.remove("panBar")
         self._qs.remove("grid")
         self._qs.remove("rulers")
+        self._qs.remove("hires")
         if self.isFullScreen():
             self.act_full.setChecked(False)
         self._install_docks()
@@ -886,6 +902,8 @@ class OscilloscopeWindow(QMainWindow):
         self.view.showGrid(x=True, y=True, alpha=0.25)
         self.act_rulers.setChecked(False)
         self.view.set_rulers_visible(False)
+        self.act_hires.setChecked(False)
+        self.view.set_hires_display(False)
         self.resize(1360, 820)
         self._status = "Default workspace"
         self._refresh_status()
@@ -910,6 +928,7 @@ class OscilloscopeWindow(QMainWindow):
         self._qs.setValue("panBar", self.pan_bar.isVisible())
         self._qs.setValue("grid", self.act_grid.isChecked())
         self._qs.setValue("rulers", self.act_rulers.isChecked())
+        self._qs.setValue("hires", self.act_hires.isChecked())
         for key, field in (("notes_customer", "customer"), ("notes_vehicle", "vehicle"), ("notes_vin", "vin"), ("notes_body", "notes")):
             self._qs.setValue(key, self.session_notes.get(field, ""))
         self._qs.sync()
@@ -1054,6 +1073,7 @@ class OscilloscopeWindow(QMainWindow):
             traces, rate, enabled, mults,
             math_mode=self._math_mode,
             lowpass=self.act_lp.isChecked(),
+            hires=self.act_hires.isChecked(),
             timebase_us=tb_us,
             pan_pct=pan,
             volts_per_div=self._display_volts_per_div(enabled, mults),
@@ -1296,6 +1316,10 @@ class OscilloscopeWindow(QMainWindow):
         if not on:
             self._rulers = "Rulers off"
             self._refresh_status()
+
+    def _on_hires_toggled(self, on):
+        self.view.set_hires_display(bool(on))
+        self._redisplay()
 
     def _on_rulers_moved(self, dv, dt, hz):
         self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"

@@ -1,0 +1,195 @@
+"""Live trace drawing: peak-detect, stroke, and display-only Hi-Res."""
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ui"))
+
+import numpy as np
+from PyQt6.QtCore import QSettings, Qt
+from PyQt6.QtWidgets import QApplication
+
+from main import OscilloscopeWindow  # noqa: E402
+from waveform_view import (  # noqa: E402
+    CHANNEL_PEN_WIDTH,
+    DISPLAY_POINT_LIMIT,
+    WaveformView,
+    _downsample,
+    _peak_indices,
+    _subsample_for_verify,
+    hires_boxcar,
+)
+
+
+def _app():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    return app
+
+
+class PeakDetectTests(unittest.TestCase):
+    def test_peak_keeps_a_one_sample_spike_that_stride_skips(self):
+        y = np.zeros(20000, dtype=np.float64)
+        spike_at = 4203  # 4203 % 5 == 3, so y[::5] never lands on it
+        y[spike_at] = 9.5
+        y[9107] = -8.25
+        stride, step = _subsample_for_verify(y)
+        self.assertEqual(step, 5)
+        self.assertLess(float(np.max(stride)), 1.0)
+        self.assertGreater(float(np.min(stride)), -1.0)
+
+        idx = _peak_indices(y, bins=1000)
+        drawn = y[idx]
+        self.assertIn(spike_at, idx)
+        self.assertAlmostEqual(float(np.max(drawn)), 9.5)
+        self.assertAlmostEqual(float(np.min(drawn)), -8.25)
+        self.assertTrue(np.all(np.diff(idx) >= 0))
+        self.assertLessEqual(len(idx), DISPLAY_POINT_LIMIT + 2)
+
+    def test_peak_preserves_window_extrema(self):
+        rng = np.random.default_rng(7)
+        y = rng.normal(0.0, 1.0, 50000)
+        y[123] = 12.0
+        y[40001] = -11.0
+        idx = _peak_indices(y, bins=800)
+        drawn = y[idx]
+        self.assertAlmostEqual(float(np.max(drawn)), float(np.max(y)))
+        self.assertAlmostEqual(float(np.min(drawn)), float(np.min(y)))
+
+    def test_short_trace_is_not_thinned(self):
+        y = np.linspace(-1.0, 1.0, 400)
+        idx = _peak_indices(y, bins=1000)
+        np.testing.assert_array_equal(idx, np.arange(400))
+
+    def test_downsample_helper_keeps_time_and_spike(self):
+        t = np.arange(12000, dtype=np.float64) * 1e-6
+        y = np.sin(2 * np.pi * t * 1000.0)
+        y[7777] = 4.0
+        td, yd = _downsample(t, y, limit=2000)
+        self.assertEqual(len(td), len(yd))
+        self.assertAlmostEqual(float(np.max(yd)), 4.0)
+        self.assertGreaterEqual(float(td[0]), float(t[0]))
+        self.assertLessEqual(float(td[-1]), float(t[-1]))
+
+    def test_peak_indices_are_cheap_on_a_live_frame(self):
+        y = np.random.default_rng(1).normal(0.0, 1.0, 100_000)
+        y[50_000] = 6.0
+        start = time.perf_counter()
+        idx = _peak_indices(y, bins=1200)
+        elapsed = time.perf_counter() - start
+        self.assertIn(50_000, idx)
+        self.assertLess(elapsed, 0.025, f"peak detect took {elapsed:.4f}s")
+
+
+class HiResHelperTests(unittest.TestCase):
+    def test_boxcar_quiets_noise_without_changing_length(self):
+        rng = np.random.default_rng(2)
+        raw = rng.normal(0.0, 1.0, 4000)
+        smooth = hires_boxcar(raw, width=5)
+        self.assertEqual(len(smooth), len(raw))
+        self.assertLess(float(np.std(smooth)), float(np.std(raw)) * 0.7)
+
+    def test_boxcar_is_a_noop_on_short_or_disabled_windows(self):
+        y = np.array([1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(hires_boxcar(y, width=5), y)
+        np.testing.assert_array_equal(hires_boxcar(np.arange(20.0), width=1), np.arange(20.0))
+
+
+class TraceRenderWindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = _app()
+
+    def _window(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = QSettings(os.path.join(tmp.name, "scope.ini"), QSettings.Format.IniFormat)
+        win = OscilloscopeWindow(settings=settings, user_test_dir=os.path.join(tmp.name, "my"))
+        self.addCleanup(win.close)
+        win.show()
+        win.resize(1360, 820)
+        self._app.processEvents()
+        return win
+
+    def test_channel_pen_is_cosmetic_antialiased_and_slightly_finer(self):
+        view = WaveformView()
+        self.addCleanup(view.close)
+        curve = view.curves["CH1"]
+        pen = curve.opts["pen"]
+        self.assertTrue(curve.opts.get("antialias"))
+        self.assertTrue(curve.opts.get("clipToView"))
+        self.assertTrue(pen.isCosmetic())
+        self.assertAlmostEqual(pen.widthF(), CHANNEL_PEN_WIDTH)
+        self.assertLess(CHANNEL_PEN_WIDTH, 1.6)
+        self.assertEqual(pen.capStyle(), Qt.PenCapStyle.RoundCap)
+        self.assertEqual(pen.joinStyle(), Qt.PenJoinStyle.RoundJoin)
+        self.assertFalse(view._hires_display)
+
+    def test_view_menu_hires_defaults_off_and_is_labeled(self):
+        win = self._window()
+        self.assertTrue(hasattr(win, "act_hires"))
+        self.assertEqual(win.act_hires.text().replace("&", ""), "Hi-Res Display")
+        self.assertTrue(win.act_hires.isCheckable())
+        self.assertFalse(win.act_hires.isChecked())
+        self.assertIn("raw samples", win.act_hires.toolTip())
+        view_menu = None
+        for action in win.menuBar().actions():
+            if action.text().replace("&", "") == "View":
+                view_menu = action.menu()
+        self.assertIsNotNone(view_menu)
+        labels = [act.text().replace("&", "") for act in view_menu.actions()]
+        self.assertIn("Hi-Res Display", labels)
+
+    def test_hires_toggle_does_not_change_measurements_or_verify_series(self):
+        win = self._window()
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        rng = np.random.default_rng(4)
+        n = 20000
+        rate = 2_000_000.0
+        t = np.arange(n) / rate
+        y = 1.5 * np.sin(2 * np.pi * 800.0 * t) + rng.normal(0.0, 0.08, n)
+        y[4203] = 7.0
+        stats_raw = win.on_frame({"CH1": y}, rate)
+        self._app.processEvents()
+        raw_metrics = dict(stats_raw["CH1"])
+        verify_t, verify_y = win.view._last_ch1
+        drawn_raw = np.asarray(win.view._export["CH1"][1], dtype=np.float64)
+        self.assertAlmostEqual(float(np.max(drawn_raw)), 7.0)
+
+        win.act_hires.setChecked(True)
+        self._app.processEvents()
+        stats_hires = win.on_frame({"CH1": y}, rate)
+        self._app.processEvents()
+        for key in ("vpp", "vrms", "vmean", "duty", "freq", "vmin", "vmax"):
+            self.assertEqual(stats_hires["CH1"][key], raw_metrics[key], key)
+        np.testing.assert_array_equal(win.view._last_ch1[0], verify_t)
+        np.testing.assert_array_equal(win.view._last_ch1[1], verify_y)
+        drawn_hires = np.asarray(win.view._export["CH1"][1], dtype=np.float64)
+        # Hi-Res is display-only, so the drawn spike is averaged down.
+        self.assertLess(float(np.max(drawn_hires)), 7.0)
+        self.assertGreater(float(np.max(drawn_hires)), 1.5)
+
+        win.act_hires.setChecked(False)
+        stats_back = win.on_frame({"CH1": y}, rate)
+        self.assertEqual(stats_back["CH1"]["vpp"], raw_metrics["vpp"])
+        self.assertAlmostEqual(float(np.max(win.view._export["CH1"][1])), 7.0)
+
+    def test_saved_reference_still_uses_the_verify_series(self):
+        win = self._window()
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        y = np.linspace(-1.0, 1.0, 8000)
+        win.on_frame({"CH1": y}, 1_000_000.0)
+        path = os.path.join(tempfile.mkdtemp(), "ref.npz")
+        self.assertTrue(win.view.save_reference_npz(path))
+        saved = np.load(path)
+        _t, expected = win.view._last_ch1
+        np.testing.assert_allclose(saved["y"], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

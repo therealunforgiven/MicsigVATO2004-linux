@@ -37,8 +37,72 @@ CH_COLORS = {
 
 _CHANNEL_NAMES = ("CH1", "CH2", "CH3", "CH4")
 
+# Live traces stay inside the previous 4000-point draw budget. Peak detect
+# emits a min/max pair per bin, so the bin count is half that budget.
+DISPLAY_POINT_LIMIT = 4000
+CHANNEL_PEN_WIDTH = 1.35
+HIRES_BOXCAR = 5
 
-def _downsample(t, y, limit=4000):
+
+def _trace_pen(color, width, style=None):
+    """Cosmetic pixel pen with round caps so dense segments stay sharp."""
+    kwargs = {"color": color, "width": float(width), "cosmetic": True}
+    if style is not None:
+        kwargs["style"] = style
+    pen = pg.mkPen(**kwargs)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
+def _peak_indices(y, bins):
+    """Return sample indices that keep every bin's min and max.
+
+    A one-sample spike is the min or the max of its bin, so it stays on
+    screen. Indices stay in time order and the draw budget is ``2 * bins``.
+    """
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = int(len(y))
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    bins = int(max(1, bins))
+    if n <= bins * 2:
+        return np.arange(n, dtype=np.int64)
+    step = n // bins
+    if step < 2:
+        return np.arange(n, dtype=np.int64)
+    cut = bins * step
+    yb = y[:cut].reshape(bins, step)
+    finite = np.isfinite(yb)
+    imin = np.argmin(np.where(finite, yb, np.inf), axis=1)
+    imax = np.argmax(np.where(finite, yb, -np.inf), axis=1)
+    base = np.arange(bins, dtype=np.int64) * step
+    first = base + np.minimum(imin, imax)
+    second = base + np.maximum(imin, imax)
+    paired = np.empty(bins * 2, dtype=np.int64)
+    paired[0::2] = first
+    paired[1::2] = second
+    keep = np.ones(bins * 2, dtype=bool)
+    keep[1::2] = first != second
+    idx = paired[keep]
+    if cut < n:
+        tail = y[cut:]
+        finite_tail = np.isfinite(tail)
+        if np.any(finite_tail):
+            tmin = int(np.argmin(np.where(finite_tail, tail, np.inf)))
+            tmax = int(np.argmax(np.where(finite_tail, tail, -np.inf)))
+            extra = np.unique(np.array([cut + min(tmin, tmax), cut + max(tmin, tmax)], dtype=np.int64))
+            idx = np.concatenate((idx, extra))
+        else:
+            idx = np.concatenate((idx, np.array([n - 1], dtype=np.int64)))
+    if idx[-1] != n - 1:
+        idx = np.concatenate((idx, np.array([n - 1], dtype=np.int64)))
+    if idx[0] != 0:
+        idx = np.concatenate((np.array([0], dtype=np.int64), idx))
+    return idx
+
+
+def _downsample(t, y, limit=DISPLAY_POINT_LIMIT):
     """Thin a trace for display without dropping a narrow spike or excursion."""
     t = np.asarray(t, dtype=np.float64).reshape(-1)
     y = np.asarray(y, dtype=np.float64).reshape(-1)
@@ -46,17 +110,27 @@ def _downsample(t, y, limit=4000):
     t, y = t[:n], y[:n]
     if n <= limit or n == 0:
         return t, y
-    step = (n + limit - 1) // limit
-    bins = n // step
-    if bins < 2:
-        return t, y
-    cut = bins * step
-    tb = t[:cut].reshape(bins, step)
-    yb = y[:cut].reshape(bins, step)
-    score = np.where(np.isfinite(yb), np.abs(yb), -1.0)
-    pick = np.argmax(score, axis=1)
-    rows = np.arange(bins)
-    return tb[rows, pick], yb[rows, pick]
+    idx = _peak_indices(y, bins=max(2, int(limit) // 2))
+    return t[idx], y[idx]
+
+
+def hires_boxcar(y, width=HIRES_BOXCAR):
+    """Display-only moving average. Callers must keep measurements on ``y``."""
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    width = int(width)
+    if width < 3 or len(y) < width:
+        return y
+    if width % 2 == 0:
+        width += 1
+    kernel = np.ones(width, dtype=np.float64) / float(width)
+    return np.convolve(y, kernel, mode="same")
+
+
+def _subsample_for_verify(y, limit=DISPLAY_POINT_LIMIT):
+    """Keep the previous every-Nth thinning used by auto-verify and Save Ref."""
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    step = max(1, len(y) // int(limit))
+    return y[::step], step
 
 
 class LevelAxis(pg.AxisItem):
@@ -90,17 +164,23 @@ class WaveformView(pg.PlotWidget):
         self.setMenuEnabled(False)
 
         self.curves = {}
+        self._hires_display = False
         for name, color in CH_COLORS.items():
             if name in ("REF", "REFA", "REFB"):
-                pen = pg.mkPen(color=color, width=1.7, style=Qt.PenStyle.DashLine)
+                pen = _trace_pen(color, 1.45, Qt.PenStyle.DashLine)
             elif name == "ERR":
-                pen = pg.mkPen(color=color, width=2.3)
+                pen = _trace_pen(color, 2.0)
             elif name == "MATH":
-                pen = pg.mkPen(color=color, width=2.1)
+                pen = _trace_pen(color, 1.8)
             else:
-                pen = pg.mkPen(color=color, width=1.6)
+                pen = _trace_pen(color, CHANNEL_PEN_WIDTH)
             kwargs = {"connect": "finite"} if name == "ERR" else {}
-            self.curves[name] = self.plot([], [], pen=pen, name=name, **kwargs)
+            # Antialias the stroke only. Grid and axes stay unfiltered so the
+            # graticule does not go soft. clipToView skips off-screen segments.
+            self.curves[name] = self.plot(
+                [], [], pen=pen, name=name, antialias=True, **kwargs
+            )
+            self.curves[name].setClipToView(True)
             self.curves[name].setZValue({"REFA": 3, "REFB": 3, "REF": 3, "MATH": 5, "ERR": 6}.get(name, 1))
 
         self._last_ch1 = (None, None)
@@ -490,6 +570,39 @@ class WaveformView(pg.PlotWidget):
         pad = max(0.0, (float(span) - data_span) / 2.0)
         return t + pad
 
+    def _times_for_indices(self, indices, n_window, dt, span):
+        """Map raw window indices onto the centered display timebase."""
+        indices = np.asarray(indices, dtype=np.float64).reshape(-1)
+        if len(indices) == 0:
+            return np.zeros(0)
+        data_span = float(max(0, int(n_window) - 1)) * float(dt)
+        pad = max(0.0, (float(span) - data_span) / 2.0)
+        return indices * float(dt) + pad
+
+    def _display_bins(self):
+        """One min/max pair per pixel, capped at the previous draw budget."""
+        width = 0
+        try:
+            width = int(self.getViewBox().width())
+        except Exception:
+            width = 0
+        if width < 64:
+            width = int(self.width()) if self.width() else 1000
+        return int(max(200, min(DISPLAY_POINT_LIMIT // 2, width)))
+
+    def set_hires_display(self, enabled):
+        """Toggle display-only Hi-Res averaging. Measurements stay on the raw window."""
+        self._hires_display = bool(enabled)
+
+    def _display_series(self, y_win, dt, span):
+        """Peak-detect a window for drawing. Optional Hi-Res never feeds metrics."""
+        y_draw = np.asarray(y_win, dtype=np.float64).reshape(-1)
+        if self._hires_display:
+            y_draw = hires_boxcar(y_draw)
+        idx = _peak_indices(y_draw, self._display_bins())
+        t = self._times_for_indices(idx, len(y_win), dt, span)
+        return t, y_draw[idx]
+
     def apply_display_scale(self, time_span, volts_per_div, y_values=None, lock_vertical=False):
         """Lock the grid to the timebase and V/div so the trace cannot walk away.
 
@@ -530,13 +643,15 @@ class WaveformView(pg.PlotWidget):
         self._y_spacing = abs(y1 - y0) / 8.0
         self._refresh_trigger_label()
 
-    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None):
+    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None):
         stats = {}
         scaled = {}
         export = {}
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
         span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
         self._screen_span = span
+        if hires is not None:
+            self._hires_display = bool(hires)
         self._channel_windows = {}
         self._source_bank = {}
         view = self.getViewBox()
@@ -563,13 +678,15 @@ class WaveformView(pg.PlotWidget):
             self._channel_windows[name] = y_win
             t_full = self._display_time(len(y_win), dt, 1, span)
             self._source_bank[name] = (t_full, np.asarray(y_win, dtype=np.float64))
-            step = max(1, len(y_win) // 4000)
-            y_vis = y_win[::step]
-            t = self._display_time(len(y_vis), dt, step, span)
-            self.curves[name].setData(t, y_vis)
-            export[name] = (t, y_vis)
+            t, y_draw = self._display_series(y_win, dt, span)
+            self.curves[name].setData(t, y_draw)
+            export[name] = (t, y_draw)
             if name == "CH1":
-                self._last_ch1 = (t, y_vis)
+                # Auto-verify and Save Ref keep the previous every-Nth series so
+                # those scores and files do not change with the sharper draw path.
+                y_vis, step = _subsample_for_verify(y_win)
+                t_vis = self._display_time(len(y_vis), dt, step, span)
+                self._last_ch1 = (t_vis, y_vis)
             stats[name] = self._calc_metrics(y_win, sample_rate)
 
         self._paint_ref_slot("A")
@@ -665,10 +782,8 @@ class WaveformView(pg.PlotWidget):
             else:
                 return None
         y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
-        step = max(1, len(y_win) // 4000)
-        y_vis = y_win[::step]
         span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
-        t = self._display_time(len(y_vis), dt, step, span)
+        t, y_vis = self._display_series(y_win, dt, span)
         return t, y_vis, y_win
 
     def _estimate_freq(self, y, sample_rate):
