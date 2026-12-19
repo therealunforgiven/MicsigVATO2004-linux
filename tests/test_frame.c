@@ -159,6 +159,195 @@ static void build_flat_block(uint8_t *buf)
 	put_u16(buf, 0, crc);
 }
 
+static uint8_t *read_all(const char *path, size_t *len)
+{
+	FILE *fp;
+	uint8_t *buf;
+	long n;
+
+	fp = fopen(path, "rb");
+	if (!fp)
+		return NULL;
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	n = ftell(fp);
+	if (n < 0) {
+		fclose(fp);
+		return NULL;
+	}
+	rewind(fp);
+	buf = malloc((size_t)n);
+	if (!buf) {
+		fclose(fp);
+		return NULL;
+	}
+	if (fread(buf, 1, (size_t)n, fp) != (size_t)n) {
+		free(buf);
+		fclose(fp);
+		return NULL;
+	}
+	fclose(fp);
+	*len = (size_t)n;
+	return buf;
+}
+
+static void apply_capture(const char *path, struct vto_battery *st,
+		int *saw_61)
+{
+	uint8_t *blob;
+	size_t len, off;
+
+	blob = read_all(path, &len);
+	if (!blob) {
+		fprintf(stderr, "FAIL missing capture %s\n", path);
+		g_failed++;
+		return;
+	}
+	vto_battery_clear(st);
+	if (saw_61)
+		*saw_61 = 0;
+	off = 0;
+	while (off + 12 + VTO_EP4_BYTES <= len) {
+		const uint8_t *pkt = blob + off + 12;
+
+		if (vto_ep4_apply(pkt, VTO_EP4_BYTES, st) && saw_61 &&
+				st->have_level && st->level == 61)
+			*saw_61 = 1;
+		off += 12 + VTO_EP4_BYTES;
+	}
+	free(blob);
+}
+
+static void put_mcu_sum(uint8_t *pkt, unsigned n)
+{
+	pkt[n - 1] = vto_mcu_sum8(pkt, n - 1);
+}
+
+static void fill_agpf(uint8_t *pkt, unsigned len_off, unsigned data_off,
+		const uint8_t *payload, unsigned plen)
+{
+	memset(pkt, 0, VTO_EP4_BYTES);
+	pkt[0] = 'A';
+	pkt[1] = 'G';
+	pkt[2] = 'P';
+	pkt[3] = 'F';
+	put_u32(pkt, len_off, plen);
+	memcpy(pkt + data_off, payload, plen);
+}
+
+static void test_battery(void)
+{
+	uint8_t poll[8];
+	uint8_t pkt[VTO_EP4_BYTES];
+	uint8_t payload[16];
+	struct vto_battery st;
+	int saw_61;
+
+	expect_int("charge poll len", (int)vto_mcu_charge_poll(poll, sizeof(poll)), 5);
+	expect_int("charge poll0", poll[0], 0xaa);
+	expect_int("charge poll cmd", poll[3], 0x1d);
+	expect_int("charge poll sum", poll[4], 0xcb);
+	expect_int("battery poll len", (int)vto_mcu_battery_poll(poll, sizeof(poll)), 6);
+	expect_int("battery poll cmd", poll[2], 0x51);
+	expect_int("battery poll sum", poll[5], 0xd5);
+	expect_int("poweroff detect",
+		vto_mcu_is_poweroff((const uint8_t *)"\xaa\x03\x01\x1b\xc9", 5), 1);
+	expect_int("charge poll is not poweroff",
+		vto_mcu_is_poweroff((const uint8_t *)"\xaa\x03\x01\x1d\xcb", 5), 0);
+	expect_int("charging 0", vto_battery_charging(0), 0);
+	expect_int("charging 1", vto_battery_charging(1), 1);
+	expect_int("charging 2", vto_battery_charging(2), 1);
+	expect_int("charging 3", vto_battery_charging(3), 0);
+	expect_int("level max", vto_battery_level_from_pair(60, 66), 66);
+	expect_int("level ff", vto_battery_level_from_pair(0xff, 0xff), 110);
+	expect_int("level 110", vto_battery_level_from_pair(110, 10), 110);
+
+	apply_capture("tests/fixtures/ep4/probe.bin", &st, NULL);
+	expect_int("probe level", st.level, 66);
+	expect_int("probe charge", st.charge, 0);
+	expect_int("probe charging", st.charging, 0);
+	expect_int("probe present", st.present, 1);
+
+	apply_capture("tests/fixtures/ep4/probe2.bin", &st, NULL);
+	expect_int("probe2 level", st.level, 65);
+	expect_int("probe2 charge", st.charge, 0);
+
+	apply_capture("tests/fixtures/ep4/probe1v.bin", &st, NULL);
+	expect_int("probe1v level", st.level, 61);
+	expect_int("probe1v charge", st.charge, 0);
+
+	apply_capture("tests/fixtures/ep4/probe1v_b.bin", &st, &saw_61);
+	expect_int("probe1v_b saw 61", saw_61, 1);
+	expect_int("probe1v_b level", st.level, 60);
+	expect_int("probe1v_b charge", st.charge, 0);
+	expect_int("probe1v_b charging", st.charging, 0);
+
+	/* Early AA 03 02 1A C6 fails the sum and must not become charge. */
+	vto_battery_clear(&st);
+	payload[0] = 0xaa;
+	payload[1] = 0x03;
+	payload[2] = 0x02;
+	payload[3] = 0x1a;
+	payload[4] = 0xc6;
+	fill_agpf(pkt, 64, 68, payload, 5);
+	expect_int("bad early checksum ignored", vto_ep4_apply(pkt, sizeof(pkt), &st), 0);
+	expect_int("bad early no charge", st.have_charge, 0);
+
+	payload[0] = 0xaa;
+	payload[1] = 0x03;
+	payload[2] = 0x02;
+	payload[3] = 0x01;
+	put_mcu_sum(payload, 5);
+	payload[5] = 0xaa;
+	payload[6] = 0x04;
+	payload[7] = 0x52;
+	payload[8] = 0x2a;
+	payload[9] = 0x28;
+	put_mcu_sum(payload + 5, 6);
+	fill_agpf(pkt, 64, 68, payload, 11);
+	vto_battery_clear(&st);
+	expect_int("charging packet", vto_ep4_apply(pkt, sizeof(pkt), &st), 1);
+	expect_int("charging level max", st.level, 42);
+	expect_int("charging flag", st.charging, 1);
+
+	payload[3] = 0x03;
+	put_mcu_sum(payload, 5);
+	fill_agpf(pkt, 64, 68, payload, 11);
+	vto_battery_clear(&st);
+	vto_ep4_apply(pkt, sizeof(pkt), &st);
+	expect_int("charge 3 is not charging", st.charging, 0);
+
+	payload[8] = 0xff;
+	payload[9] = 0xff;
+	put_mcu_sum(payload + 5, 6);
+	fill_agpf(pkt, 64, 68, payload, 11);
+	vto_battery_clear(&st);
+	vto_ep4_apply(pkt, sizeof(pkt), &st);
+	expect_int("no battery level", st.level, 110);
+	expect_int("no battery hidden", st.present, 0);
+
+	payload[10] ^= 0xff;
+	fill_agpf(pkt, 64, 68, payload, 11);
+	vto_battery_clear(&st);
+	/* Charge reply is still valid; the battery frame must be ignored. */
+	expect_int("bad battery checksum still sees charge",
+		vto_ep4_apply(pkt, sizeof(pkt), &st), 1);
+	expect_int("bad battery no level", st.have_level, 0);
+	expect_int("bad battery kept charge", st.have_charge, 1);
+
+	payload[8] = 0x37;
+	payload[9] = 0x37;
+	put_mcu_sum(payload + 5, 6);
+	payload[3] = 0x00;
+	put_mcu_sum(payload, 5);
+	fill_agpf(pkt, 128, 132, payload, 11);
+	vto_battery_clear(&st);
+	expect_int("vto fallback", vto_ep4_apply(pkt, sizeof(pkt), &st), 1);
+	expect_int("vto fallback level", st.level, 55);
+}
+
 int main(void)
 {
 	uint8_t *buf;
@@ -836,6 +1025,8 @@ int main(void)
 			vto_frontend_steps(to, to, shift_to, shift_to,
 				0, 0, 1, steps, 16), 0);
 	}
+
+	test_battery();
 
 	if (g_failed) {
 		fprintf(stderr, "%d failure(s)\n", g_failed);

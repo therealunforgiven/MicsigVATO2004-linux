@@ -106,9 +106,11 @@ volts-versus-code sweep is the part that is still open.
     uploads again on each connect even when byte 3 is already 2. Whether a
     cable unplug also leaves the FPGA configured is still open.
 
-8. **EP4.** Status reads are 256 bytes and start with `AGPF` in the app.
-    The driver discards them so the endpoint does not stall. The fields
-    (temperature, battery, keys) are not decoded.
+8. **EP4.** Status reads are 256 bytes and start with `AGPF`. The driver
+    now parses MCU battery and charge replies from those packets (see
+    protocol.md). Temperature and key fields are still unused. The exact
+    charge byte while the official charger is plugged in still needs a
+    live check on hardware.
 
 9. **Per-unit calibration.** A valid factory or user EEPROM block replaces
     the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
