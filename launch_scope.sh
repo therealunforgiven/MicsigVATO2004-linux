@@ -4,8 +4,8 @@
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -d "$ROOT/prefix/bin" ]]; then
   PREFIX="$ROOT/prefix"
-elif [[ -d "$HOME/micsig2004-driver-gemini/prefix/bin" ]]; then
-  PREFIX="$HOME/micsig2004-driver-gemini/prefix"
+elif [[ -d "$HOME/MicsigVATO2004-linux/prefix/bin" ]]; then
+  PREFIX="$HOME/MicsigVATO2004-linux/prefix"
 else
   PREFIX="$ROOT/prefix"
 fi

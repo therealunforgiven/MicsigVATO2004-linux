@@ -1,6 +1,16 @@
 import os
 
-base = os.path.expanduser("~/micsig2004-driver-gemini/src/hardware/micsig-vto2004")
+
+def _driver_dir():
+    here = os.path.dirname(os.path.abspath(__file__))
+    rel = os.path.abspath(os.path.join(here, "..", "..", "src", "hardware", "micsig-vto2004"))
+    if os.path.isdir(rel):
+        return rel
+    home = os.path.expanduser("~/MicsigVATO2004-linux/src/hardware/micsig-vto2004")
+    return home if os.path.isdir(home) else rel
+
+
+base = _driver_dir()
 
 # 1. Patch api.c: add dual/either edge ("e")
 with open(os.path.join(base, "api.c"), "r") as f:

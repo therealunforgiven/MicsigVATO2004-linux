@@ -173,7 +173,7 @@ def _library_dirs():
     here = os.path.dirname(os.path.abspath(__file__))
     for root in (
         os.path.abspath(os.path.join(here, "..", "prefix")),
-        os.path.expanduser("~/micsig2004-driver-gemini/prefix"),
+        os.path.expanduser("~/MicsigVATO2004-linux/prefix"),
     ):
         dirs.append(os.path.join(root, "lib"))
         dirs.append(os.path.join(root, "bin"))
