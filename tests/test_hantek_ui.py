@@ -124,6 +124,27 @@ class HantekUiTests(unittest.TestCase):
         self.assertTrue(all(pos >= 0 for pos in positions), html)
         self.assertEqual(positions, sorted(positions))
 
+    def test_hantek_sim_keeps_trigger_off_hires_and_popout_in_sync(self):
+        win = self._window()
+        win.hw_cb.setCurrentText(SOURCE_HANTEK_SIM)
+        self._app.processEvents()
+        self.assertEqual(win.mode_cb.currentText(), "Off")
+        self.assertFalse(win.view.trig_line.isVisible())
+        traces, rate = generate_automotive_frame(noise=0.0)
+        win.on_frame(traces, rate)
+        pop = win._pop_out_high_channels()
+        self._app.processEvents()
+        win.act_hires.setChecked(True)
+        self._app.processEvents()
+        self.assertTrue(win.view._hires_display)
+        drawn, _y = pop.curves["CH5"].getData()
+        self.assertIsNotNone(drawn)
+        self.assertGreater(len(drawn), 0)
+        win.mode_cb.setCurrentText("Auto")
+        self._app.processEvents()
+        self.assertTrue(win.view.trig_line.isVisible())
+        win._close_popout()
+
 
 if __name__ == "__main__":
     unittest.main()

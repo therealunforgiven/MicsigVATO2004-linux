@@ -31,7 +31,7 @@ class Hantek1008CWorker(QThread):
             "triggersource": "CH1",
             "triggerslope": "r",
             "triggerlevel": 1.0,
-            "device_mode": "Auto",
+            "device_mode": "Off",
             "timebase": "1ms",
             "deskew": True,
         }

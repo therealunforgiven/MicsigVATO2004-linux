@@ -77,6 +77,7 @@ class SimulatorWorker(QThread):
     def __init__(self):
         super().__init__()
         self.running = False
+        self._quit = False
         self.settings = {
             "sim_signal": "cal", "device_mode": "Auto",
             "triggersource": "CH1", "triggerslope": "r",
@@ -210,20 +211,27 @@ class SimulatorWorker(QThread):
         return {"CH1": sq, "CH2": z, "CH3": z, "CH4": z}, rate
 
     def run(self):
-        if not self.running:
-            self.status_changed.emit("Stopped")
-            return
-        self.status_changed.emit("Simulator Running")
-        while self.running:
-            traces, rate = self._generate_frame()
-            self.frame_ready.emit(traces, rate)
-            if self.settings.get("device_mode") == "Single":
-                self.running = False
-                self.status_changed.emit("Simulator Triggered (Single)")
-                break
-            time.sleep(0.06)
-        if not self.running:
-            self.status_changed.emit("Stopped")
+        self._quit = False
+        while not self._quit:
+            if not self.running:
+                self.msleep(15)
+                continue
+            self.status_changed.emit("Simulator Running")
+            while self.running and not self._quit:
+                traces, rate = self._generate_frame()
+                self.frame_ready.emit(traces, rate)
+                if self.settings.get("device_mode") == "Single":
+                    self.running = False
+                    self.status_changed.emit("Simulator Triggered (Single)")
+                    break
+                time.sleep(0.06)
+            if not self.running and not self._quit:
+                self.status_changed.emit("Stopped")
 
     def stop(self):
+        """Pause frame generation. The thread stays up so Run can resume at once."""
+        self.running = False
+
+    def shutdown(self):
+        self._quit = True
         self.running = False

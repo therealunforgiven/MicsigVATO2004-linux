@@ -172,7 +172,7 @@ class Hantek1008CDevice:
             if status == 2:
                 ready = True
                 break
-            if (not forced) and mode in ("Auto", "No Trigger (Free-Run)") and (self.clock() - started) >= force_after_s:
+            if (not forced) and mode in ("Off", "Auto", "No Trigger (Free-Run)") and (self.clock() - started) >= force_after_s:
                 self._xfer(bytes([0xC2]))
                 forced = True
             self.sleeper(0.005)

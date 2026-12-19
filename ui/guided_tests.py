@@ -58,7 +58,7 @@ KNOWN_SIGNALS = (
 
 TRIGGER_SOURCES = ("CH1", "CH2", "CH3", "CH4")
 TRIGGER_SLOPES = ("r", "f", "e")
-TRIGGER_MODES = ("No Trigger (Free-Run)", "Auto", "Normal", "Single")
+TRIGGER_MODES = ("Off", "No Trigger (Free-Run)", "Auto", "Normal", "Single")
 
 USER_TEST_DIR = os.path.expanduser("~/.config/micsig-scope/my_tests")
 

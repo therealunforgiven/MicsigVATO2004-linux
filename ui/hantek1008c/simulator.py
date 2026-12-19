@@ -76,7 +76,7 @@ class HantekSimWorker(QThread):
         self._shutdown = False
         self.settings = {
             "enabled": [True] * 8,
-            "device_mode": "Auto",
+            "device_mode": "Off",
             "triggersource": "CH1",
             "triggerslope": "r",
             "triggerlevel": 1.0,
