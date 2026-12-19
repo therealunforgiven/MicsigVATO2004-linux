@@ -104,7 +104,7 @@ class BuildCommandTests(unittest.TestCase):
         self.assertNotIn("-g", cmd)
         configs = _configs(cmd)
         self.assertIn("timebase=1ms", configs)
-        self.assertIn("channel_group=CH1:vdiv=1V:coupling=DC", configs)
+        self.assertIn("channel_group=CH1:vdiv=1V:coupling=DC:probe_factor=10", configs)
         self.assertTrue(all("vdiv=" not in item or item.startswith("channel_group=") for item in configs))
         self.assertNotIn("triggersource=", ":".join(configs))
         self.assertIn("--continuous", cmd)
@@ -135,9 +135,9 @@ class BuildCommandTests(unittest.TestCase):
             "timebase=200us:triggersource=CH2:triggerslope=f:triggerlevel=1.500:device_mode=Normal",
             configs,
         )
-        self.assertIn("channel_group=CH1:vdiv=1V:coupling=DC", configs)
-        self.assertIn("channel_group=CH2:vdiv=2V:coupling=AC", configs)
-        self.assertIn("channel_group=CH4:vdiv=10V:coupling=DC", configs)
+        self.assertIn("channel_group=CH1:vdiv=1V:coupling=DC:probe_factor=10", configs)
+        self.assertIn("channel_group=CH2:vdiv=2V:coupling=AC:probe_factor=10", configs)
+        self.assertIn("channel_group=CH4:vdiv=10V:coupling=DC:probe_factor=10", configs)
         self.assertFalse(any(item.startswith("channel_group=CH3:") for item in configs))
         joined = " ".join(configs)
         self.assertNotIn("timebase=200us:channel_group", joined)
@@ -160,6 +160,17 @@ class BuildCommandTests(unittest.TestCase):
         self.assertNotIn("device_mode=", configs[0])
         self.assertIn("--continuous", free)
         self.assertNotIn("--frames", free)
+
+    def test_probe_factor_follows_the_channel_setting(self):
+        worker = self._worker(
+            vdiv=["1V", "5V", "5V", "5V"],
+            coupling=["DC", "DC", "DC", "DC"],
+            enabled=[True, False, False, False],
+            probe_factor=[1, 10, 10, 10],
+            timebase="1ms",
+        )
+        configs = _configs(worker._build_cmd())
+        self.assertIn("channel_group=CH1:vdiv=1V:coupling=DC:probe_factor=1", configs)
 
     def test_windows_cli_lookup_is_unchanged(self):
         src = inspect.getsource(ScopeWorker.__init__)

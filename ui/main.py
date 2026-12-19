@@ -190,6 +190,8 @@ class OscilloscopeWindow(QMainWindow):
         self._pan_follow = True
         self._last_traces = None
         self._last_rate = 0.0
+        self._traces_from_usb = False
+        self._usb_hw_sig = None
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_dir = None
@@ -948,12 +950,35 @@ class OscilloscopeWindow(QMainWindow):
             "vdiv": [box.currentText() for box in self.ch_vdiv],
             "coupling": [box.currentText() for box in self.ch_coup],
             "enabled": [box.isChecked() for box in self.ch_en],
+            "probe_factor": [
+                int(round(float(PROBE_SCALES.get(box.currentText(), 1.0))))
+                for box in self.ch_probe
+            ],
             "triggersource": self.src_cb.currentText(),
             "triggerslope": ["r", "f", "e"][slope_i],
             "triggerlevel": self.lvl_spin.value(),
             "device_mode": self.mode_cb.currentText(),
             "timebase": self.tb_cb.currentText().replace("/div", "").replace(" ", ""),
         }
+        usb_sig = (
+            tuple(cfg["vdiv"]),
+            tuple(cfg["coupling"]),
+            tuple(cfg["enabled"]),
+            tuple(cfg["probe_factor"]),
+            cfg.get("timebase"),
+            cfg.get("device_mode"),
+            cfg.get("triggersource"),
+            cfg.get("triggerslope"),
+            cfg.get("triggerlevel"),
+        )
+        prev_sig = getattr(self, "_usb_hw_sig", None)
+        if (
+            prev_sig is not None
+            and usb_sig != prev_sig
+            and self.usb_worker.isRunning()
+        ):
+            self._mark_trace_stale()
+        self._usb_hw_sig = usb_sig
         for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
             worker.update_settings(cfg)
 
@@ -1037,6 +1062,18 @@ class OscilloscopeWindow(QMainWindow):
             stitched[ch] = mm[:cur_fill]
         return stitched
 
+    def _mark_trace_stale(self):
+        """Drop the previous hardware range so a restart cannot freeze it."""
+        self._last_traces = None
+        self._last_rate = 0.0
+        self._ring_buf = {}
+        self._ring_fill = {}
+        for name in ("CH1", "CH2", "CH3", "CH4", "MATH"):
+            if name in self.view.curves:
+                self.view.curves[name].setData([], [])
+        self._status = "Applying settings…"
+        self._refresh_status()
+
     def on_frame(self, traces, rate, from_pan=False):
         if not from_pan:
             traces = self._append_to_ring(traces)
@@ -1047,7 +1084,19 @@ class OscilloscopeWindow(QMainWindow):
                 self.pan_slider.setValue(1000)
                 self.pan_slider.blockSignals(False)
         enabled = [box.isChecked() for box in self.ch_en]
-        mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        probe_mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        # USB samples already include the probe factor sent to the driver.
+        # Simulator and STM32 still emit BNC volts.
+        if self.sender() is self.usb_worker or (
+            from_pan and getattr(self, "_traces_from_usb", False)
+        ):
+            if not from_pan:
+                self._traces_from_usb = True
+            mults = [1.0, 1.0, 1.0, 1.0]
+        else:
+            if not from_pan:
+                self._traces_from_usb = False
+            mults = probe_mults
         tb_us = timebase_to_us(self.tb_cb.currentText())
         pan = self.pan_slider.value() / 1000.0
         stats = self.view.update_traces(
@@ -1056,7 +1105,7 @@ class OscilloscopeWindow(QMainWindow):
             lowpass=self.act_lp.isChecked(),
             timebase_us=tb_us,
             pan_pct=pan,
-            volts_per_div=self._display_volts_per_div(enabled, mults),
+            volts_per_div=self._display_volts_per_div(enabled, probe_mults),
             lock_vertical=self._screen_vdiv is not None,
             compare=self._compare_config(),
         )

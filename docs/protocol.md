@@ -538,15 +538,16 @@ only the follow-ups below. They do not write the EEPROM and do not send
   the high group (500 mV–10 V) sends relay-only bytes (`0x40` or `0x80` for
   every channel), waits 3 ms, then sends the idle byte. 1 V / 2 V / 5 V stay
   inside the high group, so those steps do not pulse.
-- The front-end write is the section 19 handshake: R164, R240 `0x22/0x0c`,
-  the optional pulse, the idle shift, ADC `0x2A` when the nibble word changes,
-  R240 `0x22/0x0a`, R240 `0x22/0x0c`. A V/div change then waits 20 ms, writes
-  the captured R241 words when this step has them, and sends R240 command
-  `0x33`. Register 12 is not written. The gain-ratio R12 word (1 V high half
-  `0x0917` times EEPROM gain / 2.26835, low half `0x91CC`) railed a 500 mV/div
-  trace to about −102 V and a 10 V/div trace to about −371 V. The init replay
-  still contains its own 1 V / 2 V / 5 V R12 words; a later V/div change leaves
-  them alone. A DAC code outside `0x4000..0xC000` is not written. 10 V/div
+- The live front-end write follows the running official app: R164 for every
+  channel, R240 `0x22/0x0c`, the optional pulse, the idle shift, ADC `0x2B`
+  when 1–2 channels sample or `0x2A` when 3–4 sample, R240 `0x22/0x0a`,
+  R240 `0x22/0x0c`. A V/div or enable change then waits 20 ms, writes R12
+  from EEPROM gain (`n = round(gain * 256)`, `m = round(-250 * 256 / gain)`),
+  writes running-mode R241 (`A = round(gain * 16)`, about 36) for each
+  enabled channel, and sends R240 command `0x33`. Sample volts and
+  `triggerlevel` both use `sample * V/div * probe / 55` with no 5 V / 10 V
+  trim. The channel probe defaults to 1 so the GUI can apply its own probe
+  setting. A DAC code outside `0x4000..0xC000` is not written. 10 V/div
   sends ADC nibble 1, the 200 mV mirror (section 6).
 - Depth: register 3, then 10 (0), 4 `{depth/2, depth/2, 0}`, 16 (0), 11, and
   register 7 last. Register 11 is 50000 at 500k and depth/20 otherwise.

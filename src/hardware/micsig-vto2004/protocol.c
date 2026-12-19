@@ -25,10 +25,9 @@
  * bulk commands from init_blob.inc, which is the vendor app's start-up
  * plus the CH1 5 V -> 2 V -> 1 V changes. That leaves CH1 at 1 V/div,
  * CH2-CH4 at 5 V/div, 500k depth, register 7 = {1, 1}. Later V/div
- * changes send the captured R164 / R240 0x22 / shift / ADC 0x2A
- * sequence and do not rewrite R12. Timebase changes use the tables
- * in frame.c. Calibration EEPROM is read with control IN 0xB5 and
- * never written.
+ * changes send running-mode R164 / R240 0x22 / shift / ADC 0x2B or
+ * 0x2A / R12 / R241. Timebase changes use the tables in frame.c.
+ * Calibration EEPROM is read with control IN 0xB5 and never written.
  *
  * The replay leaves the FPGA in Run (four R240 0x11/1, no Stop) with
  * R48 aimed at CH4. A warm reopen (B3 already 2/2) stops and drains
@@ -114,7 +113,7 @@ static void ch_defaults(struct vto_ch *ch, int which)
 	ch->vdiv_idx = (which == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
 	ch->coupling = VTO_COUP_DC;
 	ch->enabled = 1;
-	ch->probe = 10;
+	ch->probe = 1;
 }
 
 SR_PRIV void vto_state_init(struct dev_context *devc)
@@ -753,46 +752,42 @@ SR_PRIV int vto_dev_close(struct sr_dev_inst *sdi)
 static int prog_frontend(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	struct vto_io_step steps[16];
+	struct vto_io_step steps[VTO_FRONTEND_STEPS_MAX];
+	struct vto_frontend_cfg cfg;
 	int from_idx[VTO_CHANNELS], to_idx[VTO_CHANNELS];
 	uint8_t shift_from[VTO_CHANNELS], shift_to[VTO_CHANNELS];
 	unsigned n, i;
+	int ch, ok;
 	uint16_t dac;
-	int ch, have, ok;
 
 	devc = sdi->priv;
-	have = 0;
-	dac = 0;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.cal = &devc->cal;
+	cfg.position = VTO_YPOS_CENTER;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		from_idx[ch] = devc->prog[ch].vdiv_idx;
 		to_idx[ch] = devc->want[ch].vdiv_idx;
+		cfg.enabled_from[ch] = devc->prog[ch].enabled;
+		cfg.enabled_to[ch] = devc->want[ch].enabled;
 		shift_from[ch] = vto_shift_byte(from_idx[ch],
 				devc->prog[ch].coupling, devc->prog[ch].enabled);
 		shift_to[ch] = vto_shift_byte(to_idx[ch],
 				devc->want[ch].coupling, devc->want[ch].enabled);
 	}
-	if (to_idx[0] != from_idx[0]) {
-		dac = vto_cal_r164(&devc->cal, 0, to_idx[0], &ok);
-		if (ok && vto_r164_in_range(dac))
-			have = 1;
-		else
-			sr_warn("No centre-screen R164 code for this V/div. "
-				"Leaving the offset DAC. R12 is not rewritten.");
-	}
 	n = vto_frontend_steps(from_idx, to_idx, shift_from, shift_to,
-			dac, have, devc->r240_next, steps, 16);
+			&cfg, devc->r240_next, steps, VTO_FRONTEND_STEPS_MAX);
 	if (!n)
 		return SR_OK;
-	if (to_idx[0] != from_idx[0])
+	if (to_idx[0] != from_idx[0] ||
+			cfg.enabled_from[0] != cfg.enabled_to[0]) {
+		dac = vto_cal_r164(&devc->cal, 0, to_idx[0], &ok);
 		sr_info("CH1 V/div front end: R164 hi=0x%04x, "
-			"R240 0x220c / shift / ADC / 0x220a / 0x220c. "
-			"R12 is left at the init value.",
-			have ? dac : 0);
+			"R240 0x220c / shift / ADC / R12 / R241.",
+			ok ? dac : 0);
+	}
 	for (i = 0; i < n; i++) {
 		const struct vto_io_step *s = &steps[i];
 
-		if (s->reg == 12)
-			return SR_ERR;
 		if (s->kind == VTO_STEP_WAIT) {
 			g_usleep(s->aux);
 			continue;
@@ -932,8 +927,8 @@ static int prog_level(const struct sr_dev_inst *sdi)
 		vdiv = vdiv_volts(devc->want[src].vdiv_idx);
 		probe = (double)devc->want[src].probe;
 		/*
-		 * level_want is probe-tip volts. probe defaults to 10, so
-		 * 1.5 at 1 V/div is 0.15 V at the BNC. The packed word keeps
+		 * level_want is probe-tip volts. probe defaults to 1, so
+		 * 1.5 at 1 V/div is 1.5 V at the BNC. The packed word keeps
 		 * a 0x200-count hysteresis pair; the other channels stay
 		 * at the idle pair.
 		 */
@@ -1131,8 +1126,7 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			continue;
 		if (ch >= info.n_ch)
 			break;
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx) *
-			vto_vdiv_scale(devc->want[ch].vdiv_idx);
+		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
 		for (i = 0; i < n; i++) {
 			int16_t s;
 
@@ -1383,6 +1377,8 @@ static int frontend_dirty(const struct dev_context *devc)
 		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
 			return 1;
 		if (devc->want[ch].coupling != devc->prog[ch].coupling)
+			return 1;
+		if (devc->want[ch].enabled != devc->prog[ch].enabled)
 			return 1;
 	}
 	return 0;

@@ -124,16 +124,21 @@ class EepromTests(unittest.TestCase):
                          r164_code(32100.0, -8.0))
         self.assertEqual(merged["channels"][0][10]["r164"], 0x7B34)
 
-    def test_r12_is_not_scaled_from_the_eeprom_gain(self):
-        self.assertEqual(ch1_r12_word("1 V", 2.0), 0x091791CC)
-        self.assertEqual(ch1_r12_word("2 V", 2.25), 0x090B913B)
-        self.assertEqual(ch1_r12_word("5 V", 2.25), 0x09079125)
-        # A matching gain used to echo the 1 V word. It must not.
-        self.assertIsNone(ch1_r12_word("200 mV", 2.2683544158935547))
-        self.assertIsNone(ch1_r12_word("200 mV", 2.25))
-        self.assertIsNone(ch1_r12_word("500 mV", 2.2))
-        self.assertIsNone(ch1_r12_word("10 V", 2.0))
+    def test_r12_is_packed_from_the_eeprom_gain(self):
+        self.assertEqual(ch1_r12_word("1 V"), 0x091791CC)
+        self.assertEqual(ch1_r12_word("2 V"), 0x090B913B)
+        self.assertEqual(ch1_r12_word("5 V"), 0x09079125)
+        self.assertEqual(ch1_r12_word("2 V", 2.2569737434387207), 0x090B913B)
+        self.assertEqual(ch1_r12_word("1 V", 2.2683544158935547) >> 18, 581)
+        self.assertEqual(ch1_r12_word("200 mV", 2.25) >> 18, 576)
         self.assertIsNone(ch1_r12_word("10 V", None))
+        self.assertIsNone(ch1_r12_word("10 V", 0.1))
+        # 10 V mirrors 200 mV: shift 0xEC, ADC nibble 1. The shift byte is
+        # not the LS08 byte 0x81. With the other channels at nibble 3 the
+        # ADC word is 0x3331.
+        self.assertEqual(0xC0 | 0x0C | 0x20, 0xEC)
+        self.assertNotEqual(0xEC, 0x81)
+        self.assertEqual((3 << 12) | (3 << 8) | (3 << 4) | 1, 0x3331)
         # 10 V mirrors 200 mV: shift 0xEC, ADC nibble 1. The shift byte is
         # not the LS08 byte 0x81. With the other channels at nibble 3 the
         # ADC word is 0x3331.
