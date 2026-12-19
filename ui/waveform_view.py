@@ -804,7 +804,10 @@ class WaveformView(pg.PlotWidget):
         vr = self.viewRange()
         self.hud_text.setPos(vr[0][0] + 0.015 * (vr[0][1] - vr[0][0]), vr[1][1] - 0.02 * (vr[1][1] - vr[1][0]))
         rows = []
-        for ch, metrics in (stats or {}).items():
+        ordered = [name for name in _CHANNEL_NAMES if name in (stats or {})]
+        ordered.extend(name for name in (stats or {}) if name not in ordered)
+        for ch in ordered:
+            metrics = stats[ch]
             if not isinstance(metrics, dict) or not active:
                 continue
             if metrics.get("summary"):

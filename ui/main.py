@@ -335,6 +335,7 @@ class OscilloscopeWindow(QMainWindow):
         self.toolbar.addSeparator()
         self.ch_tb = []
         self._ch_tb_all = []
+        self._ch_tb_actions = []
         for i in range(8):
             name = f"CH{i + 1}"
             btn = QPushButton(name)
@@ -344,12 +345,15 @@ class OscilloscopeWindow(QMainWindow):
             btn.setToolTip(f"Show or hide {name}")
             self._ch_tb_all.append(btn)
             btn.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
+            # Keep every channel button on the toolbar in CH1..CH8 order.
+            # Hide CH5–CH8 through the toolbar action so QToolBar cannot reshuffle them.
+            action = self.toolbar.addWidget(btn)
+            self._ch_tb_actions.append(action)
             if i < 4:
-                self.toolbar.addWidget(btn)
                 self.ch_tb.append(btn)
                 self._paint_channel_button(i)
             else:
-                btn.setParent(self.toolbar)
+                action.setVisible(False)
                 btn.hide()
         self.toolbar.addSeparator()
         self.toolbar.addWidget(QLabel(" Timebase "))
@@ -1277,7 +1281,10 @@ class OscilloscopeWindow(QMainWindow):
 
     def _format_readout(self, stats):
         parts = []
-        for ch, val in stats.items():
+        ordered = [name for name in ("CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7", "CH8") if name in stats]
+        ordered.extend(name for name in stats if name not in ordered)
+        for ch in ordered:
+            val = stats[ch]
             if not isinstance(val, dict):
                 continue
             if val.get("summary"):
@@ -2369,28 +2376,14 @@ class OscilloscopeWindow(QMainWindow):
         self._channel_count = count
         for i in range(8):
             visible = i < count
+            if i < len(getattr(self, "_ch_tb_actions", [])):
+                self._ch_tb_actions[i].setVisible(visible)
             if i < len(getattr(self, "_ch_tb_all", [])):
                 self._ch_tb_all[i].setVisible(visible)
             if i < len(getattr(self, "_ch_row_widgets", [])):
                 for widget in self._ch_row_widgets[i]:
                     widget.setVisible(visible)
         self.ch_tb = list(self._ch_tb_all[:count])
-        present = [self.toolbar.widgetForAction(act) for act in self.toolbar.actions()]
-        if count >= 8:
-            anchor = self.toolbar.actions()[6] if len(self.toolbar.actions()) > 6 else None
-            for i in range(4, 8):
-                btn = self._ch_tb_all[i]
-                if btn not in present and anchor is not None:
-                    self.toolbar.insertWidget(anchor, btn)
-                    present.append(btn)
-                btn.show()
-        else:
-            for i in range(4, 8):
-                btn = self._ch_tb_all[i]
-                btn.hide()
-                for act in list(self.toolbar.actions()):
-                    if self.toolbar.widgetForAction(act) is btn:
-                        self.toolbar.removeAction(act)
         current = self.src_cb.currentText()
         self.src_cb.blockSignals(True)
         self.src_cb.clear()

@@ -87,6 +87,43 @@ class HantekUiTests(unittest.TestCase):
         self.assertEqual([btn.text() for btn in win.ch_tb], ["CH1", "CH2", "CH3", "CH4"])
         self.assertTrue(win.view.isVisible())
 
+    def test_eight_channel_controls_stay_in_ch1_to_ch8_order(self):
+        win = self._window()
+        expected = [f"CH{i}" for i in range(1, 9)]
+        win.hw_cb.setCurrentText(SOURCE_HANTEK_SIM)
+        self._app.processEvents()
+
+        toolbar = []
+        for act in win.toolbar.actions():
+            widget = win.toolbar.widgetForAction(act)
+            if widget is not None and hasattr(widget, "text") and str(widget.text()).startswith("CH"):
+                if act.isVisible():
+                    toolbar.append(widget.text())
+        self.assertEqual(toolbar, expected)
+        self.assertEqual([btn.text() for btn in win.ch_tb], expected)
+        self.assertEqual([box.text() for box in win.ch_en], expected)
+        self.assertEqual([win.src_cb.itemText(i) for i in range(win.src_cb.count())], expected)
+
+        stacked = []
+        layout = win.stacked_view.layout()
+        for index in range(layout.count()):
+            plot = layout.itemAt(index).widget()
+            stacked.append(plot.getAxis("left").labelText)
+        self.assertEqual(stacked, expected)
+        self.assertEqual([curve.name() for curve in win.split_view.low.listDataItems()], expected[:4])
+        self.assertEqual([curve.name() for curve in win.split_view.high.listDataItems()], expected[4:])
+
+        traces, rate = generate_automotive_frame(noise=0.0)
+        # Feed channels out of order; the status strip and HUD must still read CH1..CH8.
+        shuffled = {name: traces[name] for name in reversed(expected)}
+        stats = win.on_frame(shuffled, rate)
+        readout_order = [part.split(":")[0] for part in win._format_readout(stats).split("   ||   ")]
+        self.assertEqual(readout_order, expected)
+        html = win.view.hud_text.textItem.toHtml()
+        positions = [html.find(f">{name}<") if f">{name}<" in html else html.find(name) for name in expected]
+        self.assertTrue(all(pos >= 0 for pos in positions), html)
+        self.assertEqual(positions, sorted(positions))
+
 
 if __name__ == "__main__":
     unittest.main()
