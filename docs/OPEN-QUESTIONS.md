@@ -41,8 +41,8 @@ and a live test on the same unit (CH1, about 3 Vpp square, 1 V/div).
    3 with `0x80e580e5`. Leaving the high half at 0 opened a band down to
    `0x0000`, which is why Normal at 1.5 V never re-armed.
 
-`triggerlevel` is probe-tip volts. The channel probe defaults to 10, so
-`triggerlevel=1.5` at 1 V/div is 0.15 divisions (0.15 V at the BNC). Zero
+`triggerlevel` is probe-tip volts. The channel probe defaults to 1, so
+`triggerlevel=1.5` at 1 V/div is 1.5 divisions (1.5 V at the BNC). Zero
 pixels is still code `0x5b4b`. The captured upper threshold `0x4002` is
 that session's level at 1 V/div and is the idle R55 word, not a new zero.
 The scale write-up is [protocol.md](protocol.md) section 20. A
@@ -72,10 +72,9 @@ volts-versus-code sweep is the part that is still open.
    `0x2A` follows the table, including nibble 1 at 10 V (the 200 mV
    mirror). CH1's centre-screen R164 code is `round(zero + coef * 250)`.
    The same 1 V / 2 V cells at position 165 are the capture's `0x7cbd` /
-   `0x79b2`. R12 is not rewritten on a V/div change. R241 is written for
-   the eight captured steps. CH2–CH4 offset lanes stay at the init-replay
-   value. 5 mV, 5 V and 10 V still need a live R241 check, and 10 V needs
-   a frame check now that nibble 1 is bracketed.
+   `0x79b2`. A live V/div change rewrites R12 and running-mode R241
+   (`A = round(EEPROM gain * 16)`) for every enabled channel, and uses ADC
+   `0x2B` for 1–2 channels or `0x2A` for 3–4.
 
 4. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
    and clear for AC and GND. Register 0 bits 21–24 are set only for GND
@@ -114,8 +113,8 @@ volts-versus-code sweep is the part that is still open.
     the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
     The Dec 2026 app does not write R12 when V/div changes, and scaling R12
     from the EEPROM gain railed 500 mV and 10 V, so the driver leaves R12 at
-    the init replay. The gain floats are still parsed. R241 words are known
-    for 10 mV through 2 V only. CH2–CH4 offset DACs are parsed and not rewritten.
+    the init replay. Live V/div changes now rewrite R12 from those gain
+    floats and program running-mode R241 on every enabled channel.
 
 10. **Header words 14 and 18–31**, register 244's coefficient sets, and the
     xingka frame size (1,979,392 bytes) are still undescribed.

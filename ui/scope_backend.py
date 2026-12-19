@@ -58,7 +58,8 @@ class ScopeWorker(QThread):
         self._user_stop = False
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
-            "enabled": [True, False, False, False], "triggersource": "CH1",
+            "enabled": [True, False, False, False],
+            "probe_factor": [10, 10, 10, 10], "triggersource": "CH1",
             "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Auto",
         }
         self._env = os.environ.copy()
@@ -85,7 +86,7 @@ class ScopeWorker(QThread):
     def _settings_view(self):
         with self._settings_lock:
             view = dict(self.settings)
-            for key in ("vdiv", "coupling", "enabled"):
+            for key in ("vdiv", "coupling", "enabled", "probe_factor"):
                 if key in view and isinstance(view[key], (list, tuple)):
                     view[key] = list(view[key])
             return view
@@ -100,6 +101,7 @@ class ScopeWorker(QThread):
         vdivs = settings.get("vdiv", ["1V", "5V", "5V", "5V"])
         coups = settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = settings.get("enabled", [True, False, False, False])
+        probes = settings.get("probe_factor", [10, 10, 10, 10])
         channels = self._enabled_channels(settings)
         args = ["-d", self.driver]
         if channels:
@@ -125,7 +127,15 @@ class ScopeWorker(QThread):
                 continue
             vdiv = vdivs[idx] if idx < len(vdivs) else "1V"
             coup = coups[idx] if idx < len(coups) else "DC"
-            args += ["--config", f"channel_group=CH{idx + 1}:vdiv={vdiv}:coupling={coup}"]
+            probe = probes[idx] if idx < len(probes) else 10
+            try:
+                probe = int(round(float(probe)))
+            except (TypeError, ValueError):
+                probe = 10
+            if probe <= 0:
+                probe = 1
+            args += ["--config",
+                     f"channel_group=CH{idx + 1}:vdiv={vdiv}:coupling={coup}:probe_factor={probe}"]
 
         if mode == "Single":
             args += ["--frames", "1"]
