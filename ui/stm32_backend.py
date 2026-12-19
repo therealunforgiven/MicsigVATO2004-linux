@@ -23,7 +23,7 @@ class STM32Worker(QThread):
         self.port, self.baud, self.running, self._dirty = port, baud, False, True
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
-            "enabled": [True, False, False, False], "device_mode": "No Trigger (Free-Run)", "timebase": "1ms",
+            "enabled": [True, False, False, False], "device_mode": "Off", "timebase": "1ms",
         }
 
     def update_settings(self, s):

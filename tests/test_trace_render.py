@@ -21,6 +21,7 @@ from waveform_view import (  # noqa: E402
     _downsample,
     _peak_indices,
     _subsample_for_verify,
+    hires_bin_average,
     hires_boxcar,
 )
 
@@ -178,6 +179,86 @@ class TraceRenderWindowTests(unittest.TestCase):
         stats_back = win.on_frame({"CH1": y}, rate)
         self.assertEqual(stats_back["CH1"]["vpp"], raw_metrics["vpp"])
         self.assertAlmostEqual(float(np.max(win.view._export["CH1"][1])), 7.0)
+
+    def test_hires_on_live_sized_arrays_stays_bounded_and_fast(self):
+        win = self._window()
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        win.tb_cb.setCurrentText("1 ms/div")
+        for n, rate in ((250_000, 25_000_000.0), (1_000_000, 50_000_000.0)):
+            rng = np.random.default_rng(n)
+            y = rng.normal(0.0, 0.2, n)
+            y[-32] = 6.0
+            bins = win.view._display_bins()
+            start = time.perf_counter()
+            idx, means = hires_bin_average(y, bins)
+            helper_s = time.perf_counter() - start
+            self.assertLessEqual(len(idx), bins + 1, n)
+            self.assertEqual(len(idx), len(means))
+            self.assertLess(helper_s, 0.050, f"hires bin average {n} took {helper_s:.4f}s")
+
+            win.act_hires.setChecked(True)
+            start = time.perf_counter()
+            t, drawn = win.view._display_series(y, 1.0 / rate, 0.010)
+            series_s = time.perf_counter() - start
+            self.assertLessEqual(len(drawn), DISPLAY_POINT_LIMIT + 4, n)
+            self.assertLessEqual(len(drawn), win.view._display_bins() + 2, n)
+            self.assertEqual(len(t), len(drawn))
+            self.assertLess(series_s, 0.050, f"hires display series {n} took {series_s:.4f}s")
+
+            stats = win.on_frame({"CH1": y}, rate)
+            self._app.processEvents()
+            curve = win.view.curves["CH1"].getData()[1]
+            self.assertIsNotNone(curve)
+            self.assertLessEqual(len(curve), DISPLAY_POINT_LIMIT + 4, n)
+            self.assertLessEqual(len(curve), win.view._display_bins() + 2, n)
+            # Measurements stay on the raw window, including the spike.
+            self.assertGreaterEqual(stats["CH1"]["vmax"], 5.9)
+
+            for state in (True, False, True, False):
+                t0 = time.perf_counter()
+                win.act_hires.setChecked(state)
+                toggle_s = time.perf_counter() - t0
+                self._app.processEvents()
+                drawn_now = win.view.curves["CH1"].getData()[1]
+                # The toggle itself only rebuilds the cached draw series.
+                self.assertLess(toggle_s, 0.050, f"hires toggle {state} took {toggle_s:.4f}s")
+                self.assertLessEqual(len(drawn_now), DISPLAY_POINT_LIMIT + 4)
+                self.assertEqual(win.view._hires_display, state)
+                if state:
+                    self.assertLessEqual(len(drawn_now), win.view._display_bins() + 2)
+            self.assertAlmostEqual(stats["CH1"]["vpp"], float(np.max(y) - np.min(y)), places=5)
+
+    def test_default_trigger_mode_is_off_and_trig_line_follows_mode(self):
+        win = self._window()
+        self.assertEqual(win.mode_cb.currentText(), "Off")
+        self.assertEqual(
+            [win.mode_cb.itemText(i) for i in range(win.mode_cb.count())],
+            ["Off", "Auto", "Normal", "Single"],
+        )
+        self.assertFalse(win.view.trig_line.isVisible())
+        self.assertEqual(win.usb_worker.settings.get("device_mode"), "Off")
+        free = win.usb_worker._build_args()
+        joined = " ".join(free)
+        self.assertIn("--continuous", free)
+        self.assertNotIn("device_mode=", joined)
+        self.assertNotIn("triggersource=", joined)
+
+        win.mode_cb.setCurrentText("Auto")
+        self._app.processEvents()
+        self.assertTrue(win.view.trig_line.isVisible())
+        win.mode_cb.setCurrentText("Normal")
+        self._app.processEvents()
+        self.assertTrue(win.view.trig_line.isVisible())
+        self.assertIn("device_mode=Normal", " ".join(win.usb_worker._build_args()))
+        win.mode_cb.setCurrentText("Single")
+        self._app.processEvents()
+        self.assertTrue(win.view.trig_line.isVisible())
+        win.mode_cb.setCurrentText("Off")
+        self._app.processEvents()
+        self.assertFalse(win.view.trig_line.isVisible())
+        self.assertEqual(win.usb_worker.settings.get("device_mode"), "Off")
+        self.assertNotIn("device_mode=", " ".join(win.usb_worker._build_args()))
 
     def test_saved_reference_still_uses_the_verify_series(self):
         win = self._window()

@@ -140,7 +140,9 @@ The toolbar channel buttons use the same colors as the traces and stay in step w
 the decoder table, reference / auto-verify, the graphing meter, and the test guide.
 Rulers, the grid, Hi-Res Display, and the timebase + pan strip remember with the window.
 The live trace uses peak-detect drawing so a narrow spike stays visible. <b>Hi-Res Display</b>
-is an optional display-only boxcar average; measurements and saved captures stay on the raw samples.</p>
+is an optional display-only per-pixel average; measurements and saved captures stay on the raw samples.
+The Trigger dropdown starts at <b>Off</b> (free-run) and the orange TRIG line stays hidden until
+Auto, Normal, or Single is selected.</p>
 <h3>Tests</h3>
 <p>The Tests menu is built from <code>tests_catalog/</code>. Choosing a test loads channel,
 timebase, trigger, math, and decoder settings, opens the panels that test asks for,
@@ -223,6 +225,7 @@ class OscilloscopeWindow(QMainWindow):
         self._build_statusbar()
         self._install_docks()
         self._restore_layout()
+        self._sync_trigger_line()
         self.push_settings()
         notice = os.environ.get("MICSIG_UPDATE_NOTICE", "").strip()
         if notice:
@@ -300,9 +303,9 @@ class OscilloscopeWindow(QMainWindow):
         self.toolbar.addSeparator()
         self.toolbar.addWidget(QLabel(" Trigger "))
         self.mode_cb = QComboBox()
-        self.mode_cb.addItems(["No Trigger (Free-Run)", "Auto", "Normal", "Single"])
-        self.mode_cb.setCurrentText("Auto")
-        self.mode_cb.currentTextChanged.connect(self.push_settings)
+        self.mode_cb.addItems(["Off", "Auto", "Normal", "Single"])
+        self.mode_cb.setCurrentText("Off")
+        self.mode_cb.currentTextChanged.connect(self._on_trigger_mode_changed)
         self.toolbar.addWidget(self.mode_cb)
         self.toolbar.addSeparator()
         self.auto_scale_btn = QPushButton("Auto-Scale")
@@ -1318,8 +1321,29 @@ class OscilloscopeWindow(QMainWindow):
             self._refresh_status()
 
     def _on_hires_toggled(self, on):
-        self.view.set_hires_display(bool(on))
-        self._redisplay()
+        if getattr(self, "_hires_toggle_busy", False):
+            return
+        self._hires_toggle_busy = True
+        try:
+            self.view.set_hires_display(bool(on))
+            # Redraw the cached windows only. A full on_frame() while USB frames
+            # are queued can stall the GUI on a 100k–1M sample record.
+            if not self.view.redraw_cached_display():
+                self._redisplay()
+        finally:
+            self._hires_toggle_busy = False
+
+    def _trigger_is_off(self):
+        mode = self.mode_cb.currentText() if hasattr(self, "mode_cb") else "Off"
+        return mode in ("Off", "No Trigger (Free-Run)")
+
+    def _sync_trigger_line(self):
+        if hasattr(self, "view"):
+            self.view.set_trigger_visible(not self._trigger_is_off())
+
+    def _on_trigger_mode_changed(self, _text=None):
+        self._sync_trigger_line()
+        self.push_settings()
 
     def _on_rulers_moved(self, dv, dt, hz):
         self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
@@ -1482,6 +1506,7 @@ class OscilloscopeWindow(QMainWindow):
         self.lvl_spin.blockSignals(False)
         self.view.set_trigger_level(test.trigger.level)
         self._set_combo(self.mode_cb, test.trigger.mode)
+        self._sync_trigger_line()
         self._set_compare_preset("Off", redisplay=False)
         self._set_math(test.math, redisplay=False)
         self._set_decoder(test.decoder, test.decoder_baud)
@@ -1965,10 +1990,13 @@ class OscilloscopeWindow(QMainWindow):
         if timebase and self.tb_cb.findText(str(timebase)) >= 0:
             self._set_timebase(str(timebase))
         mode = settings.get("trigger_mode")
+        if str(mode) in ("No Trigger (Free-Run)", "Off"):
+            mode = "Off"
         if mode and self.mode_cb.findText(str(mode)) >= 0:
             self.mode_cb.blockSignals(True)
             self.mode_cb.setCurrentText(str(mode))
             self.mode_cb.blockSignals(False)
+            self._sync_trigger_line()
         source = settings.get("trigger_source")
         if source and self.src_cb.findText(str(source)) >= 0:
             self._set_combo(self.src_cb, str(source))

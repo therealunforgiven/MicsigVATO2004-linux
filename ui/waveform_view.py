@@ -126,6 +126,38 @@ def hires_boxcar(y, width=HIRES_BOXCAR):
     return np.convolve(y, kernel, mode="same")
 
 
+def hires_bin_average(y, bins):
+    """One display sample per bin. Output length stays at ``bins``, not ``len(y)``.
+
+    A live VTO frame can be hundreds of thousands of samples. Averaging inside
+    each screen bin is vectorized and never hands that raw buffer to Qt.
+    """
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = int(len(y))
+    bins = int(max(1, bins))
+    if n == 0:
+        return np.zeros(0, dtype=np.int64), y
+    if n <= bins:
+        return np.arange(n, dtype=np.int64), y
+    step = n // bins
+    if step < 2:
+        return np.arange(n, dtype=np.int64), y
+    cut = bins * step
+    block = y[:cut].reshape(bins, step)
+    finite = np.isfinite(block)
+    counts = finite.sum(axis=1)
+    sums = np.where(finite, block, 0.0).sum(axis=1)
+    means = np.divide(sums, counts, out=np.full(bins, np.nan), where=counts > 0)
+    idx = np.arange(bins, dtype=np.int64) * step + (step // 2)
+    if cut < n:
+        tail = y[cut:]
+        finite_tail = np.isfinite(tail)
+        if np.any(finite_tail):
+            idx = np.concatenate((idx, np.array([cut + int(np.flatnonzero(finite_tail)[-1])], dtype=np.int64)))
+            means = np.concatenate((means, np.array([float(np.mean(tail[finite_tail]))])))
+    return idx, means
+
+
 def _subsample_for_verify(y, limit=DISPLAY_POINT_LIMIT):
     """Keep the previous every-Nth thinning used by auto-verify and Save Ref."""
     y = np.asarray(y, dtype=np.float64).reshape(-1)
@@ -223,6 +255,9 @@ class WaveformView(pg.PlotWidget):
         self.trig_line.sigPositionChanged.connect(self._refresh_trigger_label)
         self.trig_line.sigPositionChangeFinished.connect(self._on_trig_moved)
         self.addItem(self.trig_line)
+        # Startup trigger is Off / free-run, so the level line stays hidden
+        # until Auto, Normal, or Single is selected.
+        self.trig_line.setVisible(False)
 
         ruler_pen = pg.mkPen("#40C4FF", width=1.2, style=Qt.PenStyle.DotLine)
         self.t1_line = pg.InfiniteLine(pos=0.0005, angle=90, movable=True, pen=ruler_pen, label="T1")
@@ -525,6 +560,9 @@ class WaveformView(pg.PlotWidget):
         self.trig_line.blockSignals(False)
         self._refresh_trigger_label()
 
+    def set_trigger_visible(self, visible):
+        self.trig_line.setVisible(bool(visible))
+
     def _configure_y_axis(self, y0, y1):
         axis = self.getAxis("left")
         unit = voltage_axis_unit(y0, y1)
@@ -595,13 +633,42 @@ class WaveformView(pg.PlotWidget):
         self._hires_display = bool(enabled)
 
     def _display_series(self, y_win, dt, span):
-        """Peak-detect a window for drawing. Optional Hi-Res never feeds metrics."""
+        """Build a screen-bounded draw series. Optional Hi-Res never feeds metrics."""
         y_draw = np.asarray(y_win, dtype=np.float64).reshape(-1)
+        bins = self._display_bins()
         if self._hires_display:
-            y_draw = hires_boxcar(y_draw)
-        idx = _peak_indices(y_draw, self._display_bins())
+            idx, y_out = hires_bin_average(y_draw, bins)
+        else:
+            idx = _peak_indices(y_draw, bins)
+            y_out = y_draw[idx]
+        # Hard stop: never hand Qt more points than the previous draw budget.
+        limit = DISPLAY_POINT_LIMIT + 4
+        if len(idx) > limit:
+            idx = idx[:limit]
+            y_out = y_out[:limit]
         t = self._times_for_indices(idx, len(y_win), dt, span)
-        return t, y_draw[idx]
+        return t, y_out
+
+    def redraw_cached_display(self):
+        """Redraw the last windows with the current Hi-Res flag.
+
+        Toggle must not rerun metrics, decode, or the meter. Those stay on the
+        raw window from the last live frame.
+        """
+        windows = getattr(self, "_channel_windows", None) or {}
+        if not windows:
+            return False
+        span = float(getattr(self, "_screen_span", 0.01) or 0.01)
+        dt = float(getattr(self, "_display_dt", 2e-8) or 2e-8)
+        export = dict(getattr(self, "_export", {}) or {})
+        for name, y_win in windows.items():
+            if name not in self.curves:
+                continue
+            t, y_draw = self._display_series(y_win, dt, span)
+            self.curves[name].setData(t, y_draw)
+            export[name] = (t, y_draw)
+        self._export = export
+        return True
 
     def apply_display_scale(self, time_span, volts_per_div, y_values=None, lock_vertical=False):
         """Lock the grid to the timebase and V/div so the trace cannot walk away.
@@ -650,6 +717,7 @@ class WaveformView(pg.PlotWidget):
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
         span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
         self._screen_span = span
+        self._display_dt = dt
         if hires is not None:
             self._hires_display = bool(hires)
         self._channel_windows = {}

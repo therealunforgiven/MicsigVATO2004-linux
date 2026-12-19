@@ -59,7 +59,7 @@ class ScopeWorker(QThread):
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
             "enabled": [True, False, False, False], "triggersource": "CH1",
-            "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Auto",
+            "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Off",
         }
         self._env = os.environ.copy()
         repo_prefix = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "prefix"))
@@ -96,7 +96,7 @@ class ScopeWorker(QThread):
 
     def _build_args(self, settings=None):
         settings = self._settings_view() if settings is None else settings
-        mode = settings.get("device_mode", "Auto")
+        mode = settings.get("device_mode", "Off")
         vdivs = settings.get("vdiv", ["1V", "5V", "5V", "5V"])
         coups = settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = settings.get("enabled", [True, False, False, False])

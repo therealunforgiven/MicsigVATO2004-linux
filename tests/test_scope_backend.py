@@ -153,7 +153,7 @@ class BuildCommandTests(unittest.TestCase):
         self.assertIn("device_mode=Single", device)
         self.assertIn("triggerlevel=0.200", device)
 
-        worker.update_settings({"device_mode": "No Trigger (Free-Run)"})
+        worker.update_settings({"device_mode": "Off"})
         free = worker._build_cmd()
         configs = _configs(free)
         self.assertEqual(configs[0], "timebase=1ms")
