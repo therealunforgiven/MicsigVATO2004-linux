@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QEvent, QSettings, Qt
+from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -86,6 +86,30 @@ from battery_gauge import (
     BatteryWarningState,
     critical_warning_text,
 )
+from driver_api import (
+    SOURCE_HANTEK,
+    SOURCE_HANTEK_SIM,
+    SOURCE_MICSIG,
+    SOURCE_SIM,
+    SOURCE_STM32,
+    channel_count_for_source,
+    is_hantek_source,
+)
+from hantek1008c.simulator import HantekSimWorker
+from hantek1008c.worker import Hantek1008CWorker
+from multi_view import (
+    LAYOUT_MODES,
+    LAYOUT_OVERLAY,
+    LAYOUT_SPLIT,
+    LAYOUT_STACKED,
+    LAYOUT_PRESETS,
+    PRESET_DUAL_CONTROLS,
+    PRESET_DUAL_SPLIT,
+    PRESET_SINGLE,
+    PopoutPlotWindow,
+    SplitBankView,
+    StackedLaneView,
+)
 from scope_backend import ScopeWorker
 from simulator import SimulatorWorker
 from stm32_backend import STM32Worker
@@ -93,7 +117,7 @@ from waveform_view import CH_COLORS, GraphingMeterView, WaveformView
 
 pg.setConfigOptions(useOpenGL=False)
 
-SOURCES = ("Live USB VTO2004", "Custom STM32 USB CDC", "Simulator")
+SOURCES = (SOURCE_MICSIG, SOURCE_HANTEK, SOURCE_HANTEK_SIM, SOURCE_STM32, SOURCE_SIM)
 RING_CHOICES = ("100k (Live Frame)", "1M (10x Disk/RAM)", "5M (50x Disk/RAM)")
 DECODER_CHOICES = (
     ("Off", "Off", None),
@@ -214,11 +238,25 @@ class OscilloscopeWindow(QMainWindow):
         self.usb_worker = ScopeWorker()
         self.sim_worker = SimulatorWorker()
         self.stm_worker = STM32Worker()
-        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+        self.hantek_worker = Hantek1008CWorker()
+        self.hantek_sim_worker = HantekSimWorker()
+        for worker in (
+            self.usb_worker, self.sim_worker, self.stm_worker,
+            self.hantek_worker, self.hantek_sim_worker,
+        ):
             worker.frame_ready.connect(self.on_frame)
             worker.status_changed.connect(self.on_status)
             worker.error_occurred.connect(self.on_error)
         self.usb_worker.battery_changed.connect(self.on_battery)
+        self._channel_count = 4
+        self._layout_mode = LAYOUT_OVERLAY
+        self._popout = None
+        self._newest_traces = None
+        self._newest_rate = 0.0
+        self._secondary_timer = QTimer(self)
+        self._secondary_timer.setInterval(33)
+        self._secondary_timer.timeout.connect(self._paint_secondary_views)
+        self._secondary_timer.start()
         self._battery_warn = BatteryWarningState()
         self._battery_dlg = None
 
@@ -234,6 +272,7 @@ class OscilloscopeWindow(QMainWindow):
         self._install_docks()
         self._restore_layout()
         self.push_settings()
+        self._apply_source_channel_mode(self.hw_cb.currentText())
         notice = os.environ.get("MICSIG_UPDATE_NOTICE", "").strip()
         if notice:
             self._status = notice[:240]
@@ -253,6 +292,12 @@ class OscilloscopeWindow(QMainWindow):
         self.view.trigger_dragged.connect(self._on_trigger_dragged)
         self.view.rulers_moved.connect(self._on_rulers_moved)
         lay.addWidget(self.view, stretch=1)
+        self.stacked_view = StackedLaneView()
+        self.split_view = SplitBankView()
+        self.stacked_view.hide()
+        self.split_view.hide()
+        lay.addWidget(self.stacked_view, stretch=1)
+        lay.addWidget(self.split_view, stretch=1)
 
         self.pan_bar = QWidget()
         row = QHBoxLayout(self.pan_bar)
@@ -289,17 +334,23 @@ class OscilloscopeWindow(QMainWindow):
         self.toolbar.addWidget(self.stop_btn)
         self.toolbar.addSeparator()
         self.ch_tb = []
-        for i in range(4):
+        self._ch_tb_all = []
+        for i in range(8):
             name = f"CH{i + 1}"
             btn = QPushButton(name)
             btn.setObjectName(f"chBtn{i + 1}")
             btn.setCheckable(True)
             btn.setChecked(self.ch_en[i].isChecked())
             btn.setToolTip(f"Show or hide {name}")
-            self.ch_tb.append(btn)
-            self._paint_channel_button(i)
+            self._ch_tb_all.append(btn)
             btn.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
-            self.toolbar.addWidget(btn)
+            if i < 4:
+                self.toolbar.addWidget(btn)
+                self.ch_tb.append(btn)
+                self._paint_channel_button(i)
+            else:
+                btn.setParent(self.toolbar)
+                btn.hide()
         self.toolbar.addSeparator()
         self.toolbar.addWidget(QLabel(" Timebase "))
         self.tb_cb = QComboBox()
@@ -406,7 +457,8 @@ class OscilloscopeWindow(QMainWindow):
         for col, text in enumerate(headers):
             grid.addWidget(QLabel(text), 0, col)
         self.ch_en, self.ch_vdiv, self.ch_coup, self.ch_probe, self.ch_label = [], [], [], [], []
-        for i in range(4):
+        self._ch_row_widgets = []
+        for i in range(8):
             name = f"CH{i + 1}"
             cb = QCheckBox(name)
             cb.setChecked(i == 0)
@@ -437,6 +489,10 @@ class OscilloscopeWindow(QMainWindow):
             self.ch_coup.append(cp)
             self.ch_probe.append(pr)
             self.ch_label.append(label)
+            self._ch_row_widgets.append((cb, vd, cp, pr, label))
+            if i >= 4:
+                for widget in (cb, vd, cp, pr, label):
+                    widget.hide()
         self._make_dock("Channels & Probes", inner)
 
     def _build_trigger_dock(self):
@@ -740,6 +796,34 @@ class OscilloscopeWindow(QMainWindow):
         menu.addAction(self.act_grid)
         menu.addAction(self.act_pan)
         menu.addSeparator()
+        layout_menu = menu.addMenu("8-Channel Layout")
+        self._layout_group = QActionGroup(self)
+        self._layout_group.setExclusive(True)
+        self._layout_actions = {}
+        for mode in LAYOUT_MODES:
+            act = QAction(mode, self)
+            act.setCheckable(True)
+            act.setChecked(mode == LAYOUT_OVERLAY)
+            act.setData(mode)
+            self._layout_group.addAction(act)
+            layout_menu.addAction(act)
+            self._layout_actions[mode] = act
+        self._layout_group.triggered.connect(lambda act: self._set_layout_mode(str(act.data())))
+        self.act_popout = QAction("Pop Out CH5–CH8 Window", self)
+        self.act_popout.triggered.connect(self._pop_out_high_channels)
+        menu.addAction(self.act_popout)
+        preset_menu = menu.addMenu("Monitor Layout")
+        self._preset_group = QActionGroup(self)
+        self._preset_group.setExclusive(True)
+        for preset in LAYOUT_PRESETS:
+            act = QAction(preset, self)
+            act.setCheckable(True)
+            act.setChecked(preset == PRESET_SINGLE)
+            act.setData(preset)
+            self._preset_group.addAction(act)
+            preset_menu.addAction(act)
+        self._preset_group.triggered.connect(lambda act: self._apply_monitor_preset(str(act.data())))
+        menu.addSeparator()
         menu.addAction(self.act_full)
 
     def _build_math_menu(self, menu):
@@ -812,6 +896,10 @@ class OscilloscopeWindow(QMainWindow):
             self._ring_group.addAction(act)
             ring.addAction(act)
         self._ring_group.triggered.connect(lambda act: self.buf_cb.setCurrentText(act.text()))
+        menu.addSeparator()
+        zero_cal = QAction("Zero Calibrate (ground inputs after warm-up)", self)
+        zero_cal.triggered.connect(self._zero_calibrate_hantek)
+        menu.addAction(zero_cal)
         menu.addSeparator()
         prefs = QAction("Preferences…", self)
         prefs.triggered.connect(self._edit_preferences)
@@ -899,6 +987,9 @@ class OscilloscopeWindow(QMainWindow):
         self.act_rulers.setChecked(False)
         self.view.set_rulers_visible(False)
         self.resize(1360, 820)
+        self._close_popout()
+        self._set_layout_mode(LAYOUT_OVERLAY)
+        self._apply_monitor_preset(PRESET_SINGLE)
         self._status = "Default workspace"
         self._refresh_status()
 
@@ -933,8 +1024,18 @@ class OscilloscopeWindow(QMainWindow):
         self._qs.sync()
 
     # ----- acquisition --------------------------------------------------
+    def _all_workers(self):
+        return (
+            self.usb_worker, self.sim_worker, self.stm_worker,
+            self.hantek_worker, self.hantek_sim_worker,
+        )
+
     def active_worker(self):
         name = self.hw_cb.currentText()
+        if name.startswith("Hantek 1008C (Sim)"):
+            return self.hantek_sim_worker
+        if name.startswith("Hantek 1008C"):
+            return self.hantek_worker
         if name.startswith("Custom STM32"):
             return self.stm_worker
         if name.startswith("Simulator"):
@@ -948,9 +1049,11 @@ class OscilloscopeWindow(QMainWindow):
             return
         self._hw_switching = True
         try:
-            was = any(worker.isRunning() for worker in (self.usb_worker, self.sim_worker, self.stm_worker))
+            was = any(worker.isRunning() for worker in self._all_workers())
+            self._shutdown_hantek_workers()
             self.stop_acq()
             self._wait_workers(1000)
+            self._apply_source_channel_mode(self.hw_cb.currentText())
             if hasattr(self, "_src_group"):
                 for act in self._src_group.actions():
                     act.setChecked(act.text() == self.hw_cb.currentText())
@@ -975,22 +1078,29 @@ class OscilloscopeWindow(QMainWindow):
             "device_mode": self.mode_cb.currentText(),
             "timebase": self.tb_cb.currentText().replace("/div", "").replace(" ", ""),
         }
-        for worker in (self.usb_worker, self.sim_worker, self.stm_worker):
+        for worker in self._all_workers():
             worker.update_settings(cfg)
 
     def start_acq(self):
         self.push_settings()
         worker = self.active_worker()
+        if hasattr(worker, "resume") and worker.isRunning():
+            worker.resume()
+            return
         if not worker.isRunning():
             # Arm before start() so stop() during thread startup is not undone
             # by run() forcing the flag back on.
             worker.running = True
+            if hasattr(worker, "paused"):
+                worker.paused = False
             worker.start()
 
     def stop_acq(self):
         self.usb_worker.stop()
         self.sim_worker.stop()
         self.stm_worker.stop()
+        self.hantek_worker.stop()
+        self.hantek_sim_worker.stop()
         if hasattr(self, "battery_gauge"):
             self.battery_gauge.clear()
         self._battery_warn.reset()
@@ -1009,7 +1119,7 @@ class OscilloscopeWindow(QMainWindow):
         """
         app = QApplication.instance()
         deadline = time.monotonic() + (ms / 1000.0)
-        workers = (self.usb_worker, self.sim_worker, self.stm_worker)
+        workers = self._all_workers()
         while any(worker.isRunning() for worker in workers):
             if time.monotonic() >= deadline:
                 break
@@ -1077,6 +1187,8 @@ class OscilloscopeWindow(QMainWindow):
         mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
         tb_us = timebase_to_us(self.tb_cb.currentText())
         pan = self.pan_slider.value() / 1000.0
+        self._newest_traces = traces
+        self._newest_rate = float(rate)
         stats = self.view.update_traces(
             traces, rate, enabled, mults,
             math_mode=self._math_mode,
@@ -1087,6 +1199,7 @@ class OscilloscopeWindow(QMainWindow):
             lock_vertical=self._screen_vdiv is not None,
             compare=self._compare_config(),
         )
+        self._paint_secondary_views()
         self._readout = self._format_readout(stats)
         frames = self.view.decode_and_show_bus(
             traces, rate, enabled, mults,
@@ -1138,9 +1251,9 @@ class OscilloscopeWindow(QMainWindow):
         """Pick a display V/div so the enabled traces fill about half to three quarters of the grid."""
         windows = getattr(self.view, "_channel_windows", {}) or {}
         pieces = []
-        for index, name in enumerate(("CH1", "CH2", "CH3", "CH4")):
+        for index, name in enumerate(tuple(f"CH{i}" for i in range(1, self._channel_count + 1))):
             window = windows.get(name)
-            if window is None or len(window) == 0 or not self.ch_en[index].isChecked():
+            if window is None or len(window) == 0 or index >= len(self.ch_en) or not self.ch_en[index].isChecked():
                 continue
             pieces.append(np.asarray(window, dtype=np.float64))
         if not pieces:
@@ -1670,8 +1783,9 @@ class OscilloscopeWindow(QMainWindow):
         self._set_math("Off", redisplay=False)
         self._set_decoder("Off", None)
         self.decoder_table.setRowCount(0)
-        for name in ("CH1", "CH2", "CH3", "CH4", "MATH", "REF", "REFA", "REFB", "ERR"):
-            self.view.curves[name].setData([], [])
+        for name in ("CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7", "CH8", "MATH", "REF", "REFA", "REFB", "ERR"):
+            if name in self.view.curves:
+                self.view.curves[name].setData([], [])
         self.guide.setHtml("<p>New session. Select a test or press Run.</p>")
         self.ref_notes.setText("No reference loaded.")
         if hasattr(self, "compare_summary"):
@@ -2154,7 +2268,8 @@ class OscilloscopeWindow(QMainWindow):
         """
         enabled = bool(enabled)
         box = self.ch_en[index]
-        btn = self.ch_tb[index] if getattr(self, "ch_tb", None) else None
+        buttons = getattr(self, "_ch_tb_all", None) or getattr(self, "ch_tb", None)
+        btn = buttons[index] if buttons and index < len(buttons) else None
         changed = box.isChecked() != enabled or (btn is not None and btn.isChecked() != enabled)
         box.blockSignals(True)
         if btn is not None:
@@ -2172,7 +2287,8 @@ class OscilloscopeWindow(QMainWindow):
     def _paint_channel_button(self, index):
         name = f"CH{index + 1}"
         color = CH_COLORS[name]
-        btn = self.ch_tb[index]
+        buttons = getattr(self, "_ch_tb_all", None) or self.ch_tb
+        btn = buttons[index]
         if btn.isChecked():
             btn.setStyleSheet(
                 "QPushButton {"
@@ -2243,11 +2359,145 @@ class OscilloscopeWindow(QMainWindow):
         if detail:
             self.badge_detail.setText(detail)
 
+    def _shutdown_hantek_workers(self):
+        for worker in (self.hantek_worker, self.hantek_sim_worker):
+            if hasattr(worker, "shutdown"):
+                worker.shutdown()
+
+    def _apply_source_channel_mode(self, name):
+        count = channel_count_for_source(name)
+        self._channel_count = count
+        for i in range(8):
+            visible = i < count
+            if i < len(getattr(self, "_ch_tb_all", [])):
+                self._ch_tb_all[i].setVisible(visible)
+            if i < len(getattr(self, "_ch_row_widgets", [])):
+                for widget in self._ch_row_widgets[i]:
+                    widget.setVisible(visible)
+        self.ch_tb = list(self._ch_tb_all[:count])
+        present = [self.toolbar.widgetForAction(act) for act in self.toolbar.actions()]
+        if count >= 8:
+            anchor = self.toolbar.actions()[6] if len(self.toolbar.actions()) > 6 else None
+            for i in range(4, 8):
+                btn = self._ch_tb_all[i]
+                if btn not in present and anchor is not None:
+                    self.toolbar.insertWidget(anchor, btn)
+                    present.append(btn)
+                btn.show()
+        else:
+            for i in range(4, 8):
+                btn = self._ch_tb_all[i]
+                btn.hide()
+                for act in list(self.toolbar.actions()):
+                    if self.toolbar.widgetForAction(act) is btn:
+                        self.toolbar.removeAction(act)
+        current = self.src_cb.currentText()
+        self.src_cb.blockSignals(True)
+        self.src_cb.clear()
+        self.src_cb.addItems([f"CH{i}" for i in range(1, count + 1)])
+        if self.src_cb.findText(current) >= 0:
+            self.src_cb.setCurrentText(current)
+        else:
+            self.src_cb.setCurrentText("CH1")
+        self.src_cb.blockSignals(False)
+        if count >= 8:
+            for i in range(8):
+                self._set_channel_enabled(i, True, notify=False)
+                self._paint_channel_button(i)
+        else:
+            for i in range(4, 8):
+                self._set_channel_enabled(i, False, notify=False)
+            self._set_layout_mode(LAYOUT_OVERLAY)
+            self._close_popout()
+        self.push_settings()
+
+    def _set_layout_mode(self, mode):
+        mode = mode if mode in LAYOUT_MODES else LAYOUT_OVERLAY
+        if self._channel_count < 8:
+            mode = LAYOUT_OVERLAY
+        self._layout_mode = mode
+        overlay = mode == LAYOUT_OVERLAY
+        self.view.setVisible(overlay)
+        self.stacked_view.setVisible(mode == LAYOUT_STACKED)
+        self.split_view.setVisible(mode == LAYOUT_SPLIT)
+        if hasattr(self, "_layout_actions"):
+            for name, act in self._layout_actions.items():
+                act.setChecked(name == mode)
+        self._paint_secondary_views()
+        if self._last_traces is not None and overlay:
+            self._redisplay()
+
+    def _pop_out_high_channels(self):
+        if self._popout is not None:
+            self._popout.show()
+            self._popout.raise_()
+            self._paint_secondary_views()
+            return self._popout
+        self._popout = PopoutPlotWindow(parent=None)
+        self._popout.show()
+        self._paint_secondary_views()
+        return self._popout
+
+    def _close_popout(self):
+        if self._popout is None:
+            return
+        win = self._popout
+        self._popout = None
+        win.close()
+        win.deleteLater()
+
+    def _apply_monitor_preset(self, preset):
+        preset = preset if preset in LAYOUT_PRESETS else PRESET_SINGLE
+        if preset == PRESET_SINGLE:
+            self._close_popout()
+            for dock in self._docks.values():
+                dock.setFloating(False)
+            return
+        if preset == PRESET_DUAL_CONTROLS:
+            for name in ("Controls", "Measurements", "Decoder Table"):
+                dock = self._docks.get(name)
+                if dock is None:
+                    continue
+                dock.setVisible(True)
+                dock.setFloating(True)
+            return
+        if preset == PRESET_DUAL_SPLIT:
+            if self._channel_count >= 8:
+                self._set_layout_mode(LAYOUT_SPLIT)
+            self._pop_out_high_channels()
+
+    def _paint_secondary_views(self):
+        traces = self._newest_traces if self._newest_traces is not None else self._last_traces
+        rate = self._newest_rate or self._last_rate
+        if not traces or rate <= 0:
+            return
+        enabled = [box.isChecked() for box in self.ch_en]
+        if self._layout_mode == LAYOUT_STACKED and self.stacked_view.isVisible() and not self.isMinimized():
+            self.stacked_view.draw_traces(traces, enabled, rate)
+        if self._layout_mode == LAYOUT_SPLIT and self.split_view.isVisible() and not self.isMinimized():
+            self.split_view.draw_traces(traces, enabled, rate)
+        pop = self._popout
+        if pop is not None and pop.isVisible() and not pop.isMinimized():
+            pop.draw_traces(traces, enabled, rate)
+
+    def _zero_calibrate_hantek(self):
+        if not is_hantek_source(self.hw_cb.currentText()) or self.hw_cb.currentText().startswith("Hantek 1008C (Sim)"):
+            self._status = "Zero Calibrate needs a live Hantek 1008C"
+            self._refresh_status()
+            return
+        if not self.hantek_worker.isRunning():
+            self.start_acq()
+        self.hantek_worker.request_zero_calibrate()
+        self._status = "Zero Calibrate: ground every input after warm-up"
+        self._refresh_status()
+
     def closeEvent(self, event):
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
         self._save_layout()
+        self._close_popout()
+        self._shutdown_hantek_workers()
         self.stop_acq()
         self._wait_workers(1500)
         event.accept()

@@ -1,0 +1,6 @@
+# Hantek 1008C 8-channel automotive scope (USB 0783:5725).
+# Install:
+#   sudo cp contrib/60-hantek-1008c.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# Then unplug the scope and plug it back in.
+ACTION=="add", SUBSYSTEM=="usb", ATTRS{idVendor}=="0783", ATTR{idProduct}=="5725", MODE="0666"
