@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Car & Computer Scope
+Comment=4-Channel Automotive & HVAC Diagnostic Oscilloscope (Micsig VTO2004 + Simulator)
+Exec=launch_scope.sh
+Icon=car-computer-scope
+Terminal=false
+Categories=Development;Electronics;Engineering;
+StartupWMClass=CarComputerScope
+StartupNotify=true

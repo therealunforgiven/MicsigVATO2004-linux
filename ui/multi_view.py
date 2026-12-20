@@ -7,6 +7,7 @@ import pyqtgraph as pg
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMainWindow, QVBoxLayout, QWidget
 
+from app_icon import apply_window_icon
 from waveform_view import CH_COLORS, _peak_indices, hires_bin_average
 
 LAYOUT_OVERLAY = "Overlay"
@@ -112,6 +113,7 @@ class PopoutPlotWindow(QMainWindow):
     def __init__(self, title="CH5–CH8", channels=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
+        apply_window_icon(self)
         self.resize(900, 520)
         self.channels = tuple(channels or CHANNEL_NAMES[4:])
         self.plot = pg.PlotWidget()

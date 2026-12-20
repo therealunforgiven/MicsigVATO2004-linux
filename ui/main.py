@@ -80,6 +80,7 @@ from reference_math import (
     write_waveform_json,
     write_waveform_npz,
 )
+from app_icon import apply_app_icon, apply_window_icon, apply_windows_app_id
 from battery_gauge import (
     GAUGE_HEIGHT,
     BatteryBorderGauge,
@@ -212,6 +213,7 @@ class OscilloscopeWindow(QMainWindow):
         super().__init__()
         self.setAcceptDrops(True)
         self.setWindowTitle("Car & Computer Electric — Diagnostic Oscilloscope")
+        apply_window_icon(self)
         self.resize(1360, 820)
         self.setStyleSheet(_STYLE)
         self.setDockNestingEnabled(True)
@@ -2603,7 +2605,9 @@ class OscilloscopeWindow(QMainWindow):
 
 
 def main():
+    apply_windows_app_id()
     app = QApplication.instance() or QApplication(sys.argv)
+    apply_app_icon(app)
     app.setStyle("Fusion")
     win = OscilloscopeWindow()
     win.show()
