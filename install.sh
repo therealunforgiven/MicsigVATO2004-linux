@@ -21,7 +21,12 @@ sudo udevadm trigger
 sudo usermod -aG plugdev "$USER" || true
 
 echo "=== 4. Creating Desktop & App Menu Launcher ==="
-mkdir -p "$HOME/Desktop" "$HOME/.local/share/applications" "$HOME/.local/share/sigrok-firmware"
+ICON_PNG="$REPO_DIR/ui/assets/car-computer-scope.png"
+ICON_THEME_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
+mkdir -p "$HOME/Desktop" "$HOME/.local/share/applications" "$HOME/.local/share/sigrok-firmware" "$ICON_THEME_DIR"
+if [ -f "$ICON_PNG" ]; then
+  cp "$ICON_PNG" "$ICON_THEME_DIR/car-computer-scope.png"
+fi
 cat << DESK > "$HOME/Desktop/CarComputerScope.desktop"
 [Desktop Entry]
 Version=1.0
@@ -29,12 +34,20 @@ Type=Application
 Name=Car & Computer Scope
 Comment=4-Channel Automotive & HVAC Diagnostic Oscilloscope (Micsig VTO2004 + Simulator)
 Exec=$REPO_DIR/launch_scope.sh
-Icon=$REPO_DIR/ui/scope_icon.svg
+Icon=$ICON_PNG
 Terminal=false
 Categories=Development;Electronics;Engineering;
+StartupWMClass=CarComputerScope
+StartupNotify=true
 DESK
 chmod +x "$HOME/Desktop/CarComputerScope.desktop" "$REPO_DIR/launch_scope.sh"
-cp "$HOME/Desktop/CarComputerScope.desktop" "$HOME/.local/share/applications/"
+cp "$HOME/Desktop/CarComputerScope.desktop" "$HOME/.local/share/applications/CarComputerScope.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+fi
 
 echo ""
 echo "=== Installation Complete! ==="

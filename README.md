@@ -11,7 +11,7 @@ cd ~/micsig2004-driver-gemini
 *(After running `./install.sh`, extract `fpga_top.bin` from your Micsig APK using `tools/extract_fpga.py` and copy it to `~/.local/share/sigrok-firmware/micsig-vto2004-fpga-top.bin`.)*
 
 ## Windows package
-GitHub Actions builds `CarComputerScope-win64.zip`. Unzip it and double-click `Launch_CarComputerScope.bat`. Simulator and **Hantek 1008C (Sim)** work with no extra install. Live USB needs Zadig WinUSB:
+GitHub Actions builds `CarComputerScope-win64.zip`. Unzip it and double-click `Launch_CarComputerScope.bat`. Optional: run `Create_Desktop_Shortcut.bat` to add Desktop and Start Menu shortcuts with the gold-and-navy scope icon. Simulator and **Hantek 1008C (Sim)** work with no extra install. Live USB needs Zadig WinUSB:
 * Micsig VTO2004 / VATO2004: `04B4:1004`, plus `firmware\micsig-vto2004-fpga-top.bin` extracted from your APK
 * Hantek 1008C: `0783:5725` (`pyusb` + bundled `libusb-1.0.dll`)
 

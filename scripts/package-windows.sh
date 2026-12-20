@@ -54,6 +54,10 @@ cp -r "$ROOT/contrib" "$PKG_DIR/"
 cp "$ROOT/README.md" "$PKG_DIR/"
 cp "$ROOT/packaging/windows/Launch_CarComputerScope.bat" "$PKG_DIR/"
 cp "$ROOT/packaging/windows/WINDOWS_QUICKSTART.txt" "$PKG_DIR/"
+cp "$ROOT/packaging/windows/Create_Desktop_Shortcut.bat" "$PKG_DIR/"
+cp "$ROOT/packaging/windows/Create_Desktop_Shortcut.ps1" "$PKG_DIR/"
+cp "$ROOT/ui/assets/car-computer-scope.ico" "$PKG_DIR/"
+cp "$ROOT/ui/assets/car-computer-scope.png" "$PKG_DIR/"
 mkdir -p "$PKG_DIR/firmware" "$PKG_DIR/prefix/share/sigrok-firmware"
 
 # Drop caches that do not belong in the zip.

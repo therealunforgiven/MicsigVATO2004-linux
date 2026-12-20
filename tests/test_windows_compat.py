@@ -70,12 +70,20 @@ class WindowsUsbAndLaunchTests(unittest.TestCase):
     def test_windows_launcher_and_quickstart_exist(self):
         bat = os.path.join(ROOT, "packaging", "windows", "Launch_CarComputerScope.bat")
         txt = os.path.join(ROOT, "packaging", "windows", "WINDOWS_QUICKSTART.txt")
+        shortcut = os.path.join(ROOT, "packaging", "windows", "Create_Desktop_Shortcut.bat")
+        shortcut_ps1 = os.path.join(ROOT, "packaging", "windows", "Create_Desktop_Shortcut.ps1")
         self.assertTrue(os.path.isfile(bat))
         self.assertTrue(os.path.isfile(txt))
+        self.assertTrue(os.path.isfile(shortcut))
+        self.assertTrue(os.path.isfile(shortcut_ps1))
         with open(bat, encoding="utf-8") as handle:
             launcher = handle.read()
         with open(txt, encoding="utf-8") as handle:
             notes = handle.read()
+        with open(shortcut, encoding="utf-8") as handle:
+            shortcut_bat = handle.read()
+        with open(shortcut_ps1, encoding="utf-8") as handle:
+            shortcut_ps = handle.read()
         self.assertIn(r"python\python.exe", launcher)
         self.assertIn("SIGROK_FIRMWARE_DIR", launcher)
         self.assertIn("04B4:1004", notes)
@@ -83,6 +91,11 @@ class WindowsUsbAndLaunchTests(unittest.TestCase):
         self.assertIn("Zadig", notes)
         self.assertIn("WinUSB", notes)
         self.assertIn("Hantek 1008C (Sim)", notes)
+        self.assertIn("Create_Desktop_Shortcut.bat", notes)
+        self.assertIn("car-computer-scope.ico", notes)
+        self.assertIn("car-computer-scope.ico", shortcut_bat)
+        self.assertIn("IconLocation", shortcut_ps)
+        self.assertIn("Car Computer Scope.lnk", shortcut_ps)
 
 
 if __name__ == "__main__":

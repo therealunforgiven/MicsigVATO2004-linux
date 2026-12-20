@@ -8,6 +8,9 @@ WinUSB driver. The Micsig also needs your own FPGA bitstream.
 1. Launch
    - Unzip the folder anywhere (for example C:\CarComputerScope-win64).
    - Double-click Launch_CarComputerScope.bat.
+   - Optional: double-click Create_Desktop_Shortcut.bat to add Desktop and
+     Start Menu shortcuts that use the gold-and-navy Car Computer Scope icon
+     (car-computer-scope.ico).
    - Leave Input on Simulator, or choose Hantek 1008C (Sim), to try the
      UI with no hardware attached.
 
