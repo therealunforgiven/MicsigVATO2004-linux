@@ -4,8 +4,8 @@ Open-source `libsigrok` driver (`micsig-vto2004`) paired with a **PyQt6 + PyQtGr
 
 ## Quick Install (Ubuntu / Debian)
 ```bash
-git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/micsig2004-driver-gemini
-cd ~/micsig2004-driver-gemini
+git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/MicsigVATO2004-linux
+cd ~/MicsigVATO2004-linux
 ./install.sh
 ```
 *(After running `./install.sh`, extract `fpga_top.bin` from your Micsig APK using `tools/extract_fpga.py` and copy it to `~/.local/share/sigrok-firmware/micsig-vto2004-fpga-top.bin`.)*

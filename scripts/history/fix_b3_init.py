@@ -1,6 +1,16 @@
 import os
 
-p = os.path.expanduser("~/micsig2004-driver-gemini/src/hardware/micsig-vto2004/protocol.c")
+
+def _driver_dir():
+    here = os.path.dirname(os.path.abspath(__file__))
+    rel = os.path.abspath(os.path.join(here, "..", "..", "src", "hardware", "micsig-vto2004"))
+    if os.path.isdir(rel):
+        return rel
+    home = os.path.expanduser("~/MicsigVATO2004-linux/src/hardware/micsig-vto2004")
+    return home if os.path.isdir(home) else rel
+
+
+p = os.path.join(_driver_dir(), "protocol.c")
 txt = open(p).read()
 
 old_fast = '''\tif (st[2] == 2 && st[3] == 2) {

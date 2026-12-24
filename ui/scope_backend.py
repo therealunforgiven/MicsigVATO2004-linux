@@ -73,7 +73,7 @@ class ScopeWorker(QThread):
         }
         self._env = os.environ.copy()
         repo_prefix = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "prefix"))
-        fallback_prefix = os.path.expanduser("~/micsig2004-driver-gemini/prefix")
+        fallback_prefix = os.path.expanduser("~/MicsigVATO2004-linux/prefix")
         prefix = repo_prefix if os.path.isdir(repo_prefix) else fallback_prefix
         bin_dir = os.path.join(prefix, "bin")
         lib_dir = os.path.join(prefix, "lib")

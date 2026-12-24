@@ -1,7 +1,21 @@
 import os
 import numpy as np
 
-ref_dir = os.path.expanduser("~/micsig2004-driver-gemini/references")
+
+def _ref_dir():
+    """Write into this checkout's references/, or the default clone path."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.abspath(os.path.join(here, ".."))
+    marker = os.path.join(repo, "src", "hardware", "micsig-vto2004")
+    if os.path.isdir(marker):
+        return os.path.join(repo, "references")
+    fallback = os.path.expanduser("~/MicsigVATO2004-linux")
+    if os.path.isdir(os.path.join(fallback, "src", "hardware", "micsig-vto2004")):
+        return os.path.join(fallback, "references")
+    return os.path.join(repo, "references")
+
+
+ref_dir = _ref_dir()
 os.makedirs(ref_dir, exist_ok=True)
 
 # 1. Crankshaft 60-2 (20 ms window @ 5 MSa/s -> 100k samples)
