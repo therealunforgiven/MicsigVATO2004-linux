@@ -85,6 +85,99 @@ class PeakDetectTests(unittest.TestCase):
         self.assertIn(50_000, idx)
         self.assertLess(elapsed, 0.025, f"peak detect took {elapsed:.4f}s")
 
+    def _square(self, n, period=500, high=2.2, low=0.0):
+        phase = np.arange(n) % int(period)
+        return np.where(phase < (period // 2), high, low).astype(np.float64)
+
+    def _assert_peak_covers_every_bin(self, y, bins):
+        y = np.asarray(y, dtype=np.float64)
+        n = len(y)
+        idx = _peak_indices(y, bins=bins)
+        self.assertGreater(len(idx), 0)
+        self.assertEqual(int(idx[0]), 0)
+        self.assertEqual(int(idx[-1]), n - 1)
+        self.assertTrue(np.all(np.diff(idx) >= 0))
+        self.assertGreaterEqual(int(idx.min()), 0)
+        self.assertLessEqual(int(idx.max()), n - 1)
+        self.assertLessEqual(len(idx), 2 * int(bins) + 2)
+        if n <= bins * 2:
+            np.testing.assert_array_equal(idx, np.arange(n))
+            return idx
+        starts = (np.arange(bins, dtype=np.int64) * n) // bins
+        ends = ((np.arange(bins, dtype=np.int64) + 1) * n) // bins
+        max_width = int(np.max(ends - starts))
+        self.assertLessEqual(int(np.max(np.diff(idx))), max_width + 1)
+        kept = set(int(i) for i in idx)
+        for start, end in zip(starts, ends):
+            window = y[start:end]
+            finite = np.isfinite(window)
+            if not np.any(finite):
+                continue
+            imin = int(start + np.argmin(np.where(finite, window, np.inf)))
+            imax = int(start + np.argmax(np.where(finite, window, -np.inf)))
+            self.assertIn(imin, kept)
+            self.assertIn(imax, kept)
+        return idx
+
+    def test_peak_indices_keep_right_edge_when_n_is_not_divisible(self):
+        for n, bins in ((5000, 2000), (5000, 1755), (5000, 1863), (4000, 1755)):
+            y = self._square(n)
+            idx = self._assert_peak_covers_every_bin(y, bins)
+            # The collapsed-tail bug left gaps of hundreds of samples on the right.
+            right = idx[idx >= int(0.8 * n)]
+            self.assertGreater(len(right), 8, (n, bins))
+            self.assertLessEqual(int(np.max(np.diff(right))), 4, (n, bins, right[-8:]))
+            drawn = y[idx]
+            # Square edges stay vertical: neighboring kept samples stay on a rail
+            # or jump by the full amplitude, never a long diagonal of mid values.
+            steps = np.abs(np.diff(drawn))
+            mid = (steps > 0.2) & (steps < 2.0)
+            self.assertFalse(np.any(mid), (n, bins, drawn[np.where(mid)[0][:6]]))
+
+    def test_peak_indices_handle_small_and_edge_sizes(self):
+        cases = (
+            (np.zeros(0), 8),
+            (np.array([1.5]), 8),
+            (np.array([0.0, 2.0, 0.0]), 1),
+            (np.linspace(-1.0, 1.0, 7), 3),
+            (np.linspace(-1.0, 1.0, 9), 4),
+            (self._square(10, period=4), 3),
+            (self._square(11, period=4), 5),
+            (np.arange(64, dtype=np.float64), 16),
+        )
+        for y, bins in cases:
+            if len(y) == 0:
+                idx = _peak_indices(y, bins=bins)
+                self.assertEqual(len(idx), 0)
+                continue
+            self._assert_peak_covers_every_bin(y, bins)
+
+    def test_peak_indices_keep_finite_extrema_with_nan_tails(self):
+        y = self._square(5000)
+        y[1200] = 9.5
+        y[-80:] = np.nan
+        y[2500:2510] = np.nan
+        idx = _peak_indices(y, bins=1755)
+        drawn = y[idx]
+        finite = drawn[np.isfinite(drawn)]
+        self.assertAlmostEqual(float(np.max(finite)), 9.5)
+        self.assertAlmostEqual(float(np.min(finite)), 0.0)
+        self.assertTrue(np.all(np.diff(idx) >= 0))
+        self.assertEqual(int(idx[0]), 0)
+        self.assertEqual(int(idx[-1]), 4999)
+        self.assertLessEqual(int(np.max(np.diff(idx))), 4)
+        # An all-NaN tail still returns in-range ordered indices.
+        y_nan = self._square(4000)
+        y_nan[-120:] = np.nan
+        idx_nan = _peak_indices(y_nan, bins=1755)
+        self.assertEqual(int(idx_nan[0]), 0)
+        self.assertEqual(int(idx_nan[-1]), 3999)
+        finite_kept = y_nan[idx_nan]
+        finite_kept = finite_kept[np.isfinite(finite_kept)]
+        self.assertAlmostEqual(float(np.max(finite_kept)), 2.2)
+        self.assertAlmostEqual(float(np.min(finite_kept)), 0.0)
+        self.assertLessEqual(len(idx_nan), 2 * 1755 + 2)
+
 
 class HiResHelperTests(unittest.TestCase):
     def test_boxcar_quiets_noise_without_changing_length(self):
@@ -98,6 +191,20 @@ class HiResHelperTests(unittest.TestCase):
         y = np.array([1.0, 2.0, 3.0])
         np.testing.assert_array_equal(hires_boxcar(y, width=5), y)
         np.testing.assert_array_equal(hires_boxcar(np.arange(20.0), width=1), np.arange(20.0))
+
+    def test_hires_bin_average_covers_a_nondivisible_tail(self):
+        n, bins = 5000, 1755
+        y = np.linspace(-1.0, 1.0, n)
+        y[-40:] = np.nan
+        idx, means = hires_bin_average(y, bins)
+        self.assertEqual(len(idx), bins)
+        self.assertEqual(len(means), bins)
+        self.assertTrue(np.all(np.diff(idx) > 0))
+        self.assertGreaterEqual(int(idx[0]), 0)
+        self.assertLess(int(idx[-1]), n)
+        # The last finite samples still contribute to the final bins.
+        self.assertGreater(int(idx[-1]), n - 80)
+        self.assertTrue(np.any(np.isfinite(means[-20:])))
 
 
 class TraceRenderWindowTests(unittest.TestCase):
@@ -115,6 +222,28 @@ class TraceRenderWindowTests(unittest.TestCase):
         win.resize(1360, 820)
         self._app.processEvents()
         return win
+
+    def test_display_series_keeps_square_edges_on_a_5000_sample_window(self):
+        view = WaveformView()
+        self.addCleanup(view.close)
+        view.resize(1600, 900)
+        view.show()
+        self._app.processEvents()
+        phase = np.arange(5000) % 500
+        y = np.where(phase < 250, 2.2, 0.0).astype(np.float64)
+        bins = view._display_bins()
+        t, drawn = view._display_series(y, 2e-6, 0.010)
+        self.assertEqual(len(t), len(drawn))
+        self.assertLessEqual(len(drawn), DISPLAY_POINT_LIMIT + 4)
+        self.assertGreater(float(t[-1]), 0.009)
+        right = t >= 0.008
+        self.assertGreater(int(np.count_nonzero(right)), 8)
+        steps = np.abs(np.diff(drawn[right]))
+        mid = (steps > 0.2) & (steps < 2.0)
+        self.assertFalse(np.any(mid), drawn[right][np.where(mid)[0][:8]])
+        idx = _peak_indices(y, bins=bins)
+        max_width = (5000 + bins - 1) // bins
+        self.assertLessEqual(int(np.max(np.diff(idx))), max_width + 1)
 
     def test_channel_pen_is_cosmetic_antialiased_and_slightly_finer(self):
         view = WaveformView()

@@ -59,11 +59,50 @@ def _trace_pen(color, width, style=None):
     return pen
 
 
+def _even_bin_bounds(n, bins):
+    """Split ``n`` samples across ``bins`` contiguous windows.
+
+    Window widths differ by at most one sample, so a leftover tail is never
+    collapsed into a single min/max pair.
+    """
+    n = int(n)
+    bins = int(max(1, bins))
+    starts = (np.arange(bins, dtype=np.int64) * n) // bins
+    ends = ((np.arange(bins, dtype=np.int64) + 1) * n) // bins
+    return starts, ends
+
+
+def _binned_minmax_indices(y, bins):
+    """Min/max sample index of every even-width bin covering ``y``."""
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = int(len(y))
+    bins = int(max(1, bins))
+    starts, ends = _even_bin_bounds(n, bins)
+    widths = ends - starts
+    max_w = int(np.max(widths)) if len(widths) else 0
+    if max_w <= 0:
+        empty = np.zeros(0, dtype=np.int64)
+        return empty, empty
+    cols = np.arange(max_w, dtype=np.int64)
+    idx_mat = starts[:, None] + cols[None, :]
+    valid = idx_mat < ends[:, None]
+    safe = np.minimum(idx_mat, n - 1)
+    yb = y[safe]
+    finite = valid & np.isfinite(yb)
+    imin = np.argmin(np.where(finite, yb, np.inf), axis=1)
+    imax = np.argmax(np.where(finite, yb, -np.inf), axis=1)
+    first = starts + np.minimum(imin, imax)
+    second = starts + np.maximum(imin, imax)
+    return first, second
+
+
 def _peak_indices(y, bins):
     """Return sample indices that keep every bin's min and max.
 
     A one-sample spike is the min or the max of its bin, so it stays on
     screen. Indices stay in time order and the draw budget is ``2 * bins``.
+    Every sample belongs to a bin, including when ``len(y)`` is not divisible
+    by ``bins``.
     """
     y = np.asarray(y, dtype=np.float64).reshape(-1)
     n = int(len(y))
@@ -75,30 +114,22 @@ def _peak_indices(y, bins):
     step = n // bins
     if step < 2:
         return np.arange(n, dtype=np.int64)
-    cut = bins * step
-    yb = y[:cut].reshape(bins, step)
-    finite = np.isfinite(yb)
-    imin = np.argmin(np.where(finite, yb, np.inf), axis=1)
-    imax = np.argmax(np.where(finite, yb, -np.inf), axis=1)
-    base = np.arange(bins, dtype=np.int64) * step
-    first = base + np.minimum(imin, imax)
-    second = base + np.maximum(imin, imax)
+    if n % bins == 0:
+        yb = y.reshape(bins, step)
+        finite = np.isfinite(yb)
+        imin = np.argmin(np.where(finite, yb, np.inf), axis=1)
+        imax = np.argmax(np.where(finite, yb, -np.inf), axis=1)
+        base = np.arange(bins, dtype=np.int64) * step
+        first = base + np.minimum(imin, imax)
+        second = base + np.maximum(imin, imax)
+    else:
+        first, second = _binned_minmax_indices(y, bins)
     paired = np.empty(bins * 2, dtype=np.int64)
     paired[0::2] = first
     paired[1::2] = second
     keep = np.ones(bins * 2, dtype=bool)
     keep[1::2] = first != second
     idx = paired[keep]
-    if cut < n:
-        tail = y[cut:]
-        finite_tail = np.isfinite(tail)
-        if np.any(finite_tail):
-            tmin = int(np.argmin(np.where(finite_tail, tail, np.inf)))
-            tmax = int(np.argmax(np.where(finite_tail, tail, -np.inf)))
-            extra = np.unique(np.array([cut + min(tmin, tmax), cut + max(tmin, tmax)], dtype=np.int64))
-            idx = np.concatenate((idx, extra))
-        else:
-            idx = np.concatenate((idx, np.array([n - 1], dtype=np.int64)))
     if idx[-1] != n - 1:
         idx = np.concatenate((idx, np.array([n - 1], dtype=np.int64)))
     if idx[0] != 0:
@@ -146,19 +177,28 @@ def hires_bin_average(y, bins):
     step = n // bins
     if step < 2:
         return np.arange(n, dtype=np.int64), y
-    cut = bins * step
-    block = y[:cut].reshape(bins, step)
-    finite = np.isfinite(block)
+    if n % bins == 0:
+        block = y.reshape(bins, step)
+        finite = np.isfinite(block)
+        counts = finite.sum(axis=1)
+        sums = np.where(finite, block, 0.0).sum(axis=1)
+        means = np.divide(sums, counts, out=np.full(bins, np.nan), where=counts > 0)
+        idx = np.arange(bins, dtype=np.int64) * step + (step // 2)
+        return idx, means
+    starts, ends = _even_bin_bounds(n, bins)
+    widths = ends - starts
+    max_w = int(np.max(widths)) if len(widths) else 0
+    cols = np.arange(max_w, dtype=np.int64)
+    idx_mat = starts[:, None] + cols[None, :]
+    valid = idx_mat < ends[:, None]
+    safe = np.minimum(idx_mat, n - 1)
+    block = y[safe]
+    finite = valid & np.isfinite(block)
     counts = finite.sum(axis=1)
     sums = np.where(finite, block, 0.0).sum(axis=1)
     means = np.divide(sums, counts, out=np.full(bins, np.nan), where=counts > 0)
-    idx = np.arange(bins, dtype=np.int64) * step + (step // 2)
-    if cut < n:
-        tail = y[cut:]
-        finite_tail = np.isfinite(tail)
-        if np.any(finite_tail):
-            idx = np.concatenate((idx, np.array([cut + int(np.flatnonzero(finite_tail)[-1])], dtype=np.int64)))
-            means = np.concatenate((means, np.array([float(np.mean(tail[finite_tail]))])))
+    idx = starts + (widths // 2)
+    idx = np.minimum(idx, np.maximum(ends - 1, starts))
     return idx, means
 
 
