@@ -44,6 +44,9 @@ class TriggerDragTests(unittest.TestCase):
         self.frame()
         self.win.screen_vdiv_cb.setCurrentText("50 mV/div")
         self._app.processEvents()
+        # Trigger defaults to Off since main hid the line for free-run,
+        # so switch to Auto to make the trigger line visible and draggable.
+        self.win.mode_cb.setCurrentText("Auto")
         self.win.lvl_spin.setValue(0.0)
         self._app.processEvents()
 
