@@ -256,7 +256,10 @@ class WaveformView(pg.PlotWidget):
             label="TRIG {value:.2f}",
             labelOpts={"color": "#FF6D00", "position": 0.92},
         )
-        self.trig_line.sigPositionChanged.connect(self._refresh_trigger_label)
+        # The true level. The line itself is only a handle and is pinned to
+        # the visible range, so it can always be grabbed again.
+        self._trig_level = 1.0
+        self.trig_line.sigDragged.connect(self._on_trig_dragging)
         self.trig_line.sigPositionChangeFinished.connect(self._on_trig_moved)
         self.addItem(self.trig_line)
         # Startup trigger is Off / free-run, so the level line stays hidden
@@ -555,17 +558,48 @@ class WaveformView(pg.PlotWidget):
         hz = (1.0 / dt) if dt > 1e-12 else 0.0
         self.rulers_moved.emit(dv, dt, hz)
 
-    def _on_trig_moved(self):
-        self.trigger_dragged.emit(float(self.trig_line.value()))
+    def _visible_y_range(self):
+        """Screen range the trigger handle may use, inset so it stays grabbable."""
+        y0, y1 = self.getViewBox().viewRange()[1]
+        lo, hi = min(y0, y1), max(y0, y1)
+        inset = 0.03 * (hi - lo)
+        return (lo + inset, hi - inset)
 
-    def set_trigger_level(self, val):
+    def _pin_trigger_line(self):
+        """Put the handle at the trigger level, or on the nearest screen edge.
+
+        The level may be outside the view (the Level box, a loaded capture, a
+        view that re-centres on a new frame). The handle then waits at the
+        edge instead of vanishing where the mouse cannot reach it.
+        """
+        lo, hi = self._visible_y_range()
+        pos = min(max(self._trig_level, lo), hi)
         self.trig_line.blockSignals(True)
-        self.trig_line.setValue(val)
+        self.trig_line.setValue(pos)
         self.trig_line.blockSignals(False)
         self._refresh_trigger_label()
 
     def set_trigger_visible(self, visible):
         self.trig_line.setVisible(bool(visible))
+
+    def _on_trig_dragging(self, *_args):
+        # Clamp to the screen, then follow the mouse. Sign does not matter.
+        lo, hi = self._visible_y_range()
+        pos = float(self.trig_line.value())
+        clamped = min(max(pos, lo), hi)
+        if clamped != pos:
+            self.trig_line.blockSignals(True)
+            self.trig_line.setValue(clamped)
+            self.trig_line.blockSignals(False)
+        self._trig_level = clamped
+        self._refresh_trigger_label()
+
+    def _on_trig_moved(self):
+        self.trigger_dragged.emit(float(self._trig_level))
+
+    def set_trigger_level(self, val):
+        self._trig_level = float(val)
+        self._pin_trigger_line()
 
     def _configure_y_axis(self, y0, y1):
         axis = self.getAxis("left")
@@ -586,7 +620,13 @@ class WaveformView(pg.PlotWidget):
         label = getattr(getattr(self, "trig_line", None), "label", None)
         if label is None:
             return
-        text = format_voltage(float(self.trig_line.value()), getattr(self, "_y_spacing", None))
+        level = float(getattr(self, "_trig_level", self.trig_line.value()))
+        text = format_voltage(level, getattr(self, "_y_spacing", None))
+        lo, hi = self._visible_y_range()
+        if level > hi:
+            text += " (above screen)"
+        elif level < lo:
+            text += " (below screen)"
         label.setText("TRIG " + text)
 
     def _window(self, y, sample_rate, timebase_us, pan_pct):
@@ -701,8 +741,15 @@ class WaveformView(pg.PlotWidget):
             y0, y1 = -full / 2.0, full / 2.0
         view = self.getViewBox()
         view.enableAutoRange(x=False, y=False)
-        self._configure_y_axis(y0, y1)
+        dragging = bool(getattr(self.trig_line, "moving", False))
+        if not dragging:
+            self._configure_y_axis(y0, y1)
         self.setXRange(0.0, span, padding=0)
+        if dragging:
+            # A live frame must not slide the screen under the mouse while the
+            # trigger line is held; the new range applies after release.
+            self._refresh_trigger_label()
+            return
         self.setYRange(y0, y1, padding=0)
         if self.getAxis("left").display_unit == "mV":
             # setYRange must not put the SI prefix back on a millivolt grid.
@@ -712,7 +759,7 @@ class WaveformView(pg.PlotWidget):
             axis.labelUnitPrefix = ""
             axis._updateLabel()
         self._y_spacing = abs(y1 - y0) / 8.0
-        self._refresh_trigger_label()
+        self._pin_trigger_line()
 
     def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None):
         stats = {}
