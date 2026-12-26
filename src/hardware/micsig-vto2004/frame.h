@@ -167,9 +167,6 @@ SR_PRIV double vto_vdiv_scale(int vdiv_idx);
  */
 SR_PRIV int vto_adc_zero_estimate(int adc_min, int adc_max, int raw_min,
 		int raw_max, double *zero);
-/* Move an R164 code from a measured zero toward target. Returns 0 if the probe step did not move the ADC. */
-SR_PRIV int vto_r164_correct(uint16_t code, int probe_delta, double zero0,
-		double zero1, double target, uint16_t *out);
 /* Match num/den even when the fraction is reduced (1/5 == 200 mV). */
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den);
 /* 0 = low relay group (5–200 mV), 1 = high (500 mV–10 V). */
@@ -189,6 +186,18 @@ SR_PRIV uint16_t vto_adc_2a(const int vdiv_idx[4]);
 SR_PRIV uint16_t vto_ch1_offset_hi(int vdiv_idx);
 /* Historical init-replay R12 words. The live V/div path does not send them. */
 SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx);
+/*
+ * CH1 R12 with the vertical-position byte set so the 0..255 ADC window
+ * is centered on waveform count 0. The init replay leaves that byte at
+ * 0x91, which places the window at about -541..+36. Bits 15:8 are the
+ * position. The gain half and the low byte stay at the captured word.
+ * Ranges with no captured word use the 1 V word the replay leaves behind.
+ */
+SR_PRIV uint32_t vto_ch1_r12_centered(int vdiv_idx);
+/* DAC codes that move CH1 by one header-ADC code. Increasing R164 lowers the ADC. */
+#define VTO_R164_PER_ADC	77
+/* Move a centre R164 code so the measured header zero lands near 0 (byte 128). */
+SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header);
 /*
  * Live R12 word. Always 0. The official app does not rewrite R12 on a
  * V/div change; scaling the 1 V high half by EEPROM gain / 2.26835 railed

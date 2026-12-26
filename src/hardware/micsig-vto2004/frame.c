@@ -223,28 +223,6 @@ SR_PRIV int vto_adc_zero_estimate(int adc_min, int adc_max, int raw_min,
 	return 1;
 }
 
-SR_PRIV int vto_r164_correct(uint16_t code, int probe_delta, double zero0,
-		double zero1, double target, uint16_t *out)
-{
-	double adc_per_dac, delta;
-	long next;
-
-	if (!out || probe_delta == 0)
-		return 0;
-	adc_per_dac = (zero1 - zero0) / (double)probe_delta;
-	if (adc_per_dac > -0.002 && adc_per_dac < 0.002)
-		return 0;
-	delta = (target - zero1) / adc_per_dac;
-	next = (long)code + (long)probe_delta +
-		(long)(delta + (delta >= 0.0 ? 0.5 : -0.5));
-	if (next < 0x4000)
-		next = 0x4000;
-	if (next > 0xc000)
-		next = 0xc000;
-	*out = (uint16_t)next;
-	return 1;
-}
-
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den)
 {
 	unsigned i;
@@ -371,6 +349,43 @@ SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx)
 	if (vdiv_idx == VTO_VDIV_5)
 		return 0x09079125u;
 	return 0;
+}
+
+SR_PRIV uint32_t vto_ch1_r12_centered(int vdiv_idx)
+{
+	uint32_t word;
+
+	/*
+	 * 26 Dec 2026 fb6119a: CH1 bytes 0..255 mapped to counts -541..+36,
+	 * center -252.5. CH2 mapped the same bytes to -270..+309, center
+	 * +19.5. The centers differ by 272 counts. R12 bits 15:8 are 0x91
+	 * on CH1 and 0x09 on CH2, and 2 * (0x91 - 0x09) = 272. Count center
+	 * is about 38 - 2 * position_byte, so byte 19 puts the center at 0.
+	 * frame.c reads the waveform slot as a plain int16. It does not
+	 * subtract a channel offset.
+	 */
+	word = vto_ch1_r12_word0(vdiv_idx);
+	if (!word)
+		word = 0x091791ccu;
+	return (word & ~0x0000ff00u) | (19u << 8);
+}
+
+SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header)
+{
+	long next;
+
+	/*
+	 * The fb6119a 1 V slam moved R164 from the centre code to 0xc000
+	 * and the header ADC from about byte 230 to byte 0, about 77 DAC
+	 * codes per ADC byte. Increasing R164 lowers the ADC byte.
+	 */
+	next = (long)code + (long)(zero_header * (double)VTO_R164_PER_ADC +
+			(zero_header >= 0.0 ? 0.5 : -0.5));
+	if (next < 0x4000)
+		next = 0x4000;
+	if (next > 0xc000)
+		next = 0xc000;
+	return (uint16_t)next;
 }
 
 SR_PRIV uint32_t vto_ch1_r12_word(int vdiv_idx, float gain, int have_gain)

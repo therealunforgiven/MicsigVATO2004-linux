@@ -387,6 +387,12 @@ int main(void)
 	expect_int("r12 1V", vto_ch1_r12_word0(VTO_VDIV_1), 0x091791cc);
 	expect_int("r12 2V", vto_ch1_r12_word0(VTO_VDIV_2), 0x090b913b);
 	expect_int("r12 5V", vto_ch1_r12_word0(VTO_VDIV_5), 0x09079125);
+	expect_int("r12 centered 1V", vto_ch1_r12_centered(VTO_VDIV_1), 0x091713cc);
+	expect_int("r12 centered 2V", vto_ch1_r12_centered(VTO_VDIV_2), 0x090b133b);
+	expect_int("r12 centered 5V", vto_ch1_r12_centered(VTO_VDIV_5), 0x09071325);
+	expect_int("r12 centered 10V", vto_ch1_r12_centered(VTO_VDIV_10), 0x091713cc);
+	expect_int("r164 midscale", vto_r164_for_midscale(0x7b34, 105.0),
+			0x7b34 + 105 * 77);
 
 	expect_int("r11 500k", vto_r11_for_depth(500000), 50000);
 	expect_int("r11 1k", vto_r11_for_depth(1000), 50);
@@ -533,15 +539,13 @@ int main(void)
 	expect_int("adc max byte", info.adc_max_byte[0], 0x80);
 	{
 		double zero = 0.0;
-		uint16_t corrected = 0;
 
 		/* 26 Dec 2026 5 V/div: raw -3..38, header ADC 102..127. */
 		expect_int("zero estimate", vto_adc_zero_estimate(102, 127, -3, 38, &zero), 1);
 		expect_near("zero near 104", zero, 102.0 + 3.0 / (41.0 / 25.0));
-		expect_int("r164 correct",
-			vto_r164_correct(0x68a1, 128, 104.0, 100.0, 0.0, &corrected), 1);
-		expect_int("r164 moved", corrected != 0x68a1, 1);
-		expect_int("r164 corrected", corrected, (int)(0x68a1 + 128 + 3200));
+		expect_int("r164 midscale from clip",
+			vto_r164_for_midscale(0x68a1, zero),
+			0x68a1 + (int)(zero * 77.0 + 0.5));
 	}
 	expect_int("s0", vto_frame_sample(buf, 0, 0), 55);
 	expect_int("s1", vto_frame_sample(buf, 0, 1), -55);

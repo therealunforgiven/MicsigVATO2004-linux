@@ -865,8 +865,8 @@ static int prog_frontend(const struct sr_dev_inst *sdi)
 
 /*
  * CH1 offset DAC commit from the init replay. R164 is written, then the
- * R240 0x22 bracket and the current shift bytes, then the captured CH1
- * R12 word when this V/div has one, R22, and R240 0x55. A bare R164
+ * R240 0x22 bracket and the current shift bytes, then the centered CH1
+ * R12 word, R22, and R240 0x55. A bare R164
  * write during Run left CH1's header ADC unchanged on 26 Dec 2026.
  * CH2 stays on the init lane 0x8187. R165 is not written: the init
  * replay never writes it, and R164 already carries CH1 and CH2.
@@ -892,15 +892,15 @@ static int commit_ch1_r164(const struct sr_dev_inst *sdi, uint16_t code)
 
 		if (s->kind == VTO_STEP_WAIT) {
 			g_usleep(s->aux);
-			r12_ch1 = vto_ch1_r12_word0(devc->want[0].vdiv_idx);
-			if (r12_ch1) {
-				r12[0] = r12_ch1;
-				r12[1] = 0x09140940u;
-				r12[2] = 0x090c184du;
-				r12[3] = 0x091c486cu;
-				if (send_fpga(sdi, 12, r12, 4) != SR_OK)
-					return SR_ERR_IO;
-			}
+			r12_ch1 = vto_ch1_r12_centered(devc->want[0].vdiv_idx);
+			r12[0] = r12_ch1;
+			r12[1] = 0x09140940u;
+			r12[2] = 0x090c184du;
+			r12[3] = 0x091c486cu;
+			if (send_fpga(sdi, 12, r12, 4) != SR_OK)
+				return SR_ERR_IO;
+			sr_info("CH1 R12 centered at 0x%08x so ADC bytes 0..255 map near counts -288..+288.",
+				r12_ch1);
 			continue;
 		}
 		if (s->kind == VTO_STEP_BYTES) {
@@ -1258,19 +1258,14 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
-	if (devc->want[0].enabled && devc->offset_state < 4) {
+	if (devc->want[0].enabled && devc->offset_state < 2) {
 		int16_t raw_min = 32767;
 		int16_t raw_max = -32768;
 		double zero = 0.0;
 		uint16_t next = devc->r164_ch1;
-		int probe;
 
 		if (devc->offset_state == 1) {
 			devc->offset_state = 2;
-			return SR_OK;
-		}
-		if (devc->offset_state == 3) {
-			devc->offset_state = 4;
 			return SR_OK;
 		}
 		for (i = 0; i < n; i++) {
@@ -1289,43 +1284,20 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			sr_warn("CH1 offset check skipped: raw %d..%d, header ADC %d..%d (bytes %u/%u).",
 				raw_min, raw_max, info.adc_min[0], info.adc_max[0],
 				info.adc_min_byte[0], info.adc_max_byte[0]);
-			devc->offset_state = 4;
-		} else if (devc->offset_state == 0) {
+			if (commit_ch1_r164(sdi, devc->r164_ch1) != SR_OK)
+				return SR_ERR_IO;
+		} else {
 			sr_info("CH1 0 V is at header ADC %.1f (bytes min %u max %u). Target is 0.",
 				zero, info.adc_min_byte[0], info.adc_max_byte[0]);
-			if (zero > -8.0 && zero < 8.0) {
-				devc->offset_state = 4;
-			} else {
-				probe = (devc->r164_ch1 <= 0xc000 - 512) ? 512 : -512;
-				devc->offset_code0 = devc->r164_ch1;
-				devc->offset_zero0 = zero;
-				devc->offset_probe_delta = probe;
-				if (commit_ch1_r164(sdi, (uint16_t)(devc->r164_ch1 + probe)) != SR_OK)
-					return SR_ERR_IO;
-				devc->offset_state = 1;
-				sr_info("CH1 offset probe committed: R164 0x%04x -> 0x%04x "
-					"with R240 0x22, R12, R22, and R240 0x55.",
-					devc->offset_code0, devc->r164_ch1);
-				return SR_OK;
-			}
-		} else if (devc->offset_state == 2) {
-			sr_info("CH1 offset probe landed at header ADC %.1f.", zero);
-			if (!vto_r164_correct(devc->offset_code0, devc->offset_probe_delta,
-					devc->offset_zero0, zero, 0.0, &next)) {
-				sr_warn("CH1 latched R164 probe did not move the ADC. "
-					"Restoring R164 0x%04x.",
-					devc->offset_code0);
-				if (commit_ch1_r164(sdi, devc->offset_code0) != SR_OK)
-					return SR_ERR_IO;
-			} else if (commit_ch1_r164(sdi, next) != SR_OK) {
+			if (zero <= -8.0 || zero >= 8.0)
+				next = vto_r164_for_midscale(devc->r164_ch1, zero);
+			if (commit_ch1_r164(sdi, next) != SR_OK)
 				return SR_ERR_IO;
-			} else {
-				sr_info("CH1 R164 committed at 0x%04x so 0 V sits near header ADC 0.",
-					next);
-			}
-			devc->offset_state = 3;
-			return SR_OK;
+			sr_info("CH1 R164 committed at 0x%04x so 0 V sits near header ADC 0.",
+				next);
 		}
+		devc->offset_state = 1;
+		return SR_OK;
 	}
 
 	std_session_send_df_frame_begin(sdi);

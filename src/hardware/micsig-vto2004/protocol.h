@@ -74,9 +74,6 @@ struct dev_context {
 	int header_sent;
 	uint16_t r164_ch1;
 	int offset_state;
-	int offset_probe_delta;
-	double offset_zero0;
-	uint16_t offset_code0;
 
 	uint64_t reported_rate;
 

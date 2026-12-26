@@ -566,8 +566,18 @@ only the follow-ups below. They do not write the EEPROM and do not send
   the shift bytes, R240 `0x22/0x0a`, R240 `0x22/0x0c`, then about 20 ms later
   R12 and R22, and the group ends with R240 `0x55`. R165 is not written.
   CH2's R164 lane stays at the init value `0x8187`, and an open CH2 uses the
-  full header range (bytes 0 and 255). If CH1's 0 V is away from header ADC 0,
-  the driver commits a measured R164 correction with that same latch. The gain-ratio R12 word (1 V high half
+  full header range (bytes 0 and 255). The `fb6119a` latch moved CH1 across
+  that same byte range, and the waveform counts ran from -541 to +36. CH2's
+  counts ran from -270 to +309. Both spans are about 577 counts, 2.26 counts
+  per ADC byte. `frame.c` reads each slot as a plain int16 and does not
+  subtract a channel offset. The count centers differ by 272. R12 bits 15:8
+  are `0x91` on CH1 and `0x09` on CH2, and `2 * (0x91 - 0x09) = 272`. The
+  init replay therefore left CH1's vertical position near the top of that
+  window: count 0 sits near ADC byte 239, so byte 255 caps the waveform near
+  +36. The driver rewrites only that CH1 position byte to 19, which centers
+  the window near -288..+288, and moves R164 by 77 codes per header-ADC code
+  so 0 V lands near byte 128. The gain half of R12 is left at the captured
+  value. The gain-ratio R12 word (1 V high half
   `0x0917` times EEPROM gain / 2.26835, low half `0x91CC`) railed a 500 mV/div
   trace to about −102 V and a 10 V/div trace to about −371 V. The init replay
   still contains its own 1 V / 2 V / 5 V R12 words; a later V/div change leaves
