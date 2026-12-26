@@ -78,8 +78,13 @@ def from_file(path, kind):
 def from_device():
     import usb.core
     import usb.util
+    from usb_support import get_libusb_backend
 
-    dev = usb.core.find(idVendor=VID, idProduct=PID)
+    find_kwargs = {"idVendor": VID, "idProduct": PID}
+    backend = get_libusb_backend()
+    if backend is not None:
+        find_kwargs["backend"] = backend
+    dev = usb.core.find(**find_kwargs)
     if dev is None:
         log("scope 04b4:1004 not found")
         return None, None

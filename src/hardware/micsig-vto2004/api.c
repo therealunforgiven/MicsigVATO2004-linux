@@ -118,7 +118,7 @@ static const uint64_t depths[] = {
 };
 
 static const uint64_t probe_factors[] = {
-	1, 2, 5, 10, 20, 50, 100, 1000,
+	1, 2, 5, 10, 20, 50, 100,
 };
 
 static const char *trigger_sources[] = {
@@ -378,7 +378,8 @@ static int config_set(uint32_t key, GVariant *data,
 				/*
 				 * Stored until acquisition applies it. The USB
 				 * sequence is R164, R240 0x22/0x0c, the shift
-				 * register, ADC 0x2B or 0x2A, R12, and R241.
+				 * register, ADC 0x2A, then R240 0x22/0x0a and
+				 * 0x22/0x0c. Register 12 is not rewritten.
 				 */
 				devc->want[idx].vdiv_idx = v;
 			}

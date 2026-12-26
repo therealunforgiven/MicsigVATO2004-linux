@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import QApplication
 
 import main as main_mod  # noqa: E402
 import waveform_view as waveform_mod  # noqa: E402
+from driver_api import SOURCE_MICSIG, SOURCE_SIM  # noqa: E402
 from main import OscilloscopeWindow  # noqa: E402
 from reference_math import PROBE_SCALES  # noqa: E402
 from waveform_view import CH_COLORS  # noqa: E402
@@ -61,6 +62,26 @@ class ScopeSmokeTests(unittest.TestCase):
         win.show()
         self._app.processEvents()
         return win
+
+    def test_all_four_channels_default_to_x1_probe(self):
+        win = self._window()
+        self.assertEqual(
+            [box.currentText() for box in win.ch_probe[:4]],
+            ["x1 (1:1)", "x1 (1:1)", "x1 (1:1)", "x1 (1:1)"],
+        )
+
+    def test_launch_defaults_to_live_usb_and_keeps_simulator(self):
+        win = self._window()
+        self.assertEqual(win.hw_cb.currentText(), SOURCE_MICSIG)
+        self.assertIs(win.active_worker(), win.usb_worker)
+        sources = [win.hw_cb.itemText(i) for i in range(win.hw_cb.count())]
+        self.assertIn(SOURCE_SIM, sources)
+        checked = [act.text() for act in win._src_group.actions() if act.isChecked()]
+        self.assertEqual(checked, [SOURCE_MICSIG])
+        win.hw_cb.setCurrentText(SOURCE_SIM)
+        self._app.processEvents()
+        self.assertEqual(win.hw_cb.currentText(), SOURCE_SIM)
+        self.assertIs(win.active_worker(), win.sim_worker)
 
     def test_window_frames_tests_references_and_workspace(self):
         win = self._window()

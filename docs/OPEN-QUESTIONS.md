@@ -72,9 +72,11 @@ volts-versus-code sweep is the part that is still open.
    `0x2A` follows the table, including nibble 1 at 10 V (the 200 mV
    mirror). CH1's centre-screen R164 code is `round(zero + coef * 250)`.
    The same 1 V / 2 V cells at position 165 are the capture's `0x7cbd` /
-   `0x79b2`. A live V/div change rewrites R12 and running-mode R241
-   (`A = round(EEPROM gain * 16)`) for every enabled channel, and uses ADC
-   `0x2B` for 1–2 channels or `0x2A` for 3–4.
+   `0x79b2`. R12 is not rewritten on a V/div change. R241 is written for
+   every channel: the eight captured steps, with 5 mV reusing 10 mV and
+   5 V / 10 V reusing 2 V. CH2–CH4 offset lanes stay at the init-replay
+   value. 5 V and 10 V still need a live R241 check, and 10 V needs
+   a frame check now that nibble 1 is bracketed.
 
 4. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
    and clear for AC and GND. Register 0 bits 21–24 are set only for GND
@@ -113,10 +115,15 @@ volts-versus-code sweep is the part that is still open.
 
 9. **Per-unit calibration.** A valid factory or user EEPROM block replaces
     the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
-    Live V/div changes rewrite R12 from those gain floats and program
-    running-mode R241 on every enabled channel. Scaling only the old 1 V
-    high half by EEPROM gain / 2.26835 railed 500 mV and 10 V; the live
-    path now packs n = round(gain * 256) and m from centre position.
+    The Dec 2026 app does not write R12 when V/div changes, and scaling R12
+    from the EEPROM gain railed 500 mV and 10 V, so the V/div path does not
+    rescale R12. The init replay leaves CH1 R12 bits 15:8 at `0x91`, and the
+    `fb6119a` capture mapped CH1 ADC bytes 0..255 to waveform counts -541..+36.
+    The `a4fba34` capture showed that increasing that byte raises the
+    waveform counts. The driver rewrites it to `0xff` so ADC byte 128 lands
+    near count 0. A bare R164 write does not move CH1.
+    The gain floats are still parsed. R241 words are known
+    for 10 mV through 2 V only. CH2–CH4 offset DACs are parsed and not rewritten.
 
 10. **Header words 14 and 18–31**, register 244's coefficient sets, and the
     xingka frame size (1,979,392 bytes) are still undescribed.

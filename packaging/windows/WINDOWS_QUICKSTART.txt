@@ -1,0 +1,48 @@
+Car & Computer Electric - Diagnostic Oscilloscope (Windows x64)
+===============================================================
+
+This zip is a portable Windows package. The built-in Simulator and
+Hantek 1008C (Sim) work immediately. Live USB capture needs a one-time
+WinUSB driver. The Micsig also needs your own FPGA bitstream.
+
+1. Launch
+   - Unzip the folder anywhere (for example C:\CarComputerScope-win64).
+   - Double-click Launch_CarComputerScope.bat.
+   - Optional: double-click Create_Desktop_Shortcut.bat to add Desktop and
+     Start Menu shortcuts that use the gold-and-navy Car Computer Scope icon
+     (car-computer-scope.ico).
+   - Leave Input on Simulator, or choose Hantek 1008C (Sim), to try the
+     UI with no hardware attached.
+
+2. USB driver for live hardware (one-time, per scope model)
+   - Plug in the scope.
+   - Download Zadig from https://zadig.akeo.ie/ and run it.
+   - Options -> List All Devices.
+   - Micsig VTO2004 / VATO2004: USB ID 04B4:1004
+     (may appear as Micsig, VATO2004, or a Cypress FX2 device).
+   - Hantek 1008C: USB ID 0783:5725.
+   - Choose WinUSB as the target driver and click Replace Driver.
+   - Unplug and replug the scope.
+   - Do not replace the driver for unrelated USB devices.
+
+3. Micsig FPGA bitstream (required for live VTO2004 USB, not for Simulator)
+   - The bitstream is not shipped. Extract it from your own Micsig APK:
+       python\python.exe tools\extract_fpga.py your-app.apk -o firmware
+   - Copy the extracted fpga_top.bin to:
+       firmware\micsig-vto2004-fpga-top.bin
+   - The launcher sets SIGROK_FIRMWARE_DIR to that firmware folder.
+
+4. Live capture
+   - Micsig: Tools -> Input Source -> Live USB VTO2004, then Run.
+   - Hantek: Tools -> Input Source -> Hantek 1008C (USB), then Run.
+   - Stop pauses the stream and keeps the USB session warm so the next
+     Run resumes without a full re-init. The Hantek F3 keep-alive stays
+     running while stopped.
+
+5. If the UI does not start
+   - Run Launch_CarComputerScope.bat from a Command Prompt and read the error.
+   - Confirm python\python.exe exists in this folder.
+   - Confirm prefix\bin\sigrok-cli.exe and prefix\bin\libusb-1.0.dll exist
+     for live USB.
+
+Linux users should keep using ./install.sh and launch_scope.sh.

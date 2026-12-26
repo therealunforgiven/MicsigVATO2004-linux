@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
 from hantek1008c.protocol import EP_IN, EP_OUT, PACKET, PID, VID
 
 try:
@@ -11,6 +14,21 @@ except ImportError:  # tests and non-USB installs must still import the driver
     usb = None
 
 
+def _usb_backend():
+    """Load libusb from the Windows package prefix when pyusb cannot find it."""
+    tools = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "tools"))
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    try:
+        from usb_support import get_libusb_backend
+    except ImportError:
+        return None
+    try:
+        return get_libusb_backend()
+    except Exception:
+        return None
+
+
 class UsbUnavailable(RuntimeError):
     pass
 
@@ -18,21 +36,45 @@ class UsbUnavailable(RuntimeError):
 class PyUsbLink:
     def __init__(self, timeout_ms=1000):
         if usb is None:
-            raise UsbUnavailable("pyusb is not installed (python3-usb)")
+            raise UsbUnavailable("pyusb is not installed (python3-usb / pip install pyusb)")
         self.timeout_ms = int(timeout_ms)
         self.dev = None
 
     def open(self):
-        dev = usb.core.find(idVendor=VID, idProduct=PID)
+        kwargs = {"idVendor": VID, "idProduct": PID}
+        backend = _usb_backend()
+        if backend is not None:
+            kwargs["backend"] = backend
+        try:
+            dev = usb.core.find(**kwargs)
+        except Exception as exc:
+            raise UsbUnavailable(
+                "Could not open libusb for the Hantek 1008C. On Windows, keep "
+                "prefix\\bin\\libusb-1.0.dll beside the launcher and install WinUSB with Zadig. "
+                f"({exc})"
+            ) from exc
         if dev is None:
-            raise UsbUnavailable("Hantek 1008C (0783:5725) was not found")
+            hint = (
+                " On Windows, run Zadig, select the Hantek 1008C (0783:5725), and replace the driver with WinUSB."
+                if os.name == "nt"
+                else ""
+            )
+            raise UsbUnavailable("Hantek 1008C (0783:5725) was not found." + hint)
         try:
             if dev.is_kernel_driver_active(0):
                 dev.detach_kernel_driver(0)
         except (NotImplementedError, usb.core.USBError, AttributeError):
             pass
-        dev.set_configuration()
-        usb.util.claim_interface(dev, 0)
+        try:
+            dev.set_configuration()
+            usb.util.claim_interface(dev, 0)
+        except Exception as exc:
+            hint = (
+                " On Windows, install the WinUSB driver with Zadig for USB ID 0783:5725."
+                if os.name == "nt"
+                else ""
+            )
+            raise UsbUnavailable(f"Failed to claim the Hantek 1008C USB interface.{hint} ({exc})") from exc
         self.dev = dev
         return self
 

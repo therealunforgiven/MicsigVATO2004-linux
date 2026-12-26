@@ -178,7 +178,7 @@ def _library_dirs():
     here = os.path.dirname(os.path.abspath(__file__))
     for root in (
         os.path.abspath(os.path.join(here, "..", "prefix")),
-        os.path.expanduser("~/micsig2004-driver-gemini/prefix"),
+        os.path.expanduser("~/MicsigVATO2004-linux/prefix"),
     ):
         dirs.append(os.path.join(root, "lib"))
         dirs.append(os.path.join(root, "bin"))
@@ -215,7 +215,13 @@ def _load_library(names):
 def _load_libs():
     if os.name == "nt":
         glib_names = ("libglib-2.0-0.dll", "glib-2.0-0.dll")
-        sr_names = ("libsigrok-4.dll", "libsigrok-0.dll")
+        sr_names = ("libsigrok-4.dll", "libsigrok.dll", "libsigrok-0.dll")
+        firmware_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "firmware"))
+        if os.path.isdir(firmware_dir):
+            os.environ.setdefault("SIGROK_FIRMWARE_DIR", firmware_dir)
+        for directory in _library_dirs():
+            if os.path.isdir(directory):
+                os.environ["PATH"] = directory + os.pathsep + os.environ.get("PATH", "")
     else:
         glib_names = ("libglib-2.0.so.0", "libglib-2.0.so")
         sr_names = ("libsigrok.so.4", "libsigrok.so")

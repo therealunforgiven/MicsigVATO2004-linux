@@ -59,8 +59,8 @@ def r164_code(zero, coef, position=YPOS_CENTER):
     return int(round(zero + coef * position)) & 0xFFFF
 
 
-# Historical init-replay words. Live writes pack n = round(gain * 256)
-# and m = round(-250 * 256 / gain) instead of scaling these constants.
+# Historical init-replay words. The live V/div path does not send R12.
+# Scaling the 1 V high half by EEPROM gain / 2.26835 railed the 0x0105 unit.
 R12_CAPTURED = {
     "1 V": 0x091791CC,
     "2 V": 0x090B913B,
@@ -69,20 +69,13 @@ R12_CAPTURED = {
 
 
 def ch1_r12_word(range_name, gain=None):
-    """Live CH1 R12 word from EEPROM gain, or the captured centre word.
+    """Historical CH1 R12 word, or None. gain is ignored.
 
-    n = round(gain * 256) sits in bits 18-28. m = round(-250 * 256 / gain)
-    sits in bits 0-17. When gain is omitted, the three init-replay words
-    for 1 V, 2 V and 5 V are returned.
+    The official app does not rewrite R12 when V/div changes, so there is
+    no gain-ratio packing for the ranges without one of these three words.
     """
-    if gain is None:
-        return R12_CAPTURED.get(range_name)
-    gain = float(gain)
-    if gain < 0.5 or gain > 8.0:
-        return None
-    n = int(round(gain * 256.0))
-    m = int(round(-250.0 * 256.0 / gain))
-    return ((n & 0x7FF) << 18) | (m & 0x3FFFF)
+    del gain
+    return R12_CAPTURED.get(range_name)
 
 
 def _coef_near(a, b):

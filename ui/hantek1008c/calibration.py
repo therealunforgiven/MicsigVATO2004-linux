@@ -9,7 +9,10 @@ from hantek1008c.protocol import ADC_ZERO, RANGE_WIDE
 
 
 def default_cal_path():
-    root = os.path.join(os.path.expanduser("~"), ".config", "micsig-scope")
+    if os.name == "nt":
+        root = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "micsig-scope")
+    else:
+        root = os.path.join(os.path.expanduser("~"), ".config", "micsig-scope")
     return os.path.join(root, "hantek1008c-cal.json")
 
 

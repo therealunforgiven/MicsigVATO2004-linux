@@ -4,11 +4,18 @@ Open-source `libsigrok` driver (`micsig-vto2004`) paired with a **PyQt6 + PyQtGr
 
 ## Quick Install (Ubuntu / Debian)
 ```bash
-git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/micsig2004-driver-gemini
-cd ~/micsig2004-driver-gemini
+git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/MicsigVATO2004-linux
+cd ~/MicsigVATO2004-linux
 ./install.sh
 ```
 *(After running `./install.sh`, extract `fpga_top.bin` from your Micsig APK using `tools/extract_fpga.py` and copy it to `~/.local/share/sigrok-firmware/micsig-vto2004-fpga-top.bin`.)*
+
+## Windows package
+GitHub Actions builds `CarComputerScope-win64.zip`. Unzip it and double-click `Launch_CarComputerScope.bat`. Optional: run `Create_Desktop_Shortcut.bat` to add Desktop and Start Menu shortcuts with the gold-and-navy scope icon. Simulator and **Hantek 1008C (Sim)** work with no extra install. Live USB needs Zadig WinUSB:
+* Micsig VTO2004 / VATO2004: `04B4:1004`, plus `firmware\micsig-vto2004-fpga-top.bin` extracted from your APK
+* Hantek 1008C: `0783:5725` (`pyusb` + bundled `libusb-1.0.dll`)
+
+See `WINDOWS_QUICKSTART.txt` in the zip.
 
 ## Repository Architecture
 * **`src/hardware/micsig-vto2004/`**: C driver for `libsigrok`:
@@ -29,7 +36,7 @@ Linux udev rule:
 ```
 ACTION=="add", SUBSYSTEM=="usb", ATTRS{idVendor}=="0783", ATTR{idProduct}=="5725", MODE="0666"
 ```
-A copy lives in `contrib/60-hantek-1008c.rules`. Live USB also needs `python3-usb` (`pyusb`). Tests and non-USB installs import the driver without requiring the package.
+A copy lives in `contrib/60-hantek-1008c.rules`. Live USB also needs `python3-usb` (`pyusb`). Tests and non-USB installs import the driver without requiring the package. On Windows, install WinUSB for `0783:5725` with Zadig; the portable package already ships `pyusb` and `libusb-1.0.dll`.
 
 Honest hardware limits, up front:
 * 8 analog channels, 12-bit samples, DC coupling only

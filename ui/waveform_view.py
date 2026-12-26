@@ -59,11 +59,50 @@ def _trace_pen(color, width, style=None):
     return pen
 
 
+def _even_bin_bounds(n, bins):
+    """Split ``n`` samples across ``bins`` contiguous windows.
+
+    Window widths differ by at most one sample, so a leftover tail is never
+    collapsed into a single min/max pair.
+    """
+    n = int(n)
+    bins = int(max(1, bins))
+    starts = (np.arange(bins, dtype=np.int64) * n) // bins
+    ends = ((np.arange(bins, dtype=np.int64) + 1) * n) // bins
+    return starts, ends
+
+
+def _binned_minmax_indices(y, bins):
+    """Min/max sample index of every even-width bin covering ``y``."""
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = int(len(y))
+    bins = int(max(1, bins))
+    starts, ends = _even_bin_bounds(n, bins)
+    widths = ends - starts
+    max_w = int(np.max(widths)) if len(widths) else 0
+    if max_w <= 0:
+        empty = np.zeros(0, dtype=np.int64)
+        return empty, empty
+    cols = np.arange(max_w, dtype=np.int64)
+    idx_mat = starts[:, None] + cols[None, :]
+    valid = idx_mat < ends[:, None]
+    safe = np.minimum(idx_mat, n - 1)
+    yb = y[safe]
+    finite = valid & np.isfinite(yb)
+    imin = np.argmin(np.where(finite, yb, np.inf), axis=1)
+    imax = np.argmax(np.where(finite, yb, -np.inf), axis=1)
+    first = starts + np.minimum(imin, imax)
+    second = starts + np.maximum(imin, imax)
+    return first, second
+
+
 def _peak_indices(y, bins):
     """Return sample indices that keep every bin's min and max.
 
     A one-sample spike is the min or the max of its bin, so it stays on
     screen. Indices stay in time order and the draw budget is ``2 * bins``.
+    Every sample belongs to a bin, including when ``len(y)`` is not divisible
+    by ``bins``.
     """
     y = np.asarray(y, dtype=np.float64).reshape(-1)
     n = int(len(y))
@@ -75,30 +114,22 @@ def _peak_indices(y, bins):
     step = n // bins
     if step < 2:
         return np.arange(n, dtype=np.int64)
-    cut = bins * step
-    yb = y[:cut].reshape(bins, step)
-    finite = np.isfinite(yb)
-    imin = np.argmin(np.where(finite, yb, np.inf), axis=1)
-    imax = np.argmax(np.where(finite, yb, -np.inf), axis=1)
-    base = np.arange(bins, dtype=np.int64) * step
-    first = base + np.minimum(imin, imax)
-    second = base + np.maximum(imin, imax)
+    if n % bins == 0:
+        yb = y.reshape(bins, step)
+        finite = np.isfinite(yb)
+        imin = np.argmin(np.where(finite, yb, np.inf), axis=1)
+        imax = np.argmax(np.where(finite, yb, -np.inf), axis=1)
+        base = np.arange(bins, dtype=np.int64) * step
+        first = base + np.minimum(imin, imax)
+        second = base + np.maximum(imin, imax)
+    else:
+        first, second = _binned_minmax_indices(y, bins)
     paired = np.empty(bins * 2, dtype=np.int64)
     paired[0::2] = first
     paired[1::2] = second
     keep = np.ones(bins * 2, dtype=bool)
     keep[1::2] = first != second
     idx = paired[keep]
-    if cut < n:
-        tail = y[cut:]
-        finite_tail = np.isfinite(tail)
-        if np.any(finite_tail):
-            tmin = int(np.argmin(np.where(finite_tail, tail, np.inf)))
-            tmax = int(np.argmax(np.where(finite_tail, tail, -np.inf)))
-            extra = np.unique(np.array([cut + min(tmin, tmax), cut + max(tmin, tmax)], dtype=np.int64))
-            idx = np.concatenate((idx, extra))
-        else:
-            idx = np.concatenate((idx, np.array([n - 1], dtype=np.int64)))
     if idx[-1] != n - 1:
         idx = np.concatenate((idx, np.array([n - 1], dtype=np.int64)))
     if idx[0] != 0:
@@ -146,19 +177,28 @@ def hires_bin_average(y, bins):
     step = n // bins
     if step < 2:
         return np.arange(n, dtype=np.int64), y
-    cut = bins * step
-    block = y[:cut].reshape(bins, step)
-    finite = np.isfinite(block)
+    if n % bins == 0:
+        block = y.reshape(bins, step)
+        finite = np.isfinite(block)
+        counts = finite.sum(axis=1)
+        sums = np.where(finite, block, 0.0).sum(axis=1)
+        means = np.divide(sums, counts, out=np.full(bins, np.nan), where=counts > 0)
+        idx = np.arange(bins, dtype=np.int64) * step + (step // 2)
+        return idx, means
+    starts, ends = _even_bin_bounds(n, bins)
+    widths = ends - starts
+    max_w = int(np.max(widths)) if len(widths) else 0
+    cols = np.arange(max_w, dtype=np.int64)
+    idx_mat = starts[:, None] + cols[None, :]
+    valid = idx_mat < ends[:, None]
+    safe = np.minimum(idx_mat, n - 1)
+    block = y[safe]
+    finite = valid & np.isfinite(block)
     counts = finite.sum(axis=1)
     sums = np.where(finite, block, 0.0).sum(axis=1)
     means = np.divide(sums, counts, out=np.full(bins, np.nan), where=counts > 0)
-    idx = np.arange(bins, dtype=np.int64) * step + (step // 2)
-    if cut < n:
-        tail = y[cut:]
-        finite_tail = np.isfinite(tail)
-        if np.any(finite_tail):
-            idx = np.concatenate((idx, np.array([cut + int(np.flatnonzero(finite_tail)[-1])], dtype=np.int64)))
-            means = np.concatenate((means, np.array([float(np.mean(tail[finite_tail]))])))
+    idx = starts + (widths // 2)
+    idx = np.minimum(idx, np.maximum(ends - 1, starts))
     return idx, means
 
 
@@ -256,7 +296,10 @@ class WaveformView(pg.PlotWidget):
             label="TRIG {value:.2f}",
             labelOpts={"color": "#FF6D00", "position": 0.92},
         )
-        self.trig_line.sigPositionChanged.connect(self._refresh_trigger_label)
+        # The true level. The line itself is only a handle and is pinned to
+        # the visible range, so it can always be grabbed again.
+        self._trig_level = 1.0
+        self.trig_line.sigDragged.connect(self._on_trig_dragging)
         self.trig_line.sigPositionChangeFinished.connect(self._on_trig_moved)
         self.addItem(self.trig_line)
         # Startup trigger is Off / free-run, so the level line stays hidden
@@ -555,17 +598,48 @@ class WaveformView(pg.PlotWidget):
         hz = (1.0 / dt) if dt > 1e-12 else 0.0
         self.rulers_moved.emit(dv, dt, hz)
 
-    def _on_trig_moved(self):
-        self.trigger_dragged.emit(float(self.trig_line.value()))
+    def _visible_y_range(self):
+        """Screen range the trigger handle may use, inset so it stays grabbable."""
+        y0, y1 = self.getViewBox().viewRange()[1]
+        lo, hi = min(y0, y1), max(y0, y1)
+        inset = 0.03 * (hi - lo)
+        return (lo + inset, hi - inset)
 
-    def set_trigger_level(self, val):
+    def _pin_trigger_line(self):
+        """Put the handle at the trigger level, or on the nearest screen edge.
+
+        The level may be outside the view (the Level box, a loaded capture, a
+        view that re-centres on a new frame). The handle then waits at the
+        edge instead of vanishing where the mouse cannot reach it.
+        """
+        lo, hi = self._visible_y_range()
+        pos = min(max(self._trig_level, lo), hi)
         self.trig_line.blockSignals(True)
-        self.trig_line.setValue(val)
+        self.trig_line.setValue(pos)
         self.trig_line.blockSignals(False)
         self._refresh_trigger_label()
 
     def set_trigger_visible(self, visible):
         self.trig_line.setVisible(bool(visible))
+
+    def _on_trig_dragging(self, *_args):
+        # Clamp to the screen, then follow the mouse. Sign does not matter.
+        lo, hi = self._visible_y_range()
+        pos = float(self.trig_line.value())
+        clamped = min(max(pos, lo), hi)
+        if clamped != pos:
+            self.trig_line.blockSignals(True)
+            self.trig_line.setValue(clamped)
+            self.trig_line.blockSignals(False)
+        self._trig_level = clamped
+        self._refresh_trigger_label()
+
+    def _on_trig_moved(self):
+        self.trigger_dragged.emit(float(self._trig_level))
+
+    def set_trigger_level(self, val):
+        self._trig_level = float(val)
+        self._pin_trigger_line()
 
     def _configure_y_axis(self, y0, y1):
         axis = self.getAxis("left")
@@ -586,7 +660,13 @@ class WaveformView(pg.PlotWidget):
         label = getattr(getattr(self, "trig_line", None), "label", None)
         if label is None:
             return
-        text = format_voltage(float(self.trig_line.value()), getattr(self, "_y_spacing", None))
+        level = float(getattr(self, "_trig_level", self.trig_line.value()))
+        text = format_voltage(level, getattr(self, "_y_spacing", None))
+        lo, hi = self._visible_y_range()
+        if level > hi:
+            text += " (above screen)"
+        elif level < lo:
+            text += " (below screen)"
         label.setText("TRIG " + text)
 
     def _window(self, y, sample_rate, timebase_us, pan_pct):
@@ -701,8 +781,15 @@ class WaveformView(pg.PlotWidget):
             y0, y1 = -full / 2.0, full / 2.0
         view = self.getViewBox()
         view.enableAutoRange(x=False, y=False)
-        self._configure_y_axis(y0, y1)
+        dragging = bool(getattr(self.trig_line, "moving", False))
+        if not dragging:
+            self._configure_y_axis(y0, y1)
         self.setXRange(0.0, span, padding=0)
+        if dragging:
+            # A live frame must not slide the screen under the mouse while the
+            # trigger line is held; the new range applies after release.
+            self._refresh_trigger_label()
+            return
         self.setYRange(y0, y1, padding=0)
         if self.getAxis("left").display_unit == "mV":
             # setYRange must not put the SI prefix back on a millivolt grid.
@@ -712,7 +799,7 @@ class WaveformView(pg.PlotWidget):
             axis.labelUnitPrefix = ""
             axis._updateLabel()
         self._y_spacing = abs(y1 - y0) / 8.0
-        self._refresh_trigger_label()
+        self._pin_trigger_line()
 
     def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None):
         stats = {}
@@ -808,7 +895,21 @@ class WaveformView(pg.PlotWidget):
                 self.curves["MATH"].setData([], [])
 
         self._export = export
-        y_lock = [np.asarray(window, dtype=np.float64) for window in self._channel_windows.values() if len(window)]
+        y_lock = []
+        for window in self._channel_windows.values():
+            y = np.asarray(window, dtype=np.float64).reshape(-1)
+            if len(y) == 0:
+                continue
+            # Rare open-input spikes must not stretch the shared grid and
+            # squash the other channels. The body of each trace still sets
+            # the window; a real signal taller than the grid still expands.
+            if len(y) >= 32:
+                y_lock.append(np.array([
+                    float(np.percentile(y, 0.5)),
+                    float(np.percentile(y, 99.5)),
+                ], dtype=np.float64))
+            else:
+                y_lock.append(y)
         if not lock_vertical:
             overlay, has_ref = self._overlay_levels()
             if has_ref and overlay:

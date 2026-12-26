@@ -28,6 +28,29 @@ from vto_stream import VtoFrameParser
 RESTART_DEBOUNCE_S = 0.20
 
 
+NO_USB_SCOPE_STATUS = "No USB scope found. Connect the VTO2004 or switch to Simulator."
+OPEN_USB_SCOPE_STATUS = "Could not open the USB scope. Reconnect it or switch to Simulator."
+
+
+def live_usb_exit_status(err):
+    """Turn a streamer exit into a status the panel can show.
+
+    A missing scope used to surface as the raw ``No devices found.`` line.
+    Keep the wording explicit so Live USB can stay selected while Simulator
+    remains one click away.
+    """
+    text = str(err or "").strip()
+    if "No devices found" in text:
+        return NO_USB_SCOPE_STATUS
+    if "Failed to open device" in text:
+        return OPEN_USB_SCOPE_STATUS
+    if "Waiting" in text:
+        return "Armed (Waiting...)"
+    if not text:
+        return "Busy"
+    return text.splitlines()[-1][:65]
+
+
 def _parse_rate(text):
     value = str(text).strip()
     for suffix, scale in (("GHz", 1e9), ("MHz", 1e6), ("kHz", 1e3), ("Hz", 1.0)):
@@ -68,13 +91,12 @@ class ScopeWorker(QThread):
         self._user_stop = False
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
-            "enabled": [True, False, False, False],
-            "probe_factor": [10, 10, 10, 10], "triggersource": "CH1",
+            "enabled": [True, False, False, False], "triggersource": "CH1",
             "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Off",
         }
         self._env = os.environ.copy()
         repo_prefix = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "prefix"))
-        fallback_prefix = os.path.expanduser("~/micsig2004-driver-gemini/prefix")
+        fallback_prefix = os.path.expanduser("~/MicsigVATO2004-linux/prefix")
         prefix = repo_prefix if os.path.isdir(repo_prefix) else fallback_prefix
         bin_dir = os.path.join(prefix, "bin")
         lib_dir = os.path.join(prefix, "lib")
@@ -88,6 +110,9 @@ class ScopeWorker(QThread):
         bundled_cli = os.path.join(bin_dir, cli_name)
         self._sigrok_bin = bundled_cli if os.path.isfile(bundled_cli) else cli_name
         self._cli_bin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vto_stream.py")
+        firmware_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "firmware"))
+        if os.name == "nt" and os.path.isdir(firmware_dir):
+            self._env.setdefault("SIGROK_FIRMWARE_DIR", firmware_dir)
 
     def update_settings(self, s):
         with self._settings_lock:
@@ -96,7 +121,7 @@ class ScopeWorker(QThread):
     def _settings_view(self):
         with self._settings_lock:
             view = dict(self.settings)
-            for key in ("vdiv", "coupling", "enabled", "probe_factor"):
+            for key in ("vdiv", "coupling", "enabled"):
                 if key in view and isinstance(view[key], (list, tuple)):
                     view[key] = list(view[key])
             return view
@@ -111,7 +136,6 @@ class ScopeWorker(QThread):
         vdivs = settings.get("vdiv", ["1V", "5V", "5V", "5V"])
         coups = settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = settings.get("enabled", [True, False, False, False])
-        probes = settings.get("probe_factor", [10, 10, 10, 10])
         channels = self._enabled_channels(settings)
         args = ["-d", self.driver]
         if channels:
@@ -123,10 +147,21 @@ class ScopeWorker(QThread):
             device_opts.append(f"timebase={tb}")
         if mode in ("Normal", "Single"):
             level = float(settings.get("triggerlevel", 0.0))
+            # The driver now emits BNC volts (probe factor 1). The level
+            # spin is in display units, so convert with the source probe.
+            source = str(settings.get("triggersource", "CH1"))
+            probes = settings.get("probe", [1.0, 1.0, 1.0, 1.0])
+            try:
+                src_idx = int(source.replace("CH", "")) - 1
+            except ValueError:
+                src_idx = 0
+            factor = 1.0
+            if isinstance(probes, (list, tuple)) and 0 <= src_idx < len(probes):
+                factor = float(probes[src_idx]) or 1.0
             device_opts += [
-                f"triggersource={settings.get('triggersource', 'CH1')}",
+                f"triggersource={source}",
                 f"triggerslope={settings.get('triggerslope', 'r')}",
-                f"triggerlevel={level:.3f}",
+                f"triggerlevel={level / factor:.3f}",
                 f"device_mode={mode}",
             ]
         if device_opts:
@@ -137,15 +172,7 @@ class ScopeWorker(QThread):
                 continue
             vdiv = vdivs[idx] if idx < len(vdivs) else "1V"
             coup = coups[idx] if idx < len(coups) else "DC"
-            probe = probes[idx] if idx < len(probes) else 10
-            try:
-                probe = int(round(float(probe)))
-            except (TypeError, ValueError):
-                probe = 10
-            if probe <= 0:
-                probe = 1
-            args += ["--config",
-                     f"channel_group=CH{idx + 1}:vdiv={vdiv}:coupling={coup}:probe_factor={probe}"]
+            args += ["--config", f"channel_group=CH{idx + 1}:vdiv={vdiv}:coupling={coup}"]
 
         if mode == "Single":
             args += ["--frames", "1"]
@@ -284,12 +311,17 @@ class ScopeWorker(QThread):
             left -= step
 
     def _open_capture(self, args):
+        popen_kwargs = {
+            "env": self._env,
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
             self._spawn_argv(list(args)),
-            env=self._env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            **popen_kwargs,
         )
         with self._lock:
             if not self.running:
@@ -379,9 +411,7 @@ class ScopeWorker(QThread):
         rc = cap.proc.returncode
         if rc == 0 and not err:
             return
-        self.status_changed.emit(
-            "Armed (Waiting...)" if "Waiting" in err else (err.splitlines()[-1][:65] if err else "Busy")
-        )
+        self.status_changed.emit(live_usb_exit_status(err))
 
     def run(self):
         self._user_stop = False

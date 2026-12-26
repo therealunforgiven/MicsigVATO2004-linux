@@ -70,7 +70,14 @@ struct dev_context {
 	int level_warned;
 	uint32_t r55[5];
 	uint32_t r0_prog;
+	int r241_prog[VTO_CHANNELS];
 	int header_sent;
+	int first_frame_logged;
+	int relay_latched;
+	uint16_t r164_ch1;
+	int offset_state;
+	uint16_t offset_code0;
+	double offset_zero0;
 
 	uint64_t reported_rate;
 
