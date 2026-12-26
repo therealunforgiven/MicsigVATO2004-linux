@@ -497,7 +497,8 @@ Frames read straight from the scope with PyUSB (FPGA upload + replay of the app'
 - ✅ Frame layout (2,012,160 bytes): 1024-byte header (one 64-byte block ×16) | 1,126,400-byte bitmap
   = 1024×550 RGB565 FPGA-rendered traces | 2×32,768 serial-decode area | 4×204,800 waveform slots.
 - ✅ Waveform samples: **int16 little-endian**, `wave_len` per slot, slot k = k-th sampled channel
-  (2-channel mode: CH1, CH2 in slots 0, 1). Units are display pixels from the channel zero line, positive up
+  (2-channel mode: CH1, CH2 in slots 0, 1). A 4-channel header keeps CH1–CH4 in slots 0–3.
+  When the header channel count equals the enabled count and is below 4, the driver reads the packed slot. Units are display pixels from the channel zero line, positive up
   (checked against the bitmap trace: r = −0.9998). Volts = sample × (V/div ÷ pixels per division).
 - ✅ Header word 0 = R240 rolling counter (bits 16–30); word 1 flags (bitmap/wave/serial valid, trigger,
   sample, roll, slow-scale, channel count in bits 9/11); words 2–3 wave length (= R3 depth); words 6–9
@@ -541,7 +542,7 @@ Frames read straight from the scope with PyUSB (FPGA upload + replay of the app'
 
 ### Note: stock probe is fixed x10
 
-The probe that comes with the scope (Micsig P130A) is a fixed 10:1 passive probe with no x1/x10 switch (https://www.micsig.com/PassiveProbe/43.html). The probe ratio is never sent to the scope; the host applies it in software. A driver should default every channel to x10. With that, the session 5/6 calibration capture (0.22 V p-p raw at 1X) is about 2.2 V p-p, which is right for the cal output.
+The probe that comes with the scope (Micsig P130A) is a fixed 10:1 passive probe with no x1/x10 switch (https://www.micsig.com/PassiveProbe/43.html). The probe ratio is never sent to the scope; the host applies it in software. The driver defaults every channel to x1 and reports BNC volts. The Qt panel applies the selected probe, and a stock P130A capture is shown at x10. The session 5/6 calibration capture (0.22 V p-p at the BNC) is about 2.2 V p-p with that x10 panel setting.
 
 ## 17. What the driver sends
 
@@ -554,12 +555,43 @@ only the follow-ups below. They do not write the EEPROM and do not send
   idle byte is `0xC0 | gain | DC | off`. Crossing the low group (5–200 mV) and
   the high group (500 mV–10 V) sends relay-only bytes (`0x40` or `0x80` for
   every channel), waits 3 ms, then sends the idle byte. 1 V / 2 V / 5 V stay
-  inside the high group, so those steps do not pulse.
+  inside the high group, so those steps do not pulse. The init replay's only
+  relay pulse is `80 40 40 40`: CH1 high, CH2–CH4 low. The later `ecececec`
+  idle bytes do not move those relays. Acquisition start therefore pulses
+  every channel into the requested group before the first frame. Without that
+  pulse, CH3 at 5 V/div railed the header ADC to bytes 0 and 255.
 - The front-end write is the section 19 handshake: R164, R240 `0x22/0x0c`,
   the optional pulse, the idle shift, ADC `0x2A` when the nibble word changes,
   R240 `0x22/0x0a`, R240 `0x22/0x0c`. A V/div change then waits 20 ms, writes
-  the captured R241 words when this step has them, and sends R240 command
-  `0x33`. Register 12 is not written. The gain-ratio R12 word (1 V high half
+  R241 for each channel whose range changed, and sends R240 command
+  `0x33`. Register 12 is not written on that V/div path. The init replay
+  leaves every channel on the 100 mV R241 triple (`0x10`/`0x20`/`0x40`/`0x80`).
+  Acquisition start rewrites all four channels. CH1-only rewrites left CH2–CH4
+  on that 100 mV gain, and a 5 V square on CH3 then read about 10x high. A bare R164 write
+  during Run does not move CH1: the 26 Dec 2026 capture changed CH1 R164 by
+  about 5,000 codes and the header ADC stayed at byte 255. The init replay
+  never writes R164 alone. Each R164 write is followed by R240 `0x22/0x0c`,
+  the shift bytes, R240 `0x22/0x0a`, R240 `0x22/0x0c`, then about 20 ms later
+  R12 and R22, and the group ends with R240 `0x55`. R165 is not written.
+  CH2's R164 lane stays at the init value `0x8187`, and an open CH2 uses the
+  full header range (bytes 0 and 255). The `fb6119a` latch moved CH1 across
+  that same byte range, and the waveform counts ran from -541 to +36. CH2's
+  counts ran from -270 to +309. Both spans are about 577 counts, 2.26 counts
+  per ADC byte. `frame.c` reads each slot as a plain int16 and does not
+  subtract a channel offset. R12 bits 15:8 are an unsigned position.
+  `a4fba34` changed that CH1 byte from `0x91` to `0x13` and byte 0 moved
+  from count -541 to count -827, about 2.27 counts per position code.
+  Increasing the byte raises the counts. `0x91` as signed `-111` does not
+  describe the field, because `0x13` is `+19` and the trace still moved
+  down. Position `0xff` raises the old center from -252.5 to about -3, so
+  ADC byte 128 lands near count 0. The driver writes that byte and moves
+  R164 with the measured slopes: 9 codes per ADC code at 1 V, 18 at 2 V,
+  52 at 5 V, and 105 at 10 V. The `9f76971` 2 V step of 32 codes per ADC
+  code moved 0 V from byte 238 to byte 45, so the slope is 18. Slope 30
+  railed 1 V at byte 0. A second frame corrects a residual only while the
+  lower level is still within 30 counts of 0. After a bad step, count 0
+  is the high level and that estimate is not 0 V.
+  The gain half of R12 is left at the captured value. The gain-ratio R12 word (1 V high half
   `0x0917` times EEPROM gain / 2.26835, low half `0x91CC`) railed a 500 mV/div
   trace to about −102 V and a 10 V/div trace to about −371 V. The init replay
   still contains its own 1 V / 2 V / 5 V R12 words; a later V/div change leaves
@@ -676,9 +708,12 @@ update keeps that init lane so CH2 is not pulled off the 5 V code.
 | 7 | 1 V | `0x7cbd` | `0xE0` | 1 | `0x502f522f` | `0x12`, `0x0004`, `0x00001878` |
 | 8 | 2 V | `0x79b2` | `0xE4` | 1 (unchanged) | `0x50475247` | `0x12`, `0x0002`, `0x000019fc` |
 
-R241's first word is `0x10` on the low group and `0x12` from 500 mV up. The
-driver writes these eight triples. 5 mV, 5 V and 10 V were not in the capture,
-so their R241 words stay as the init replay left them. R55 word 0 moves by tens
+R241's first word is `0x10` on the low group and `0x12` from 500 mV up for CH1.
+CH2, CH3 and CH4 use `0x20`/`0x22`, `0x40`/`0x42` and `0x80`/`0x82`. The
+driver writes these eight triples on every channel. 5 mV reuses the 10 mV
+triple, and 5 V and 10 V reuse the 2 V triple, because those steps were not
+in the capture. Leaving the init 100 mV triple on CH2–CH4 made those channels
+read about 10x high. R55 word 0 moves by tens
 of counts, not with the attenuator ratio; it is this session's trigger level,
 and the driver does not paste it in over `triggerlevel`.
 
@@ -770,11 +805,11 @@ The driver always uses `0x0200`, which is the gap in both words above.
 (`sample × V/div × probe ÷ 55`). `vto_r55_level_code()` converts that to
 pixels with `volts / (V/div × probe) × 55`, then to a code with
 `23371 + pixels × (128/3)`. Zero pixels is `0x5b4b`. One division is
-2346.667 codes. `ch_defaults()` sets probe = 10, so
-`sigrok-cli -c triggerlevel=1.5` at 1 V/div is 1.5 V at the probe tip:
-0.15 V at the BNC, 0.15 divisions, code `0x5cab`. A 1.5 V BNC threshold is
-`triggerlevel=15` with the 10× probe, or probe factor 1 and
-`triggerlevel=1.5` (code `0x690b`, 1.5 divisions).
+2346.667 codes. `ch_defaults()` sets probe = 1, so samples and `triggerlevel` are BNC volts.
+`sigrok-cli -c triggerlevel=1.5` at 1 V/div is 1.5 V at the BNC
+(code `0x690b`, 1.5 divisions). A 1.5 V tip threshold with a 10× probe is
+`triggerlevel=15`, or `probe_factor=10` and `triggerlevel=1.5`
+(code `0x5cab`, 0.15 divisions).
 
 The captured upper threshold `0x4002` is the official app's level for the
 11 Dec session at 1 V/div. Under this formula it sits 2.977 divisions below

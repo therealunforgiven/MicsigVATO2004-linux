@@ -119,7 +119,12 @@ static void ch_defaults(struct vto_ch *ch, int which)
 	ch->vdiv_idx = (which == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
 	ch->coupling = VTO_COUP_DC;
 	ch->enabled = 1;
-	ch->probe = 10;
+	/*
+	 * The Qt suite treats driver samples as BNC volts and applies the
+	 * panel probe itself. A default of 10 made a 1:1 lead read 10x high
+	 * whenever the UI left probe_factor unset.
+	 */
+	ch->probe = 1;
 }
 
 SR_PRIV void vto_state_init(struct dev_context *devc)
@@ -158,6 +163,11 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 	devc->mode_prog = VTO_MODE_AUTO;
 	devc->r55[3] = VTO_INIT_R55_CH4;
 	devc->r0_prog = VTO_R0_BASE;
+	/* Init replay leaves every channel on the 100 mV R241 triple. */
+	for (ch = 0; ch < VTO_CHANNELS; ch++)
+		devc->r241_prog[ch] = -1;
+	devc->r164_ch1 = 0x7b34;
+	devc->offset_state = 0;
 	devc->reported_rate = vto_delivered_hz(VTO_ACQ_HZ,
 			VTO_DEPTH_CONFIRMED, VTO_DEPTH_CONFIRMED / 5u);
 	vto_battery_clear(&devc->battery);
@@ -761,6 +771,9 @@ SR_PRIV int vto_dev_open(struct sr_dev_inst *sdi)
 init_regs:
 	if (replay_init(sdi) != SR_OK)
 		goto err;
+	/* Init pulses CH1 high and CH2-CH4 low. The next acquisition must
+	 * pulse every channel into the requested V/div relay group. */
+	devc->relay_latched = 0;
 	/*
 	 * The blob's last R240 is 0x55, not Stop, and its last Run is
 	 * still in effect. Stop and drain before anything reads EP6.
@@ -820,10 +833,17 @@ static int prog_frontend(const struct sr_dev_inst *sdi)
 				"Leaving the offset DAC. R12 is not rewritten.");
 	}
 	n = vto_frontend_steps(from_idx, to_idx, shift_from, shift_to,
-			dac, have, devc->r240_next, steps, 16);
+			dac, have, devc->r240_next, !devc->relay_latched, steps, 16);
 	if (!n)
 		return SR_OK;
-	if (to_idx[0] != from_idx[0])
+	if (!devc->relay_latched)
+		sr_info("Front-end relay latch: pulse %02x %02x %02x %02x, "
+			"R240 0x220c / shift / ADC / 0x220a / 0x220c.",
+			vto_relay_pulse_byte(to_idx[0]),
+			vto_relay_pulse_byte(to_idx[1]),
+			vto_relay_pulse_byte(to_idx[2]),
+			vto_relay_pulse_byte(to_idx[3]));
+	else if (to_idx[0] != from_idx[0])
 		sr_info("CH1 V/div front end: R164 hi=0x%04x, "
 			"R240 0x220c / shift / ADC / 0x220a / 0x220c. "
 			"R12 is left at the init value.",
@@ -846,6 +866,66 @@ static int prog_frontend(const struct sr_dev_inst *sdi)
 			return SR_ERR;
 		if (send_fpga(sdi, s->reg, s->w, s->nwords) != SR_OK)
 			return SR_ERR_IO;
+		if (s->reg == 164)
+			devc->r164_ch1 = (uint16_t)(s->w[1] >> 16);
+		if (s->reg == 240)
+			devc->r240_next = ((s->w[0] >> 16) & 0x7fffu) + 1u;
+	}
+	devc->relay_latched = 1;
+	return SR_OK;
+}
+
+/*
+ * CH1 offset DAC commit from the init replay. R164 is written, then the
+ * R240 0x22 bracket and the current shift bytes, then the centered CH1
+ * R12 word, R22, and R240 0x55. A bare R164
+ * write during Run left CH1's header ADC unchanged on 26 Dec 2026.
+ * CH2 stays on the init lane 0x8187. R165 is not written: the init
+ * replay never writes it, and R164 already carries CH1 and CH2.
+ */
+static int commit_ch1_r164(const struct sr_dev_inst *sdi, uint16_t code)
+{
+	struct dev_context *devc = sdi->priv;
+	struct vto_io_step steps[12];
+	uint8_t shift[VTO_CHANNELS];
+	uint32_t r12[4];
+	uint32_t r12_ch1;
+	unsigned n, i;
+	int ch;
+
+	for (ch = 0; ch < VTO_CHANNELS; ch++)
+		shift[ch] = vto_shift_byte(devc->want[ch].vdiv_idx,
+				devc->want[ch].coupling, devc->want[ch].enabled);
+	n = vto_r164_latch_steps(code, shift, devc->r240_next, steps, 12);
+	if (!n)
+		return SR_ERR_ARG;
+	for (i = 0; i < n; i++) {
+		const struct vto_io_step *s = &steps[i];
+
+		if (s->kind == VTO_STEP_WAIT) {
+			g_usleep(s->aux);
+			r12_ch1 = vto_ch1_r12_centered(devc->want[0].vdiv_idx);
+			r12[0] = r12_ch1;
+			r12[1] = 0x09140940u;
+			r12[2] = 0x090c184du;
+			r12[3] = 0x091c486cu;
+			if (send_fpga(sdi, 12, r12, 4) != SR_OK)
+				return SR_ERR_IO;
+			sr_info("CH1 R12 centered at 0x%08x so ADC bytes 0..255 map near counts -288..+288.",
+				r12_ch1);
+			continue;
+		}
+		if (s->kind == VTO_STEP_BYTES) {
+			if (send_bytes_cmd(sdi, s->aux, s->raw, s->nwords) != SR_OK)
+				return SR_ERR_IO;
+			continue;
+		}
+		if (s->kind != VTO_STEP_FPGA)
+			return SR_ERR;
+		if (send_fpga(sdi, s->reg, s->w, s->nwords) != SR_OK)
+			return SR_ERR_IO;
+		if (s->reg == 164)
+			devc->r164_ch1 = (uint16_t)(s->w[1] >> 16);
 		if (s->reg == 240)
 			devc->r240_next = ((s->w[0] >> 16) & 0x7fffu) + 1u;
 	}
@@ -972,8 +1052,8 @@ static int prog_level(const struct sr_dev_inst *sdi)
 		vdiv = vdiv_volts(devc->want[src].vdiv_idx);
 		probe = (double)devc->want[src].probe;
 		/*
-		 * level_want is probe-tip volts. probe defaults to 10, so
-		 * 1.5 at 1 V/div is 0.15 V at the BNC. The packed word keeps
+		 * level_want is probe-tip volts. probe defaults to 1, so
+		 * 1.5 at 1 V/div is 1.5 V at the BNC. The packed word keeps
 		 * a 0x200-count hysteresis pair; the other channels stay
 		 * at the idle pair.
 		 */
@@ -998,6 +1078,31 @@ static int prog_level(const struct sr_dev_inst *sdi)
 	return SR_OK;
 }
 
+static int prog_r241(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	uint32_t words[3];
+	int ch, idx;
+
+	devc = sdi->priv;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		idx = devc->want[ch].vdiv_idx;
+		if (devc->r241_prog[ch] == idx)
+			continue;
+		if (!vto_r241_words(ch, idx, words)) {
+			sr_warn("No R241 words for CH%d V/div index %d. "
+				"Leaving the replay coefficients.", ch + 1, idx);
+			continue;
+		}
+		if (send_fpga(sdi, 241, words, 3) != SR_OK)
+			return SR_ERR_IO;
+		devc->r241_prog[ch] = idx;
+		sr_info("R241 for CH%d V/div index %d: 0x%08x 0x%08x 0x%08x.",
+			ch + 1, idx, words[0], words[1], words[2]);
+	}
+	return SR_OK;
+}
+
 static int apply_settings(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
@@ -1018,6 +1123,9 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 	ret = prog_frontend(sdi);
 	if (ret != SR_OK)
 		return ret;
+	ret = prog_r241(sdi);
+	if (ret != SR_OK)
+		return ret;
 	ret = prog_r0(sdi);
 	if (ret != SR_OK)
 		return ret;
@@ -1029,6 +1137,8 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 		return ret;
 	if (live_dirty)
 		devc->settle_drop = vto_settle_drop_count(1, 1);
+	if (devc->want[0].vdiv_idx != devc->prog[0].vdiv_idx)
+		devc->offset_state = 0;
 
 	devc->depth_prog = devc->depth_want;
 	devc->src_prog = devc->src_want;
@@ -1104,6 +1214,61 @@ static void send_analog(const struct sr_dev_inst *sdi, struct sr_channel *ch,
 	g_slist_free(channels);
 }
 
+static void log_first_frame(const struct sr_dev_inst *sdi,
+		const struct vto_frame_info *info, uint32_t n)
+{
+	struct dev_context *devc = sdi->priv;
+	int enabled[VTO_CHANNELS];
+	int ch, slot;
+	uint32_t i;
+	uint8_t shift[VTO_CHANNELS];
+	uint16_t adc;
+	int vdiv_idx[VTO_CHANNELS];
+
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		enabled[ch] = devc->want[ch].enabled;
+		vdiv_idx[ch] = devc->want[ch].vdiv_idx;
+		shift[ch] = vto_shift_byte(devc->want[ch].vdiv_idx,
+				devc->want[ch].coupling, devc->want[ch].enabled);
+	}
+	adc = vto_adc_2a(vdiv_idx);
+	sr_info("First frame n_ch %d wave_len %u shift %02x%02x%02x%02x ADC 0x2A 0x%04x.",
+		info->n_ch, n, shift[0], shift[1], shift[2], shift[3], adc);
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		int16_t raw_min = 32767;
+		int16_t raw_max = -32768;
+		uint32_t r241[3];
+		double vdiv;
+
+		if (!devc->want[ch].enabled)
+			continue;
+		slot = vto_wave_slot(enabled, info->n_ch, ch);
+		if (slot < 0)
+			continue;
+		for (i = 0; i < n; i++) {
+			int16_t s;
+
+			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+					slot, i, info->wave_len, &s) != 0)
+				break;
+			if (s < raw_min)
+				raw_min = s;
+			if (s > raw_max)
+				raw_max = s;
+		}
+		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
+		if (!vto_r241_words(ch, devc->want[ch].vdiv_idx, r241))
+			r241[0] = r241[1] = r241[2] = 0;
+		sr_info("CH%d slot %d vdiv %.4g V probe %lu raw counts min %d max %d, "
+			"header ADC min %d max %d (bytes %u/%u), R241 0x%08x 0x%08x 0x%08x.",
+			ch + 1, slot, vdiv, (unsigned long)devc->want[ch].probe,
+			raw_min, raw_max,
+			info->adc_min[ch], info->adc_max[ch],
+			info->adc_min_byte[ch], info->adc_max_byte[ch],
+			r241[0], r241[1], r241[2]);
+	}
+}
+
 static int handle_frame(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
@@ -1162,28 +1327,125 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
-	std_session_send_df_frame_begin(sdi);
-	slot = 0;
-	for (ch = 0; ch < VTO_CHANNELS; ch++) {
-		double vdiv;
+	if (!devc->first_frame_logged) {
+		log_first_frame(sdi, &info, n);
+		devc->first_frame_logged = 1;
+	}
 
-		if (!devc->want[ch].enabled)
-			continue;
-		if (ch >= info.n_ch)
-			break;
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx) *
-			vto_vdiv_scale(devc->want[ch].vdiv_idx);
+	if (devc->want[0].enabled && devc->offset_state < 4) {
+		int16_t raw_min = 32767;
+		int16_t raw_max = -32768;
+		double zero = 0.0;
+		uint16_t next = devc->r164_ch1;
+		uint16_t before = devc->r164_ch1;
+
+		if (devc->offset_state == 1 || devc->offset_state == 3) {
+			devc->offset_state++;
+			return SR_OK;
+		}
 		for (i = 0; i < n; i++) {
 			int16_t s;
 
 			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
-					ch, i, info.wave_len, &s) != 0) {
-				sr_err("Sample %u of slot %d is outside the frame.",
-					i, ch);
-				return SR_ERR_DATA;
+					0, i, info.wave_len, &s) != 0)
+				break;
+			if (s < raw_min)
+				raw_min = s;
+			if (s > raw_max)
+				raw_max = s;
+		}
+		if (!vto_adc_zero_estimate(info.adc_min[0], info.adc_max[0],
+				raw_min, raw_max, &zero)) {
+			sr_warn("CH1 offset check skipped: raw %d..%d, header ADC %d..%d (bytes %u/%u).",
+				raw_min, raw_max, info.adc_min[0], info.adc_max[0],
+				info.adc_min_byte[0], info.adc_max_byte[0]);
+			if (commit_ch1_r164(sdi, devc->r164_ch1) != SR_OK)
+				return SR_ERR_IO;
+		} else {
+			sr_info("CH1 0 V is at header ADC %.1f (bytes min %u max %u). Target is 0.",
+				zero, info.adc_min_byte[0], info.adc_max_byte[0]);
+			/*
+			 * Count 0 is 0 V only while the lower level still sits
+			 * near count 0. The 9f76971 2 V step left 0 V at count
+			 * -133, so count 0 was the 5 V high and this estimate
+			 * reported a near-zero header. Skip that residual.
+			 */
+			if (devc->offset_state == 2 &&
+					(zero <= -8.0 || zero >= 8.0) &&
+					devc->r164_ch1 != devc->offset_code0 &&
+					raw_min > -30 && raw_min < 30 &&
+					info.adc_min_byte[0] != 0 &&
+					info.adc_max_byte[0] != 255) {
+				double moved = zero - devc->offset_zero0;
+				int dac = (int)devc->r164_ch1 - (int)devc->offset_code0;
+
+				if (moved < -1.0 || moved > 1.0) {
+					double per = (double)dac / moved;
+					long step;
+
+					if (per < 0.0)
+						per = -per;
+					step = (long)devc->r164_ch1 +
+						(long)(zero * per + (zero >= 0.0 ? 0.5 : -0.5));
+					if (step < 0x4000)
+						step = 0x4000;
+					if (step > 0xc000)
+						step = 0xc000;
+					next = (uint16_t)step;
+					sr_info("CH1 R164 residual slope %.1f codes per ADC.",
+						per);
+				}
+			} else if (zero <= -8.0 || zero >= 8.0) {
+				next = vto_r164_for_midscale(devc->r164_ch1, zero,
+						devc->want[0].vdiv_idx);
 			}
-			devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
-					(double)devc->want[ch].probe);
+			if (devc->offset_state == 0) {
+				devc->offset_code0 = devc->r164_ch1;
+				devc->offset_zero0 = zero;
+			}
+			if (commit_ch1_r164(sdi, next) != SR_OK)
+				return SR_ERR_IO;
+			sr_info("CH1 R164 committed at 0x%04x so 0 V sits near header ADC 0.",
+				next);
+		}
+		if (devc->offset_state == 0)
+			devc->offset_state = 1;
+		else if (next != before)
+			devc->offset_state = 3;
+		else
+			devc->offset_state = 4;
+		return SR_OK;
+	}
+
+	std_session_send_df_frame_begin(sdi);
+	slot = 0;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		double vdiv;
+		int enabled[VTO_CHANNELS];
+		int wave_slot;
+		int ech;
+
+		if (!devc->want[ch].enabled)
+			continue;
+		for (ech = 0; ech < VTO_CHANNELS; ech++)
+			enabled[ech] = devc->want[ech].enabled;
+		wave_slot = vto_wave_slot(enabled, info.n_ch, ch);
+		if (wave_slot < 0)
+			continue;
+		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
+		{
+			for (i = 0; i < n; i++) {
+				int16_t s;
+
+				if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+						wave_slot, i, info.wave_len, &s) != 0) {
+					sr_err("Sample %u of slot %d is outside the frame.",
+						i, wave_slot);
+					return SR_ERR_DATA;
+				}
+				devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
+						(double)devc->want[ch].probe);
+			}
 		}
 		send_analog(sdi, devc->ch[ch], devc->samples, n,
 				devc->want[ch].coupling);
@@ -1501,6 +1763,8 @@ static int frontend_dirty(const struct dev_context *devc)
 			return 1;
 		if (devc->want[ch].coupling != devc->prog[ch].coupling)
 			return 1;
+		if (devc->want[ch].enabled != devc->prog[ch].enabled)
+			return 1;
 	}
 	return 0;
 }
@@ -1682,6 +1946,9 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	 */
 	if (stop_and_resync(sdi) != SR_OK)
 		return SR_ERR_IO;
+	/* Each Run follows Stop. Pulse the relays again so CH2-CH4 cannot
+	 * stay in the init low group while the requested range is 5 V or 10 V. */
+	devc->relay_latched = 0;
 	ret = apply_settings(sdi);
 	if (ret != SR_OK)
 		return ret;
@@ -1697,7 +1964,9 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->frames_got = 0;
 	devc->meta_sent = 0;
 	devc->header_sent = 0;
+	devc->first_frame_logged = 0;
 	devc->stop_requested = 0;
+	devc->offset_state = 0;
 	devc->acq_state = VTO_ACQ_RUNNING;
 	vto_battery_clear(&devc->battery);
 	devc->acq_started_us = g_get_monotonic_time();

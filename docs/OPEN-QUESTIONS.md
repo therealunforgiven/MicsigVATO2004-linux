@@ -41,8 +41,8 @@ and a live test on the same unit (CH1, about 3 Vpp square, 1 V/div).
    3 with `0x80e580e5`. Leaving the high half at 0 opened a band down to
    `0x0000`, which is why Normal at 1.5 V never re-armed.
 
-`triggerlevel` is probe-tip volts. The channel probe defaults to 10, so
-`triggerlevel=1.5` at 1 V/div is 0.15 divisions (0.15 V at the BNC). Zero
+`triggerlevel` is probe-tip volts. The channel probe defaults to 1, so
+`triggerlevel=1.5` at 1 V/div is 1.5 divisions (1.5 V at the BNC). Zero
 pixels is still code `0x5b4b`. The captured upper threshold `0x4002` is
 that session's level at 1 V/div and is the idle R55 word, not a new zero.
 The scale write-up is [protocol.md](protocol.md) section 20. A
@@ -73,8 +73,9 @@ volts-versus-code sweep is the part that is still open.
    mirror). CH1's centre-screen R164 code is `round(zero + coef * 250)`.
    The same 1 V / 2 V cells at position 165 are the capture's `0x7cbd` /
    `0x79b2`. R12 is not rewritten on a V/div change. R241 is written for
-   the eight captured steps. CH2–CH4 offset lanes stay at the init-replay
-   value. 5 mV, 5 V and 10 V still need a live R241 check, and 10 V needs
+   every channel: the eight captured steps, with 5 mV reusing 10 mV and
+   5 V / 10 V reusing 2 V. CH2–CH4 offset lanes stay at the init-replay
+   value. 5 V and 10 V still need a live R241 check, and 10 V needs
    a frame check now that nibble 1 is bracketed.
 
 4. **AC coupling versus ground.** `0x20` in the shift byte is set for DC
@@ -115,8 +116,13 @@ volts-versus-code sweep is the part that is still open.
 9. **Per-unit calibration.** A valid factory or user EEPROM block replaces
     the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
     The Dec 2026 app does not write R12 when V/div changes, and scaling R12
-    from the EEPROM gain railed 500 mV and 10 V, so the driver leaves R12 at
-    the init replay. The gain floats are still parsed. R241 words are known
+    from the EEPROM gain railed 500 mV and 10 V, so the V/div path does not
+    rescale R12. The init replay leaves CH1 R12 bits 15:8 at `0x91`, and the
+    `fb6119a` capture mapped CH1 ADC bytes 0..255 to waveform counts -541..+36.
+    The `a4fba34` capture showed that increasing that byte raises the
+    waveform counts. The driver rewrites it to `0xff` so ADC byte 128 lands
+    near count 0. A bare R164 write does not move CH1.
+    The gain floats are still parsed. R241 words are known
     for 10 mV through 2 V only. CH2–CH4 offset DACs are parsed and not rewritten.
 
 10. **Header words 14 and 18–31**, register 244's coefficient sets, and the

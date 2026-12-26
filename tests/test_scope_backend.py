@@ -22,7 +22,14 @@ from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from main import OscilloscopeWindow  # noqa: E402
-from scope_backend import RESTART_DEBOUNCE_S, ScopeWorker, _parse_rate  # noqa: E402
+from scope_backend import (  # noqa: E402
+    NO_USB_SCOPE_STATUS,
+    OPEN_USB_SCOPE_STATUS,
+    RESTART_DEBOUNCE_S,
+    ScopeWorker,
+    _parse_rate,
+    live_usb_exit_status,
+)
 from vto_stream import VtoFrameParser, encode_vto_frame, split_config  # noqa: E402
 
 
@@ -41,6 +48,13 @@ def _configs(cmd):
 
 
 class RateAndSessionTests(unittest.TestCase):
+    def test_missing_usb_scope_status_is_explicit(self):
+        self.assertEqual(live_usb_exit_status("No devices found."), NO_USB_SCOPE_STATUS)
+        self.assertIn("Simulator", NO_USB_SCOPE_STATUS)
+        self.assertEqual(live_usb_exit_status("Failed to open device."), OPEN_USB_SCOPE_STATUS)
+        self.assertEqual(live_usb_exit_status("Waiting for trigger"), "Armed (Waiting...)")
+        self.assertEqual(live_usb_exit_status(""), "Busy")
+
     def test_samplerate_units(self):
         self.assertEqual(_parse_rate("50 MHz"), 50_000_000.0)
         self.assertEqual(_parse_rate("50MHz"), 50_000_000.0)
@@ -153,6 +167,17 @@ class BuildCommandTests(unittest.TestCase):
         self.assertIn("device_mode=Single", device)
         self.assertIn("triggerlevel=0.200", device)
 
+    def test_trigger_level_is_sent_as_bnc_volts(self):
+        worker = self._worker(
+            device_mode="Normal",
+            triggersource="CH1",
+            triggerlevel=15.0,
+            probe=[10.0, 1.0, 1.0, 1.0],
+            timebase="1ms",
+        )
+        device = _configs(worker._build_cmd())[0]
+        self.assertIn("triggerlevel=1.500", device)
+
         worker.update_settings({"device_mode": "Off"})
         free = worker._build_cmd()
         configs = _configs(free)
@@ -225,6 +250,27 @@ class StopCaptureTests(unittest.TestCase):
         self.assertGreaterEqual(len(stamps), 2)
         self.assertLessEqual(len(stamps), 5)
         self.assertGreaterEqual(stamps[1] - stamps[0], 0.25)
+
+    def test_missing_device_reports_clear_live_usb_status(self):
+        script = self._script(
+            """
+            import sys
+            sys.stderr.write("No devices found.\\n")
+            sys.exit(1)
+            """
+        )
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        statuses = []
+        _connect(worker.status_changed, statuses.append)
+        worker.running = True
+        worker.start()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and NO_USB_SCOPE_STATUS not in statuses:
+            time.sleep(0.02)
+        worker.stop()
+        self.assertTrue(worker.wait(2000))
+        self.assertIn(NO_USB_SCOPE_STATUS, statuses)
 
     def test_source_switch_does_not_wait_out_sigrok(self):
         log = tempfile.NamedTemporaryFile(prefix="sigrok-sleep-", delete=False)

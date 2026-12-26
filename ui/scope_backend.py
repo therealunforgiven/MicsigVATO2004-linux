@@ -28,6 +28,29 @@ from vto_stream import VtoFrameParser
 RESTART_DEBOUNCE_S = 0.20
 
 
+NO_USB_SCOPE_STATUS = "No USB scope found. Connect the VTO2004 or switch to Simulator."
+OPEN_USB_SCOPE_STATUS = "Could not open the USB scope. Reconnect it or switch to Simulator."
+
+
+def live_usb_exit_status(err):
+    """Turn a streamer exit into a status the panel can show.
+
+    A missing scope used to surface as the raw ``No devices found.`` line.
+    Keep the wording explicit so Live USB can stay selected while Simulator
+    remains one click away.
+    """
+    text = str(err or "").strip()
+    if "No devices found" in text:
+        return NO_USB_SCOPE_STATUS
+    if "Failed to open device" in text:
+        return OPEN_USB_SCOPE_STATUS
+    if "Waiting" in text:
+        return "Armed (Waiting...)"
+    if not text:
+        return "Busy"
+    return text.splitlines()[-1][:65]
+
+
 def _parse_rate(text):
     value = str(text).strip()
     for suffix, scale in (("GHz", 1e9), ("MHz", 1e6), ("kHz", 1e3), ("Hz", 1.0)):
@@ -124,10 +147,21 @@ class ScopeWorker(QThread):
             device_opts.append(f"timebase={tb}")
         if mode in ("Normal", "Single"):
             level = float(settings.get("triggerlevel", 0.0))
+            # The driver now emits BNC volts (probe factor 1). The level
+            # spin is in display units, so convert with the source probe.
+            source = str(settings.get("triggersource", "CH1"))
+            probes = settings.get("probe", [1.0, 1.0, 1.0, 1.0])
+            try:
+                src_idx = int(source.replace("CH", "")) - 1
+            except ValueError:
+                src_idx = 0
+            factor = 1.0
+            if isinstance(probes, (list, tuple)) and 0 <= src_idx < len(probes):
+                factor = float(probes[src_idx]) or 1.0
             device_opts += [
-                f"triggersource={settings.get('triggersource', 'CH1')}",
+                f"triggersource={source}",
                 f"triggerslope={settings.get('triggerslope', 'r')}",
-                f"triggerlevel={level:.3f}",
+                f"triggerlevel={level / factor:.3f}",
                 f"device_mode={mode}",
             ]
         if device_opts:
@@ -377,9 +411,7 @@ class ScopeWorker(QThread):
         rc = cap.proc.returncode
         if rc == 0 and not err:
             return
-        self.status_changed.emit(
-            "Armed (Waiting...)" if "Waiting" in err else (err.splitlines()[-1][:65] if err else "Busy")
-        )
+        self.status_changed.emit(live_usb_exit_status(err))
 
     def run(self):
         self._user_stop = False

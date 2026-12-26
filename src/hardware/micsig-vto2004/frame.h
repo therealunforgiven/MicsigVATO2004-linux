@@ -115,6 +115,11 @@ struct vto_frame_info {
 	int n_ch;
 	uint32_t wave_len;
 	uint16_t frame_counter;
+	/* Header words 6..9: low byte min-128, high byte max-128. */
+	int adc_min[VTO_CHANNELS];
+	int adc_max[VTO_CHANNELS];
+	uint8_t adc_min_byte[VTO_CHANNELS];
+	uint8_t adc_max_byte[VTO_CHANNELS];
 };
 
 SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
@@ -153,8 +158,15 @@ struct vto_cal {
 SR_PRIV unsigned vto_vdiv_count(void);
 SR_PRIV const struct vto_vdiv_info *vto_vdiv_get(unsigned idx);
 SR_PRIV double vto_vdiv_volts(int vdiv_idx);
-/* Per-range vertical gain trim for ranges without captured R241 words (5 V, 10 V). */
+/* Always 1. The 5 V and 10 V software trims shrank an unclipped 10 V/div reading. */
 SR_PRIV double vto_vdiv_scale(int vdiv_idx);
+/*
+ * Header ADC bytes are stored as code+128 and decoded by subtracting 128.
+ * A logged max of 127 is raw byte 255, the top of that 8-bit field.
+ * Estimate the decoded ADC code that corresponds to waveform count 0.
+ */
+SR_PRIV int vto_adc_zero_estimate(int adc_min, int adc_max, int raw_min,
+		int raw_max, double *zero);
 /* Match num/den even when the fraction is reduced (1/5 == 200 mV). */
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den);
 /* 0 = low relay group (5–200 mV), 1 = high (500 mV–10 V). */
@@ -175,6 +187,21 @@ SR_PRIV uint16_t vto_ch1_offset_hi(int vdiv_idx);
 /* Historical init-replay R12 words. The live V/div path does not send them. */
 SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx);
 /*
+ * CH1 R12 with the vertical-position byte set so the 0..255 ADC window
+ * is centered on waveform count 0. The init replay leaves that byte at
+ * 0x91, which places the window at about -541..+36. Bits 15:8 are an
+ * unsigned position: increasing the byte raises the waveform counts.
+ * 0xff puts ADC byte 128 near count 0. The gain half and the low byte
+ * stay at the captured word. Ranges with no captured word use the 1 V
+ * word the replay leaves behind.
+ */
+SR_PRIV uint32_t vto_ch1_r12_centered(int vdiv_idx);
+/* DAC codes that move CH1 by one header-ADC code on this V/div. */
+SR_PRIV int vto_r164_per_adc(int vdiv_idx);
+/* Move a centre R164 code so the measured header zero lands near 0 (byte 128). */
+SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header,
+		int vdiv_idx);
+/*
  * Live R12 word. Always 0. The official app does not rewrite R12 on a
  * V/div change; scaling the 1 V high half by EEPROM gain / 2.26835 railed
  * 500 mV/div and 10 V/div. gain and have_gain are ignored.
@@ -190,6 +217,14 @@ SR_PRIV int vto_r164_in_range(uint16_t code);
 SR_PRIV void vto_r164_pack(uint16_t ch1, uint32_t out[2]);
 /* Captured CH1 R241 words. Returns 0 for ranges the capture did not step. */
 SR_PRIV int vto_r241_ch1(int vdiv_idx, uint32_t w[3]);
+/*
+ * R241 words for one channel. Word 0 selects the channel (CH1 0x10,
+ * CH2 0x20, CH3 0x40, CH4 0x80) and sets bit 0x02 on the high relay
+ * group. Uncaptured 5 mV / 5 V / 10 V steps reuse the nearest captured
+ * coefficients in that group. The init replay leaves every channel on
+ * the 100 mV triple.
+ */
+SR_PRIV int vto_r241_words(int ch, int vdiv_idx, uint32_t w[3]);
 
 enum {
 	VTO_STEP_FPGA = 1,
@@ -208,17 +243,30 @@ struct vto_io_step {
 };
 
 /*
+ * Init-replay commit that follows every R164 write: R164, R240 0x22/0x0c,
+ * the current shift bytes, R240 0x22/0x0a, R240 0x22/0x0c, 20 ms, R22,
+ * and R240 0x55. The caller writes the captured CH1 R12 word between the
+ * wait and R22. A bare R164 write does not move CH1.
+ * Returns 0 when the code is out of range or cap is too small.
+ */
+SR_PRIV unsigned vto_r164_latch_steps(uint16_t ch1_dac, const uint8_t shift[4],
+		unsigned r240_counter, struct vto_io_step *steps, unsigned cap);
+
+/*
  * Official-app CH1 V/div sequence. R164 (when have_ch1_dac), then
  * R240 0x22/0x0c, optional relay-only pulse and 3 ms, the idle shift
  * bytes, ADC 0x2A when its word changes, R240 0x22/0x0a, R240 0x22/0x0c.
- * A V/div change then waits 20 ms, writes R241 when this step was captured,
- * and refreshes with R240 0x33. Register 12 is never included.
+ * A V/div change then waits 20 ms, writes R241 for each channel whose
+ * range changed, and refreshes with R240 0x33. Register 12 is never included.
+ * force_relay pulses every channel into the requested group even when the
+ * software V/div already matches. The init replay pulses CH1 high (0x80)
+ * and CH2-CH4 low (0x40), so a later 5 V idle byte does not move those relays.
  * Returns 0 when nothing changed or cap is too small.
  */
 SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 		const uint8_t shift_from[4], const uint8_t shift_to[4],
 		uint16_t ch1_dac, int have_ch1_dac, unsigned r240_counter,
-		struct vto_io_step *steps, unsigned cap);
+		int force_relay, struct vto_io_step *steps, unsigned cap);
 
 /*
  * One FPGA write in the depth-commit sequence. Register 1 is never
@@ -242,6 +290,12 @@ SR_PRIV unsigned vto_depth_commit_steps(uint32_t depth, uint32_t r7,
  * Read one waveform sample. Returns 0 and writes *out, or -1 if the index
  * is outside wave_len / the slot, or the byte would fall outside len.
  */
+/*
+ * Waveform slot for one enabled channel. A 4-channel header keeps the
+ * channel index. When n_ch equals the enabled count and is below 4, slots
+ * are packed in channel order. Returns -1 if the channel is off or has no slot.
+ */
+SR_PRIV int vto_wave_slot(const int enabled[VTO_CHANNELS], int n_ch, int ch);
 SR_PRIV int vto_frame_read_sample(const uint8_t *buf, size_t len, int slot,
 		uint32_t index, uint32_t wave_len, int16_t *out);
 
@@ -322,7 +376,7 @@ SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,
 /*
  * Probe-tip volts to the R55 upper-threshold code. Same unit as
  * vto_sample_to_volts(). Zero pixels is 0x5b4b. The channel probe
- * defaults to 10.
+ * defaults to 1 so samples are BNC volts.
  */
 SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe);
 /*

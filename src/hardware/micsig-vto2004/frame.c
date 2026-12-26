@@ -75,10 +75,45 @@ SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
 	info->n_ch = channel_count(w[1]);
 	info->wave_len = rd_le32_pair(buf + 4);
 	info->frame_counter = w[16];
+	for (i = 0; i < VTO_CHANNELS; i++) {
+		info->adc_min_byte[i] = (uint8_t)(w[6 + i] & 0xff);
+		info->adc_max_byte[i] = (uint8_t)(w[6 + i] >> 8);
+		info->adc_min[i] = (int)info->adc_min_byte[i] - 128;
+		info->adc_max[i] = (int)info->adc_max_byte[i] - 128;
+	}
 
 	if (info->wave_len > VTO_MAX_SAMPLES)
 		return -1;
 	return 0;
+}
+
+SR_PRIV int vto_wave_slot(const int enabled[VTO_CHANNELS], int n_ch, int ch)
+{
+	int enabled_count, slot, i;
+
+	/*
+	 * protocol.md: slot k is the k-th sampled channel. A 4-channel frame
+	 * keeps CH1..CH4 in slots 0..3 even when some channels are off. When
+	 * the header channel count equals the enabled count and that count is
+	 * below 4, the enabled channels are packed into the first slots.
+	 * CH3 alone must not be read from slot 2 of a 1-channel frame.
+	 */
+	if (!enabled || ch < 0 || ch >= VTO_CHANNELS || !enabled[ch])
+		return -1;
+	enabled_count = 0;
+	slot = 0;
+	for (i = 0; i < VTO_CHANNELS; i++) {
+		if (!enabled[i])
+			continue;
+		if (i < ch)
+			slot++;
+		enabled_count++;
+	}
+	if (n_ch == enabled_count && enabled_count < VTO_CHANNELS)
+		return slot;
+	if (ch >= n_ch)
+		return -1;
+	return ch;
 }
 
 SR_PRIV int vto_frame_read_sample(const uint8_t *buf, size_t len, int slot,
@@ -191,16 +226,30 @@ SR_PRIV double vto_vdiv_volts(int vdiv_idx)
 SR_PRIV double vto_vdiv_scale(int vdiv_idx)
 {
 	/*
-	 * 5 V and 10 V were absent from the R241 capture, so the FPGA retains
-	 * the 1 V R241 digital gain. On a 3.00 Vpp square wave (2.91 Vpp at 1 V),
-	 * unscaled 5 V reads 8.18 Vpp (9 counts) and 10 V reads 9.09 Vpp (5 counts).
-	 * Trim those two ranges to match the 3.00 Vpp reference (~2.97 V and ~3.03 V).
+	 * The 26 Dec 2026 10 V/div sweep of a 5.0 V square landed near
+	 * 29 counts, about 55 counts/div, once this trim was removed.
+	 * The old 4/11 and 1/3 factors shrank that unclipped reading.
+	 * 5 V/div still needs its own R241 words; a software trim does
+	 * not replace them. vdiv_idx is unused while every range is 1.
 	 */
-	if (vdiv_idx == VTO_VDIV_5)
-		return 4.0 / 11.0;
-	if (vdiv_idx == VTO_VDIV_10)
-		return 1.0 / 3.0;
+	(void)vdiv_idx;
 	return 1.0;
+}
+
+SR_PRIV int vto_adc_zero_estimate(int adc_min, int adc_max, int raw_min,
+		int raw_max, double *zero)
+{
+	double slope;
+
+	if (!zero || adc_max <= adc_min || raw_max <= raw_min)
+		return 0;
+	if (raw_min > 0 || raw_max < 0)
+		return 0;
+	slope = (double)(raw_max - raw_min) / (double)(adc_max - adc_min);
+	if (slope < 0.2 || slope > 8.0)
+		return 0;
+	*zero = (double)adc_min + (0.0 - (double)raw_min) / slope;
+	return 1;
 }
 
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den)
@@ -331,6 +380,66 @@ SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx)
 	return 0;
 }
 
+SR_PRIV uint32_t vto_ch1_r12_centered(int vdiv_idx)
+{
+	uint32_t word;
+
+	/*
+	 * a4fba34: R12 bits 15:8 are an unsigned position. 0x91 left byte 0
+	 * at count -541. 0x13 left byte 0 at count -827. Increasing the byte
+	 * raises the counts by about 2.27 per code. 0x91 as signed -111 is
+	 * not the field: 0x13 is +19 and still moved the trace down.
+	 * Position 0xff raises the old center from -252.5 to about -3, so
+	 * ADC byte 128 lands near count 0. The gain half and the low byte
+	 * stay at the captured word. 5 V and 1 V kept the same byte-0 count
+	 * when only bits 15:8 matched, so bits 23:16 are not this offset.
+	 */
+	word = vto_ch1_r12_word0(vdiv_idx);
+	if (!word)
+		word = 0x091791ccu;
+	return (word & ~0x0000ff00u) | (0xffu << 8);
+}
+
+SR_PRIV int vto_r164_per_adc(int vdiv_idx)
+{
+	/*
+	 * Live slopes, DAC codes per header-ADC code.
+	 * 5 V: 0x68a1 -> 0x889e moved 0 V from byte 230 to byte 73, 52.2.
+	 * 10 V: 0x51e2 -> 0x7244 moved 0 V from byte 234 to byte 155, 104.9.
+	 * 9f76971 2 V: 0x769a -> 0x8463 moved 0 V from byte 238 to byte 45,
+	 * 18.3 codes per ADC code. Slope 32 overshot. 1 V railed at byte 0
+	 * with slope 30, so its slope is half the 2 V slope.
+	 */
+	if (vdiv_idx == VTO_VDIV_1)
+		return 9;
+	if (vdiv_idx == VTO_VDIV_2)
+		return 18;
+	if (vdiv_idx == VTO_VDIV_5)
+		return 52;
+	if (vdiv_idx == VTO_VDIV_10)
+		return 105;
+	if (vdiv_idx < VTO_VDIV_1)
+		return 30;
+	return 52;
+}
+
+SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header,
+		int vdiv_idx)
+{
+	long next;
+	int per_adc;
+
+	/* Increasing R164 lowers the header ADC. Target header zero is 0. */
+	per_adc = vto_r164_per_adc(vdiv_idx);
+	next = (long)code + (long)(zero_header * (double)per_adc +
+			(zero_header >= 0.0 ? 0.5 : -0.5));
+	if (next < 0x4000)
+		next = 0x4000;
+	if (next > 0xc000)
+		next = 0xc000;
+	return (uint16_t)next;
+}
+
 SR_PRIV uint32_t vto_ch1_r12_word(int vdiv_idx, float gain, int have_gain)
 {
 	(void)vdiv_idx;
@@ -396,6 +505,38 @@ SR_PRIV int vto_r241_ch1(int vdiv_idx, uint32_t w[3])
 	return 0;
 }
 
+SR_PRIV int vto_r241_words(int ch, int vdiv_idx, uint32_t w[3])
+{
+	uint32_t base[3];
+	int src;
+
+	/*
+	 * Init writes one R241 triple per channel: CH1 0x10, CH2 0x20,
+	 * CH3 0x40, CH4 0x80, all with the 100 mV coefficients. The live
+	 * CH1 capture sets bit 0x02 on the high relay group (0x12).
+	 * 5 mV, 5 V and 10 V were not captured. Those ranges reuse the
+	 * nearest captured step in the same group so CH2-CH4 do not keep
+	 * the 100 mV gain after the analog front end has moved.
+	 */
+	if (!w || ch < 0 || ch >= VTO_CHANNELS)
+		return 0;
+	src = vdiv_idx;
+	if (!vto_r241_ch1(src, base)) {
+		if (vdiv_idx == VTO_VDIV_5MV)
+			src = VTO_VDIV_10MV;
+		else if (vdiv_idx == VTO_VDIV_5 || vdiv_idx == VTO_VDIV_10)
+			src = VTO_VDIV_2;
+		else
+			return 0;
+		if (!vto_r241_ch1(src, base))
+			return 0;
+	}
+	w[0] = (base[0] & 0x0fu) | (0x10u << ch);
+	w[1] = base[1];
+	w[2] = base[2];
+	return 1;
+}
+
 static int step_begin(struct vto_io_step *steps, unsigned cap, unsigned *n)
 {
 	if (*n >= cap)
@@ -447,7 +588,7 @@ static int step_wait(struct vto_io_step *steps, unsigned cap, unsigned *n,
 SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 		const uint8_t shift_from[4], const uint8_t shift_to[4],
 		uint16_t ch1_dac, int have_ch1_dac, unsigned r240_counter,
-		struct vto_io_step *steps, unsigned cap)
+		int force_relay, struct vto_io_step *steps, unsigned cap)
 {
 	unsigned n, ch, seq;
 	int cross, shift_diff, vdiv_diff, ch1_diff;
@@ -460,7 +601,7 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 
 	adc_from = vto_adc_2a(from_idx);
 	adc_to = vto_adc_2a(to_idx);
-	cross = 0;
+	cross = force_relay ? 1 : 0;
 	shift_diff = 0;
 	vdiv_diff = 0;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
@@ -473,7 +614,7 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 		pulse[ch] = vto_relay_pulse_byte(to_idx[ch]);
 	}
 	ch1_diff = from_idx[0] != to_idx[0];
-	if (!vdiv_diff && !shift_diff && adc_from == adc_to && !cross)
+	if (!force_relay && !vdiv_diff && !shift_diff && adc_from == adc_to && !cross)
 		return 0;
 
 	n = 0;
@@ -496,7 +637,7 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 	}
 	if (!step_bytes(steps, cap, &n, VTO_CMD_SHIFT, shift_to))
 		return 0;
-	if (adc_from != adc_to) {
+	if (force_relay || adc_from != adc_to) {
 		adc_raw[0] = 0x2a;
 		adc_raw[1] = (uint8_t)(adc_to >> 8);
 		adc_raw[2] = (uint8_t)adc_to;
@@ -513,7 +654,11 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 	if (vdiv_diff) {
 		if (!step_wait(steps, cap, &n, 20000))
 			return 0;
-		if (ch1_diff && vto_r241_ch1(to_idx[0], r241)) {
+		for (ch = 0; ch < VTO_CHANNELS; ch++) {
+			if (from_idx[ch] == to_idx[ch])
+				continue;
+			if (!vto_r241_words((int)ch, to_idx[ch], r241))
+				continue;
 			if (!step_fpga(steps, cap, &n, 241, 3, r241))
 				return 0;
 		}
@@ -521,6 +666,45 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 		if (!step_fpga(steps, cap, &n, 240, 1, &word))
 			return 0;
 	}
+	return n;
+}
+
+SR_PRIV unsigned vto_r164_latch_steps(uint16_t ch1_dac, const uint8_t shift[4],
+		unsigned r240_counter, struct vto_io_step *steps, unsigned cap)
+{
+	unsigned n, seq;
+	uint32_t r164[2];
+	uint32_t r22[2];
+	uint32_t word;
+
+	if (!shift || !steps || !cap || !vto_r164_in_range(ch1_dac))
+		return 0;
+
+	n = 0;
+	seq = r240_counter;
+	vto_r164_pack(ch1_dac, r164);
+	if (!step_fpga(steps, cap, &n, 164, 2, r164))
+		return 0;
+	word = vto_r240_pack(seq++, 0x22, 0x0c);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	if (!step_bytes(steps, cap, &n, VTO_CMD_SHIFT, shift))
+		return 0;
+	word = vto_r240_pack(seq++, 0x22, 0x0a);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	word = vto_r240_pack(seq++, 0x22, 0x0c);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	if (!step_wait(steps, cap, &n, 20000))
+		return 0;
+	r22[0] = 0;
+	r22[1] = 0;
+	if (!step_fpga(steps, cap, &n, 22, 2, r22))
+		return 0;
+	word = vto_r240_pack(seq++, 0x55, 0);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
 	return n;
 }
 
@@ -702,10 +886,9 @@ SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe)
 
 	/*
 	 * volts are probe-tip volts, the same unit as vto_sample_to_volts().
-	 * ch_defaults() sets probe to 10, so triggerlevel 1.5 at 1 V/div is
-	 * 1.5 V at the tip: 0.15 V at the BNC, 0.15 divisions. A 1.5 V BNC
-	 * threshold is triggerlevel 15 with that probe, or probe 1 and
-	 * triggerlevel 1.5.
+	 * ch_defaults() sets probe to 1, so triggerlevel 1.5 at 1 V/div is
+	 * 1.5 V at the BNC. A 1.5 V tip threshold with a 10x probe is
+	 * triggerlevel 15, or probe 10 and triggerlevel 1.5.
 	 *
 	 * 0 pixels = 0x5b4b (23371), then 128/3 codes per pixel (one
 	 * division is 2346.667 codes). The 11 Dec capture's upper threshold

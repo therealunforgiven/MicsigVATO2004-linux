@@ -43,7 +43,8 @@ class HantekUiTests(unittest.TestCase):
     def test_micsig_stays_four_channel_and_hantek_sim_opens_eight(self):
         win = self._window()
         self.assertEqual([btn.text() for btn in win.ch_tb], ["CH1", "CH2", "CH3", "CH4"])
-        self.assertEqual(win.hw_cb.currentText(), SOURCE_SIM)
+        self.assertEqual(win.hw_cb.currentText(), SOURCE_MICSIG)
+        self.assertIn(SOURCE_SIM, [win.hw_cb.itemText(i) for i in range(win.hw_cb.count())])
         win.hw_cb.setCurrentText(SOURCE_MICSIG)
         self._app.processEvents()
         self.assertEqual([btn.text() for btn in win.ch_tb], ["CH1", "CH2", "CH3", "CH4"])

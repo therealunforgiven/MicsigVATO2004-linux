@@ -387,6 +387,20 @@ int main(void)
 	expect_int("r12 1V", vto_ch1_r12_word0(VTO_VDIV_1), 0x091791cc);
 	expect_int("r12 2V", vto_ch1_r12_word0(VTO_VDIV_2), 0x090b913b);
 	expect_int("r12 5V", vto_ch1_r12_word0(VTO_VDIV_5), 0x09079125);
+	expect_int("r12 centered 1V", vto_ch1_r12_centered(VTO_VDIV_1), 0x0917ffcc);
+	expect_int("r12 centered 2V", vto_ch1_r12_centered(VTO_VDIV_2), 0x090bff3b);
+	expect_int("r12 centered 5V", vto_ch1_r12_centered(VTO_VDIV_5), 0x0907ff25);
+	expect_int("r12 centered 10V", vto_ch1_r12_centered(VTO_VDIV_10), 0x0917ffcc);
+	expect_int("r164 slope 1V", vto_r164_per_adc(VTO_VDIV_1), 9);
+	expect_int("r164 slope 2V", vto_r164_per_adc(VTO_VDIV_2), 18);
+	expect_int("r164 slope 5V", vto_r164_per_adc(VTO_VDIV_5), 52);
+	expect_int("r164 slope 10V", vto_r164_per_adc(VTO_VDIV_10), 105);
+	expect_int("r164 midscale", vto_r164_for_midscale(0x7b34, 96.0, VTO_VDIV_1),
+			0x7b34 + 96 * 9);
+	expect_int("r164 midscale 2V", vto_r164_for_midscale(0x769a, 110.0, VTO_VDIV_2),
+			0x769a + 110 * 18);
+	expect_int("r164 midscale 5V", vto_r164_for_midscale(0x68a1, 102.0, VTO_VDIV_5),
+			0x68a1 + 102 * 52);
 
 	expect_int("r11 500k", vto_r11_for_depth(500000), 50000);
 	expect_int("r11 1k", vto_r11_for_depth(1000), 50);
@@ -482,9 +496,9 @@ int main(void)
 	expect_int("r55 clamp 1ff", vto_r55_level_word(0x01ff), 0x000001ff);
 	expect_int("r55 just over", vto_r55_level_word(0x0201), 0x00010201);
 	/*
-	 * Probe-tip volts. Zero pixels is 0x5b4b. Probe 10 is the channel
-	 * default, so 1.5 V at 1 V/div is 0.15 div (code 0x5cab). Probe 1
-	 * makes the same number a BNC voltage: 1.5 div, code 0x690b.
+	 * Probe-tip volts. Zero pixels is 0x5b4b. Probe 1 is the channel
+	 * default, so 1.5 V at 1 V/div is 1.5 div (code 0x690b). Probe 10
+	 * makes the same number a tip voltage: 0.15 div, code 0x5cab.
 	 * One displayed division (10 V tip, probe 10, 1 V/div) is 25718.
 	 */
 	expect_int("level 0", vto_r55_level_code(0.0, 1.0, 10.0), 0x5b4b);
@@ -498,8 +512,8 @@ int main(void)
 	/* Vertical gain trim for 5 V and 10 V ranges (missing from R241 capture). */
 	expect_near("scale 1V", vto_vdiv_scale(VTO_VDIV_1), 1.0);
 	expect_near("scale 2V", vto_vdiv_scale(VTO_VDIV_2), 1.0);
-	expect_near("scale 5V", vto_vdiv_scale(VTO_VDIV_5), 4.0 / 11.0);
-	expect_near("scale 10V", vto_vdiv_scale(VTO_VDIV_10), 1.0 / 3.0);
+	expect_near("scale 5V", vto_vdiv_scale(VTO_VDIV_5), 1.0);
+	expect_near("scale 10V", vto_vdiv_scale(VTO_VDIV_10), 1.0);
 
 	coup[0] = coup[1] = coup[2] = coup[3] = VTO_COUP_DC;
 	expect_int("r0 dc", vto_r0_with_gnd(VTO_R0_BASE, coup), VTO_R0_BASE);
@@ -526,6 +540,21 @@ int main(void)
 	expect_int("wave_len", info.wave_len, 4);
 	expect_int("wave valid", info.wave_valid, 1);
 	expect_int("counter", info.frame_counter, 16);
+	put_u16(buf, 12, (unsigned)(uint16_t)((0x80 << 8) | 0x40));
+	expect_int("reparse adc", vto_frame_parse(buf, VTO_FRAME_BYTES, &info), 0);
+	expect_int("adc min ch1", info.adc_min[0], 0x40 - 128);
+	expect_int("adc max ch1", info.adc_max[0], 0x80 - 128);
+	expect_int("adc max byte", info.adc_max_byte[0], 0x80);
+	{
+		double zero = 0.0;
+
+		/* 26 Dec 2026 5 V/div: raw -3..38, header ADC 102..127. */
+		expect_int("zero estimate", vto_adc_zero_estimate(102, 127, -3, 38, &zero), 1);
+		expect_near("zero near 104", zero, 102.0 + 3.0 / (41.0 / 25.0));
+		expect_int("r164 midscale from clip",
+			vto_r164_for_midscale(0x68a1, zero, VTO_VDIV_5),
+			0x68a1 + (int)(zero * 52.0 + 0.5));
+	}
 	expect_int("s0", vto_frame_sample(buf, 0, 0), 55);
 	expect_int("s1", vto_frame_sample(buf, 0, 1), -55);
 	expect_int("s3", vto_frame_sample(buf, 0, 3), 12);
@@ -926,13 +955,13 @@ int main(void)
 		shift_from[0] = vto_shift_byte(VTO_VDIV_200MV, VTO_COUP_DC, 1);
 		shift_to[0] = vto_shift_byte(VTO_VDIV_500MV, VTO_COUP_DC, 1);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7e42, 1, 0x10, steps, 16);
+				0x7e42, 1, 0x10, 0, steps, 16);
 		expect_int("cross step count", n, 11);
 		expect_int("cross tiny cap",
 			vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7e42, 1, 0x10, steps, 4), 0);
+				0x7e42, 1, 0x10, 0, steps, 4), 0);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7e42, 1, 0x10, steps, 16);
+				0x7e42, 1, 0x10, 0, steps, 16);
 		expect_int("cross R164", steps[0].kind == VTO_STEP_FPGA &&
 			steps[0].reg == 164, 1);
 		expect_int("cross R164 ch1", steps[0].w[1] >> 16, 0x7e42);
@@ -978,7 +1007,7 @@ int main(void)
 		shift_from[0] = vto_shift_byte(VTO_VDIV_20MV, VTO_COUP_DC, 1);
 		shift_to[0] = vto_shift_byte(VTO_VDIV_50MV, VTO_COUP_DC, 1);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7845, 1, 0x20, steps, 16);
+				0x7845, 1, 0x20, 0, steps, 16);
 		saw_adc = 0;
 		saw_r12 = 0;
 		saw_r164 = 0;
@@ -1009,12 +1038,27 @@ int main(void)
 		expect_int("r241 5V absent", vto_r241_ch1(VTO_VDIV_5, r241), 0);
 		expect_int("r241 10V absent", vto_r241_ch1(VTO_VDIV_10, r241), 0);
 		expect_int("r241 5mV absent", vto_r241_ch1(VTO_VDIV_5MV, r241), 0);
+		expect_int("r241 ch1 1V", vto_r241_words(0, VTO_VDIV_1, r241), 1);
+		expect_int("r241 ch1 1V select", r241[0], 0x12);
+		expect_int("r241 ch2 5V", vto_r241_words(1, VTO_VDIV_5, r241), 1);
+		expect_int("r241 ch2 5V select", r241[0], 0x22);
+		expect_int("r241 ch2 5V w1", r241[1], 0x0002);
+		expect_int("r241 ch3 5V", vto_r241_words(2, VTO_VDIV_5, r241), 1);
+		expect_int("r241 ch3 5V select", r241[0], 0x42);
+		expect_int("r241 ch3 5V not 100mV", r241[1] != 0x0024, 1);
+		expect_int("r241 ch3 10V", vto_r241_words(2, VTO_VDIV_10, r241), 1);
+		expect_int("r241 ch3 10V select", r241[0], 0x42);
+		expect_int("r241 ch4 1V", vto_r241_words(3, VTO_VDIV_1, r241), 1);
+		expect_int("r241 ch4 1V select", r241[0], 0x82);
+		expect_int("r241 ch3 100mV", vto_r241_words(2, VTO_VDIV_100MV, r241), 1);
+		expect_int("r241 ch3 100mV select", r241[0], 0x40);
+		expect_int("r241 ch3 100mV w1", r241[1], 0x0024);
 
 		/* 1 V is in the capture and still must not write R12. */
 		to[0] = VTO_VDIV_1;
 		shift_to[0] = vto_shift_byte(VTO_VDIV_1, VTO_COUP_DC, 1);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7cbd, 1, 1, steps, 16);
+				0x7cbd, 1, 1, 0, steps, 16);
 		saw_r12 = 0;
 		for (i = 0; i < n; i++) {
 			if (steps[i].reg == 12)
@@ -1023,7 +1067,131 @@ int main(void)
 		expect_int("1V live skips R12", saw_r12, 0);
 		expect_int("no change",
 			vto_frontend_steps(to, to, shift_to, shift_to,
-				0, 0, 1, steps, 16), 0);
+				0, 0, 1, 0, steps, 16), 0);
+
+		/* CH3 5 V -> 10 V keeps the 0xEC idle byte and moves nibble 3 to 1.
+		 * R241 must follow CH3, not stay on the init 100 mV triple. */
+		for (i = 0; i < 4; i++) {
+			from[i] = (i == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
+			to[i] = from[i];
+			shift_from[i] = vto_shift_byte(from[i], VTO_COUP_DC, 1);
+			shift_to[i] = shift_from[i];
+		}
+		to[2] = VTO_VDIV_10;
+		shift_to[2] = vto_shift_byte(VTO_VDIV_10, VTO_COUP_DC, 1);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0, 0, 1, 0, steps, 16);
+		saw_r241 = 0;
+		saw_adc = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].reg == 241) {
+				saw_r241 = 1;
+				expect_int("ch3 R241 select", steps[i].w[0], 0x42);
+				expect_int("ch3 R241 w1", steps[i].w[1], 0x0002);
+			}
+			if (steps[i].kind == VTO_STEP_BYTES &&
+					steps[i].aux == VTO_CMD_ADC) {
+				saw_adc = 1;
+				expect_int("ch3 adc hi", steps[i].raw[1], 0x31);
+				expect_int("ch3 adc lo", steps[i].raw[2], 0x31);
+			}
+			if (steps[i].kind == VTO_STEP_BYTES &&
+					steps[i].aux == VTO_CMD_SHIFT) {
+				expect_int("ch3 shift ch1", steps[i].raw[0], 0xe0);
+				expect_int("ch3 shift ch3", steps[i].raw[2], 0xec);
+			}
+		}
+		expect_int("ch3 10V writes R241", saw_r241, 1);
+		expect_int("ch3 10V writes ADC", saw_adc, 1);
+		saw_r164 = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].kind == VTO_STEP_BYTES &&
+					steps[i].aux == VTO_CMD_SHIFT &&
+					steps[i].raw[0] == 0x80 &&
+					steps[i].raw[2] == 0x80)
+				saw_r164 = 1;
+		}
+		expect_int("ch3 5V to 10V skips relay", saw_r164, 0);
+
+		/* Startup must pulse CH2-CH4 into the high group even when the
+		 * software range already matches the init 5 V assumption.
+		 * Init left those relays in the low group (pulse 80 40 40 40). */
+		for (i = 0; i < 4; i++) {
+			from[i] = to[i] = (i == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
+			shift_from[i] = shift_to[i] =
+				vto_shift_byte(to[i], VTO_COUP_DC, i == 2);
+		}
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0, 0, 1, 1, steps, 16);
+		expect_int("startup latch emits steps", n > 0, 1);
+		expect_int("startup pulse", steps[1].kind == VTO_STEP_BYTES &&
+			steps[1].aux == VTO_CMD_SHIFT, 1);
+		expect_int("startup pulse ch1", steps[1].raw[0], 0x80);
+		expect_int("startup pulse ch2", steps[1].raw[1], 0x80);
+		expect_int("startup pulse ch3", steps[1].raw[2], 0x80);
+		expect_int("startup pulse ch4", steps[1].raw[3], 0x80);
+		expect_int("startup wait", steps[2].kind == VTO_STEP_WAIT &&
+			steps[2].aux == 3000, 1);
+
+		to[2] = VTO_VDIV_10;
+		shift_to[2] = vto_shift_byte(VTO_VDIV_10, VTO_COUP_DC, 1);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0, 0, 1, 1, steps, 16);
+		expect_int("startup 10V pulse ch3", steps[1].raw[2], 0x80);
+		expect_int("startup 10V pulse ch4", steps[1].raw[3], 0x80);
+		expect_int("ch3 sample scale",
+			vto_sample_to_volts(55, 10.0, 1.0) > 9.9 &&
+			vto_sample_to_volts(55, 10.0, 1.0) < 10.1, 1);
+	}
+
+	{
+		uint8_t shift[4];
+		struct vto_io_step steps[12];
+		unsigned n, i;
+
+		for (i = 0; i < 4; i++)
+			shift[i] = vto_shift_byte(i == 0 ? VTO_VDIV_1 : VTO_VDIV_5,
+					VTO_COUP_DC, 1);
+		n = vto_r164_latch_steps(0x7bb4, shift, 0x20, steps, 12);
+		expect_int("latch step count", n, 8);
+		expect_int("latch R164", steps[0].reg, 164);
+		expect_int("latch R164 ch1", steps[0].w[1] >> 16, 0x7bb4);
+		expect_int("latch R164 ch2", steps[0].w[1] & 0xffff, 0x8187);
+		expect_int("latch open", steps[1].w[0], 0x8020220c);
+		expect_int("latch shift", steps[2].raw[0], 0xe0);
+		expect_int("latch 220a", steps[3].w[0], 0x8021220a);
+		expect_int("latch 220c", steps[4].w[0], 0x8022220c);
+		expect_int("latch wait", steps[5].kind == VTO_STEP_WAIT &&
+			steps[5].aux == 20000, 1);
+		expect_int("latch R22", steps[6].reg, 22);
+		expect_int("latch update", steps[7].w[0], 0x80235500);
+		expect_int("latch rejects bare range",
+			vto_r164_latch_steps(0x1000, shift, 0x20, steps, 12), 0);
+	}
+
+	{
+		int enabled[4];
+
+		enabled[0] = enabled[1] = enabled[2] = enabled[3] = 1;
+		expect_int("slot ch3 4ch", vto_wave_slot(enabled, 4, 2), 2);
+		enabled[0] = 0;
+		enabled[1] = 0;
+		enabled[2] = 1;
+		enabled[3] = 0;
+		expect_int("slot ch3 alone 4ch", vto_wave_slot(enabled, 4, 2), 2);
+		expect_int("slot ch3 alone packed", vto_wave_slot(enabled, 1, 2), 0);
+		enabled[0] = 1;
+		enabled[2] = 1;
+		expect_int("slot ch1 packed", vto_wave_slot(enabled, 2, 0), 0);
+		expect_int("slot ch3 packed", vto_wave_slot(enabled, 2, 2), 1);
+		expect_int("slot ch3 fixed", vto_wave_slot(enabled, 4, 2), 2);
+		expect_int("slot ch2 off", vto_wave_slot(enabled, 4, 1), -1);
+		/* 60.89 V at 5 V/div and probe 1 is about 670 counts.
+		 * The same reading divided by a 10x probe is about 67 counts. */
+		expect_near("ch3 5V x1 counts",
+			vto_sample_to_volts(670, 5.0, 1.0), 670.0 * 5.0 / 55.0);
+		expect_near("ch3 5V if probe 10",
+			vto_sample_to_volts(67, 5.0, 1.0), 67.0 * 5.0 / 55.0);
 	}
 
 	test_battery();

@@ -233,6 +233,7 @@ class OscilloscopeWindow(QMainWindow):
         self._live_flush_scheduled = False
         self._ring_buf = {}
         self._ring_fill = {}
+        self._ring_rate = 0.0
         self._ring_dir = None
         self._readout = "Ready — choose a test or press Run"
         self._bus = "Decoder off"
@@ -448,7 +449,7 @@ class OscilloscopeWindow(QMainWindow):
         self.hw_cb = QComboBox()
         self.hw_cb.blockSignals(True)
         self.hw_cb.addItems(list(SOURCES))
-        self.hw_cb.setCurrentText("Simulator")
+        self.hw_cb.setCurrentText(SOURCE_MICSIG)
         self.hw_cb.blockSignals(False)
         self.hw_cb.currentTextChanged.connect(self._on_hw_changed)
         lay.addWidget(self.hw_cb)
@@ -493,7 +494,7 @@ class OscilloscopeWindow(QMainWindow):
             cp.currentTextChanged.connect(self.push_settings)
             pr = QComboBox()
             pr.addItems(list(PROBE_SCALES.keys()))
-            pr.setCurrentText("x10 (10:1)")
+            pr.setCurrentText("x1 (1:1)")
             pr.currentTextChanged.connect(self.push_settings)
             label = QLineEdit()
             label.setPlaceholderText("signal")
@@ -1106,6 +1107,7 @@ class OscilloscopeWindow(QMainWindow):
             "vdiv": [box.currentText() for box in self.ch_vdiv],
             "coupling": [box.currentText() for box in self.ch_coup],
             "enabled": [box.isChecked() for box in self.ch_en],
+            "probe": [PROBE_SCALES[box.currentText()] for box in self.ch_probe],
             "triggersource": self.src_cb.currentText(),
             "triggerslope": ["r", "f", "e"][slope_i],
             "triggerlevel": self.lvl_spin.value(),
@@ -1212,6 +1214,7 @@ class OscilloscopeWindow(QMainWindow):
                 act.setChecked(act.text() == self.buf_cb.currentText())
         self._ring_buf = {}
         self._ring_fill = {}
+        self._ring_rate = 0.0
         self._ring_dir = tempfile.mkdtemp(prefix="scope_ring_")
         self._pan_follow = True
         self.pan_slider.blockSignals(True)
@@ -1228,13 +1231,18 @@ class OscilloscopeWindow(QMainWindow):
             self._reset_ring_buffer()
         stitched = {}
         for ch, arr in traces.items():
-            arr32 = np.asarray(arr, dtype=np.float32)
-            n_new = len(arr32)
-            if ch not in self._ring_buf:
+            arr32 = np.asarray(arr, dtype=np.float32).reshape(-1)
+            n_new = int(len(arr32))
+            mm = self._ring_buf.get(ch)
+            if mm is None or int(getattr(mm, "shape", (0,))[0]) != cap:
                 mm_path = os.path.join(self._ring_dir, f"{ch}.dat")
-                self._ring_buf[ch] = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(cap,))
-            cur_fill = self._ring_fill.get(ch, 0)
-            mm = self._ring_buf[ch]
+                mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(cap,))
+                self._ring_buf[ch] = mm
+                self._ring_fill[ch] = 0
+            cur_fill = int(self._ring_fill.get(ch, 0))
+            if n_new <= 0:
+                stitched[ch] = mm[:cur_fill]
+                continue
             if n_new >= cap:
                 mm[:] = arr32[-cap:]
                 cur_fill = cap
@@ -1242,17 +1250,52 @@ class OscilloscopeWindow(QMainWindow):
                 mm[cur_fill:cur_fill + n_new] = arr32
                 cur_fill += n_new
             else:
-                shift = (cur_fill + n_new) - cap
-                mm[:cap - shift] = mm[shift:cur_fill]
+                # The buffer is not always full when a later frame is longer.
+                # Enabling another channel can change the live sample count, so
+                # drop only the overflow and keep the newest ``cap`` samples.
+                overflow = (cur_fill + n_new) - cap
+                keep = cur_fill - overflow
+                if keep > 0:
+                    kept = np.array(mm[overflow:cur_fill], dtype=np.float32, copy=True)
+                    mm[:keep] = kept
                 mm[cap - n_new:cap] = arr32
                 cur_fill = cap
             self._ring_fill[ch] = cur_fill
             stitched[ch] = mm[:cur_fill]
         return stitched
 
+    def _acquisition_running(self):
+        worker = self.active_worker()
+        return bool(worker is not None and getattr(worker, "running", False))
+
+    def _reset_live_ring(self):
+        """Drop the 1M/5M history while a capture is running.
+
+        Paused and stopped captures keep ``_last_traces`` so the timebase
+        control can still zoom a frozen record. The live ring is cleared only
+        when acquisition is running, so a timebase, sample-rate, or channel
+        change cannot stitch old samples onto the new capture.
+        """
+        if not self._acquisition_running():
+            return
+        mode = self.buf_cb.currentText() if hasattr(self, "buf_cb") else "100k"
+        if mode.startswith("100k"):
+            return
+        self._reset_ring_buffer()
+
     def on_frame(self, traces, rate, from_pan=False):
         if not from_pan:
+            rate_f = float(rate)
+            mode = self.buf_cb.currentText() if hasattr(self, "buf_cb") else "100k"
+            # A new sample rate cannot be appended to samples taken at the
+            # previous rate. Pan and zoom redisplay with from_pan=True and
+            # never reach this reset, so a paused capture stays intact.
+            if (not mode.startswith("100k") and self._ring_rate
+                    and rate_f != float(self._ring_rate)):
+                self._reset_ring_buffer()
             traces = self._append_to_ring(traces)
+            if not mode.startswith("100k"):
+                self._ring_rate = rate_f
             self._last_traces = traces
             self._last_rate = float(rate)
             if self._pan_follow and self.pan_slider.value() != 1000:
@@ -1512,6 +1555,7 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_slider.setValue(self.tb_cb.currentIndex())
         self.tb_slider.blockSignals(False)
         self.push_settings()
+        self._reset_live_ring()
         self._redisplay()
 
     def _set_timebase(self, label):
@@ -2397,6 +2441,11 @@ class OscilloscopeWindow(QMainWindow):
             self._paint_channel_button(index)
         if notify and changed:
             self.push_settings()
+            # A channel turned on mid-stream starts with an empty ring while
+            # the other channels already hold a full buffer. Reset so every
+            # active channel stays the same length. Paused captures keep the
+            # frozen traces for offline zoom.
+            self._reset_live_ring()
             self._redisplay()
 
     def _paint_channel_button(self, index):
