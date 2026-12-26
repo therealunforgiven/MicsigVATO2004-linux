@@ -530,6 +530,19 @@ int main(void)
 	expect_int("reparse adc", vto_frame_parse(buf, VTO_FRAME_BYTES, &info), 0);
 	expect_int("adc min ch1", info.adc_min[0], 0x40 - 128);
 	expect_int("adc max ch1", info.adc_max[0], 0x80 - 128);
+	expect_int("adc max byte", info.adc_max_byte[0], 0x80);
+	{
+		double zero = 0.0;
+		uint16_t corrected = 0;
+
+		/* 26 Dec 2026 5 V/div: raw -3..38, header ADC 102..127. */
+		expect_int("zero estimate", vto_adc_zero_estimate(102, 127, -3, 38, &zero), 1);
+		expect_near("zero near 104", zero, 102.0 + 3.0 / (41.0 / 25.0));
+		expect_int("r164 correct",
+			vto_r164_correct(0x68a1, 128, 104.0, 100.0, 0.0, &corrected), 1);
+		expect_int("r164 moved", corrected != 0x68a1, 1);
+		expect_int("r164 corrected", corrected, (int)(0x68a1 + 128 + 3200));
+	}
 	expect_int("s0", vto_frame_sample(buf, 0, 0), 55);
 	expect_int("s1", vto_frame_sample(buf, 0, 1), -55);
 	expect_int("s3", vto_frame_sample(buf, 0, 3), 12);

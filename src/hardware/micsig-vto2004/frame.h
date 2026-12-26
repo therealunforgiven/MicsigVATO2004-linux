@@ -118,6 +118,8 @@ struct vto_frame_info {
 	/* Header words 6..9: low byte min-128, high byte max-128. */
 	int adc_min[VTO_CHANNELS];
 	int adc_max[VTO_CHANNELS];
+	uint8_t adc_min_byte[VTO_CHANNELS];
+	uint8_t adc_max_byte[VTO_CHANNELS];
 };
 
 SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
@@ -158,6 +160,16 @@ SR_PRIV const struct vto_vdiv_info *vto_vdiv_get(unsigned idx);
 SR_PRIV double vto_vdiv_volts(int vdiv_idx);
 /* Always 1. The 5 V and 10 V software trims shrank an unclipped 10 V/div reading. */
 SR_PRIV double vto_vdiv_scale(int vdiv_idx);
+/*
+ * Header ADC bytes are stored as code+128 and decoded by subtracting 128.
+ * A logged max of 127 is raw byte 255, the top of that 8-bit field.
+ * Estimate the decoded ADC code that corresponds to waveform count 0.
+ */
+SR_PRIV int vto_adc_zero_estimate(int adc_min, int adc_max, int raw_min,
+		int raw_max, double *zero);
+/* Move an R164 code from a measured zero toward target. Returns 0 if the probe step did not move the ADC. */
+SR_PRIV int vto_r164_correct(uint16_t code, int probe_delta, double zero0,
+		double zero1, double target, uint16_t *out);
 /* Match num/den even when the fraction is reduced (1/5 == 200 mV). */
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den);
 /* 0 = low relay group (5–200 mV), 1 = high (500 mV–10 V). */

@@ -76,8 +76,10 @@ SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
 	info->wave_len = rd_le32_pair(buf + 4);
 	info->frame_counter = w[16];
 	for (i = 0; i < VTO_CHANNELS; i++) {
-		info->adc_min[i] = (int)(w[6 + i] & 0xff) - 128;
-		info->adc_max[i] = (int)(w[6 + i] >> 8) - 128;
+		info->adc_min_byte[i] = (uint8_t)(w[6 + i] & 0xff);
+		info->adc_max_byte[i] = (uint8_t)(w[6 + i] >> 8);
+		info->adc_min[i] = (int)info->adc_min_byte[i] - 128;
+		info->adc_max[i] = (int)info->adc_max_byte[i] - 128;
 	}
 
 	if (info->wave_len > VTO_MAX_SAMPLES)
@@ -203,6 +205,44 @@ SR_PRIV double vto_vdiv_scale(int vdiv_idx)
 	 */
 	(void)vdiv_idx;
 	return 1.0;
+}
+
+SR_PRIV int vto_adc_zero_estimate(int adc_min, int adc_max, int raw_min,
+		int raw_max, double *zero)
+{
+	double slope;
+
+	if (!zero || adc_max <= adc_min || raw_max <= raw_min)
+		return 0;
+	if (raw_min > 0 || raw_max < 0)
+		return 0;
+	slope = (double)(raw_max - raw_min) / (double)(adc_max - adc_min);
+	if (slope < 0.2 || slope > 8.0)
+		return 0;
+	*zero = (double)adc_min + (0.0 - (double)raw_min) / slope;
+	return 1;
+}
+
+SR_PRIV int vto_r164_correct(uint16_t code, int probe_delta, double zero0,
+		double zero1, double target, uint16_t *out)
+{
+	double adc_per_dac, delta;
+	long next;
+
+	if (!out || probe_delta == 0)
+		return 0;
+	adc_per_dac = (zero1 - zero0) / (double)probe_delta;
+	if (adc_per_dac > -0.002 && adc_per_dac < 0.002)
+		return 0;
+	delta = (target - zero1) / adc_per_dac;
+	next = (long)code + (long)probe_delta +
+		(long)(delta + (delta >= 0.0 ? 0.5 : -0.5));
+	if (next < 0x4000)
+		next = 0x4000;
+	if (next > 0xc000)
+		next = 0xc000;
+	*out = (uint16_t)next;
+	return 1;
 }
 
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den)

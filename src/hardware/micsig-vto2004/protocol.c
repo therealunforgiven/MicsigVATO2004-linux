@@ -165,6 +165,8 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 	devc->r0_prog = VTO_R0_BASE;
 	/* Init replay leaves R241 at the 100 mV words, not the 1 V triple. */
 	devc->r241_vdiv = -1;
+	devc->r164_ch1 = 0x7b34;
+	devc->offset_state = 0;
 	devc->reported_rate = vto_delivered_hz(VTO_ACQ_HZ,
 			VTO_DEPTH_CONFIRMED, VTO_DEPTH_CONFIRMED / 5u);
 	vto_battery_clear(&devc->battery);
@@ -853,9 +855,26 @@ static int prog_frontend(const struct sr_dev_inst *sdi)
 			return SR_ERR;
 		if (send_fpga(sdi, s->reg, s->w, s->nwords) != SR_OK)
 			return SR_ERR_IO;
+		if (s->reg == 164)
+			devc->r164_ch1 = (uint16_t)(s->w[1] >> 16);
 		if (s->reg == 240)
 			devc->r240_next = ((s->w[0] >> 16) & 0x7fffu) + 1u;
 	}
+	return SR_OK;
+}
+
+static int write_ch1_r164(const struct sr_dev_inst *sdi, uint16_t code)
+{
+	struct dev_context *devc = sdi->priv;
+	uint32_t words[2];
+
+	if (!vto_r164_in_range(code))
+		return SR_ERR_ARG;
+	vto_r164_pack(code, words);
+	if (send_fpga(sdi, 164, words, 2) != SR_OK)
+		return SR_ERR_IO;
+	devc->r164_ch1 = code;
+	g_usleep(20 * 1000);
 	return SR_OK;
 }
 
@@ -1062,6 +1081,8 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 		return ret;
 	if (live_dirty)
 		devc->settle_drop = vto_settle_drop_count(1, 1);
+	if (devc->want[0].vdiv_idx != devc->prog[0].vdiv_idx)
+		devc->offset_state = 0;
 
 	devc->depth_prog = devc->depth_want;
 	devc->src_prog = devc->src_want;
@@ -1195,6 +1216,66 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
+	if (devc->want[0].enabled && devc->offset_state < 2) {
+		int16_t raw_min = 32767;
+		int16_t raw_max = -32768;
+		double zero = 0.0;
+		uint16_t next = devc->r164_ch1;
+		int probe;
+
+		for (i = 0; i < n; i++) {
+			int16_t s;
+
+			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+					0, i, info.wave_len, &s) != 0)
+				break;
+			if (s < raw_min)
+				raw_min = s;
+			if (s > raw_max)
+				raw_max = s;
+		}
+		if (!vto_adc_zero_estimate(info.adc_min[0], info.adc_max[0],
+				raw_min, raw_max, &zero)) {
+			sr_warn("CH1 offset check skipped: raw %d..%d, header ADC %d..%d (bytes %u/%u).",
+				raw_min, raw_max, info.adc_min[0], info.adc_max[0],
+				info.adc_min_byte[0], info.adc_max_byte[0]);
+			devc->offset_state = 2;
+		} else if (devc->offset_state == 0) {
+			sr_info("CH1 0 V is at header ADC %.1f (bytes min %u max %u). Target is 0.",
+				zero, info.adc_min_byte[0], info.adc_max_byte[0]);
+			if (zero > -8.0 && zero < 8.0) {
+				devc->offset_state = 2;
+			} else {
+				probe = (devc->r164_ch1 <= 0xc000 - 128) ? 128 : -128;
+				devc->offset_code0 = devc->r164_ch1;
+				devc->offset_zero0 = zero;
+				devc->offset_probe_delta = probe;
+				if (write_ch1_r164(sdi, (uint16_t)(devc->r164_ch1 + probe)) != SR_OK)
+					return SR_ERR_IO;
+				devc->offset_state = 1;
+				sr_info("CH1 offset probe: R164 0x%04x -> 0x%04x.",
+					devc->offset_code0, devc->r164_ch1);
+				return SR_OK;
+			}
+		} else if (devc->offset_state == 1) {
+			sr_info("CH1 offset probe landed at header ADC %.1f.", zero);
+			if (!vto_r164_correct(devc->offset_code0, devc->offset_probe_delta,
+					devc->offset_zero0, zero, 0.0, &next)) {
+				sr_warn("CH1 offset probe did not move the ADC. Leaving R164 0x%04x.",
+					devc->offset_code0);
+				if (write_ch1_r164(sdi, devc->offset_code0) != SR_OK)
+					return SR_ERR_IO;
+			} else if (write_ch1_r164(sdi, next) != SR_OK) {
+				return SR_ERR_IO;
+			} else {
+				sr_info("CH1 R164 corrected to 0x%04x so 0 V sits near header ADC 0.",
+					next);
+			}
+			devc->offset_state = 2;
+			return SR_OK;
+		}
+	}
+
 	std_session_send_df_frame_begin(sdi);
 	slot = 0;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
@@ -1226,9 +1307,10 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 						(double)devc->want[ch].probe);
 			}
 			if (devc->frames_got == 0)
-				sr_info("CH%d raw counts min %d max %d, header ADC min %d max %d.",
+				sr_info("CH%d raw counts min %d max %d, header ADC min %d max %d (bytes %u/%u).",
 					ch + 1, raw_min, raw_max,
-					info.adc_min[ch], info.adc_max[ch]);
+					info.adc_min[ch], info.adc_max[ch],
+					info.adc_min_byte[ch], info.adc_max_byte[ch]);
 		}
 		send_analog(sdi, devc->ch[ch], devc->samples, n,
 				devc->want[ch].coupling);
@@ -1745,6 +1827,7 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->meta_sent = 0;
 	devc->header_sent = 0;
 	devc->stop_requested = 0;
+	devc->offset_state = 0;
 	devc->acq_state = VTO_ACQ_RUNNING;
 	vto_battery_clear(&devc->battery);
 	devc->acq_started_us = g_get_monotonic_time();
