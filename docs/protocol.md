@@ -570,14 +570,18 @@ only the follow-ups below. They do not write the EEPROM and do not send
   that same byte range, and the waveform counts ran from -541 to +36. CH2's
   counts ran from -270 to +309. Both spans are about 577 counts, 2.26 counts
   per ADC byte. `frame.c` reads each slot as a plain int16 and does not
-  subtract a channel offset. The count centers differ by 272. R12 bits 15:8
-  are `0x91` on CH1 and `0x09` on CH2, and `2 * (0x91 - 0x09) = 272`. The
-  init replay therefore left CH1's vertical position near the top of that
-  window: count 0 sits near ADC byte 239, so byte 255 caps the waveform near
-  +36. The driver rewrites only that CH1 position byte to 19, which centers
-  the window near -288..+288, and moves R164 by 77 codes per header-ADC code
-  so 0 V lands near byte 128. The gain half of R12 is left at the captured
-  value. The gain-ratio R12 word (1 V high half
+  subtract a channel offset. R12 bits 15:8 are an unsigned position.
+  `a4fba34` changed that CH1 byte from `0x91` to `0x13` and byte 0 moved
+  from count -541 to count -827, about 2.27 counts per position code.
+  Increasing the byte raises the counts. `0x91` as signed `-111` does not
+  describe the field, because `0x13` is `+19` and the trace still moved
+  down. Position `0xff` raises the old center from -252.5 to about -3, so
+  ADC byte 128 lands near count 0. The driver writes that byte and moves
+  R164 with the `a4fba34` slopes: 30 codes per ADC code at 1 V, 32 at 2 V,
+  52 at 5 V, and 105 at 10 V. The 1 V and 2 V values stay under the rail
+  bounds measured when slope 77 drove those ranges to byte 0. A second
+  frame then corrects any residual from the slope measured on that step.
+  The gain half of R12 is left at the captured value. The gain-ratio R12 word (1 V high half
   `0x0917` times EEPROM gain / 2.26835, low half `0x91CC`) railed a 500 mV/div
   trace to about −102 V and a 10 V/div trace to about −371 V. The init replay
   still contains its own 1 V / 2 V / 5 V R12 words; a later V/div change leaves

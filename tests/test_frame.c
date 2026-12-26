@@ -387,12 +387,18 @@ int main(void)
 	expect_int("r12 1V", vto_ch1_r12_word0(VTO_VDIV_1), 0x091791cc);
 	expect_int("r12 2V", vto_ch1_r12_word0(VTO_VDIV_2), 0x090b913b);
 	expect_int("r12 5V", vto_ch1_r12_word0(VTO_VDIV_5), 0x09079125);
-	expect_int("r12 centered 1V", vto_ch1_r12_centered(VTO_VDIV_1), 0x091713cc);
-	expect_int("r12 centered 2V", vto_ch1_r12_centered(VTO_VDIV_2), 0x090b133b);
-	expect_int("r12 centered 5V", vto_ch1_r12_centered(VTO_VDIV_5), 0x09071325);
-	expect_int("r12 centered 10V", vto_ch1_r12_centered(VTO_VDIV_10), 0x091713cc);
-	expect_int("r164 midscale", vto_r164_for_midscale(0x7b34, 105.0),
-			0x7b34 + 105 * 77);
+	expect_int("r12 centered 1V", vto_ch1_r12_centered(VTO_VDIV_1), 0x0917ffcc);
+	expect_int("r12 centered 2V", vto_ch1_r12_centered(VTO_VDIV_2), 0x090bff3b);
+	expect_int("r12 centered 5V", vto_ch1_r12_centered(VTO_VDIV_5), 0x0907ff25);
+	expect_int("r12 centered 10V", vto_ch1_r12_centered(VTO_VDIV_10), 0x0917ffcc);
+	expect_int("r164 slope 1V", vto_r164_per_adc(VTO_VDIV_1), 30);
+	expect_int("r164 slope 2V", vto_r164_per_adc(VTO_VDIV_2), 32);
+	expect_int("r164 slope 5V", vto_r164_per_adc(VTO_VDIV_5), 52);
+	expect_int("r164 slope 10V", vto_r164_per_adc(VTO_VDIV_10), 105);
+	expect_int("r164 midscale", vto_r164_for_midscale(0x7b34, 96.0, VTO_VDIV_1),
+			0x7b34 + 96 * 30);
+	expect_int("r164 midscale 5V", vto_r164_for_midscale(0x68a1, 102.0, VTO_VDIV_5),
+			0x68a1 + 102 * 52);
 
 	expect_int("r11 500k", vto_r11_for_depth(500000), 50000);
 	expect_int("r11 1k", vto_r11_for_depth(1000), 50);
@@ -544,8 +550,8 @@ int main(void)
 		expect_int("zero estimate", vto_adc_zero_estimate(102, 127, -3, 38, &zero), 1);
 		expect_near("zero near 104", zero, 102.0 + 3.0 / (41.0 / 25.0));
 		expect_int("r164 midscale from clip",
-			vto_r164_for_midscale(0x68a1, zero),
-			0x68a1 + (int)(zero * 77.0 + 0.5));
+			vto_r164_for_midscale(0x68a1, zero, VTO_VDIV_5),
+			0x68a1 + (int)(zero * 52.0 + 0.5));
 	}
 	expect_int("s0", vto_frame_sample(buf, 0, 0), 55);
 	expect_int("s1", vto_frame_sample(buf, 0, 1), -55);

@@ -356,30 +356,52 @@ SR_PRIV uint32_t vto_ch1_r12_centered(int vdiv_idx)
 	uint32_t word;
 
 	/*
-	 * 26 Dec 2026 fb6119a: CH1 bytes 0..255 mapped to counts -541..+36,
-	 * center -252.5. CH2 mapped the same bytes to -270..+309, center
-	 * +19.5. The centers differ by 272 counts. R12 bits 15:8 are 0x91
-	 * on CH1 and 0x09 on CH2, and 2 * (0x91 - 0x09) = 272. Count center
-	 * is about 38 - 2 * position_byte, so byte 19 puts the center at 0.
-	 * frame.c reads the waveform slot as a plain int16. It does not
-	 * subtract a channel offset.
+	 * a4fba34: R12 bits 15:8 are an unsigned position. 0x91 left byte 0
+	 * at count -541. 0x13 left byte 0 at count -827. Increasing the byte
+	 * raises the counts by about 2.27 per code. 0x91 as signed -111 is
+	 * not the field: 0x13 is +19 and still moved the trace down.
+	 * Position 0xff raises the old center from -252.5 to about -3, so
+	 * ADC byte 128 lands near count 0. The gain half and the low byte
+	 * stay at the captured word. 5 V and 1 V kept the same byte-0 count
+	 * when only bits 15:8 matched, so bits 23:16 are not this offset.
 	 */
 	word = vto_ch1_r12_word0(vdiv_idx);
 	if (!word)
 		word = 0x091791ccu;
-	return (word & ~0x0000ff00u) | (19u << 8);
+	return (word & ~0x0000ff00u) | (0xffu << 8);
 }
 
-SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header)
+SR_PRIV int vto_r164_per_adc(int vdiv_idx)
+{
+	/*
+	 * a4fba34 live slopes, DAC codes per header-ADC code.
+	 * 5 V: 0x68a1 -> 0x889e moved 0 V from byte 230 to byte 73, 52.2.
+	 * 10 V: 0x51e2 -> 0x7244 moved 0 V from byte 234 to byte 155, 104.9.
+	 * 1 V and 2 V used 77 and railed at byte 0, so those slopes are
+	 * below the rail bounds 33 and 36.
+	 */
+	if (vdiv_idx == VTO_VDIV_1)
+		return 30;
+	if (vdiv_idx == VTO_VDIV_2)
+		return 32;
+	if (vdiv_idx == VTO_VDIV_5)
+		return 52;
+	if (vdiv_idx == VTO_VDIV_10)
+		return 105;
+	if (vdiv_idx < VTO_VDIV_1)
+		return 30;
+	return 52;
+}
+
+SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header,
+		int vdiv_idx)
 {
 	long next;
+	int per_adc;
 
-	/*
-	 * The fb6119a 1 V slam moved R164 from the centre code to 0xc000
-	 * and the header ADC from about byte 230 to byte 0, about 77 DAC
-	 * codes per ADC byte. Increasing R164 lowers the ADC byte.
-	 */
-	next = (long)code + (long)(zero_header * (double)VTO_R164_PER_ADC +
+	/* Increasing R164 lowers the header ADC. Target header zero is 0. */
+	per_adc = vto_r164_per_adc(vdiv_idx);
+	next = (long)code + (long)(zero_header * (double)per_adc +
 			(zero_header >= 0.0 ? 0.5 : -0.5));
 	if (next < 0x4000)
 		next = 0x4000;

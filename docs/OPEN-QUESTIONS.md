@@ -118,8 +118,9 @@ volts-versus-code sweep is the part that is still open.
     from the EEPROM gain railed 500 mV and 10 V, so the V/div path does not
     rescale R12. The init replay leaves CH1 R12 bits 15:8 at `0x91`, and the
     `fb6119a` capture mapped CH1 ADC bytes 0..255 to waveform counts -541..+36.
-    The driver rewrites only that position byte to 19 so the same ADC span
-    centers near counts -288..+288. A bare R164 write does not move CH1.
+    The `a4fba34` capture showed that increasing that byte raises the
+    waveform counts. The driver rewrites it to `0xff` so ADC byte 128 lands
+    near count 0. A bare R164 write does not move CH1.
     The gain floats are still parsed. R241 words are known
     for 10 mV through 2 V only. CH2–CH4 offset DACs are parsed and not rewritten.
 

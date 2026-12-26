@@ -1258,14 +1258,15 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
-	if (devc->want[0].enabled && devc->offset_state < 2) {
+	if (devc->want[0].enabled && devc->offset_state < 4) {
 		int16_t raw_min = 32767;
 		int16_t raw_max = -32768;
 		double zero = 0.0;
 		uint16_t next = devc->r164_ch1;
+		uint16_t before = devc->r164_ch1;
 
-		if (devc->offset_state == 1) {
-			devc->offset_state = 2;
+		if (devc->offset_state == 1 || devc->offset_state == 3) {
+			devc->offset_state++;
 			return SR_OK;
 		}
 		for (i = 0; i < n; i++) {
@@ -1289,14 +1290,49 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 		} else {
 			sr_info("CH1 0 V is at header ADC %.1f (bytes min %u max %u). Target is 0.",
 				zero, info.adc_min_byte[0], info.adc_max_byte[0]);
-			if (zero <= -8.0 || zero >= 8.0)
-				next = vto_r164_for_midscale(devc->r164_ch1, zero);
+			if (devc->offset_state == 2 &&
+					(zero <= -8.0 || zero >= 8.0) &&
+					devc->r164_ch1 != devc->offset_code0 &&
+					info.adc_min_byte[0] != 0 &&
+					info.adc_max_byte[0] != 255) {
+				double moved = zero - devc->offset_zero0;
+				int dac = (int)devc->r164_ch1 - (int)devc->offset_code0;
+
+				if (moved < -1.0 || moved > 1.0) {
+					double per = (double)dac / moved;
+					long step;
+
+					if (per < 0.0)
+						per = -per;
+					step = (long)devc->r164_ch1 +
+						(long)(zero * per + (zero >= 0.0 ? 0.5 : -0.5));
+					if (step < 0x4000)
+						step = 0x4000;
+					if (step > 0xc000)
+						step = 0xc000;
+					next = (uint16_t)step;
+					sr_info("CH1 R164 residual slope %.1f codes per ADC.",
+						per);
+				}
+			} else if (zero <= -8.0 || zero >= 8.0) {
+				next = vto_r164_for_midscale(devc->r164_ch1, zero,
+						devc->want[0].vdiv_idx);
+			}
+			if (devc->offset_state == 0) {
+				devc->offset_code0 = devc->r164_ch1;
+				devc->offset_zero0 = zero;
+			}
 			if (commit_ch1_r164(sdi, next) != SR_OK)
 				return SR_ERR_IO;
 			sr_info("CH1 R164 committed at 0x%04x so 0 V sits near header ADC 0.",
 				next);
 		}
-		devc->offset_state = 1;
+		if (devc->offset_state == 0)
+			devc->offset_state = 1;
+		else if (next != before)
+			devc->offset_state = 3;
+		else
+			devc->offset_state = 4;
 		return SR_OK;
 	}
 

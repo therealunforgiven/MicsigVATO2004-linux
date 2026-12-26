@@ -189,15 +189,18 @@ SR_PRIV uint32_t vto_ch1_r12_word0(int vdiv_idx);
 /*
  * CH1 R12 with the vertical-position byte set so the 0..255 ADC window
  * is centered on waveform count 0. The init replay leaves that byte at
- * 0x91, which places the window at about -541..+36. Bits 15:8 are the
- * position. The gain half and the low byte stay at the captured word.
- * Ranges with no captured word use the 1 V word the replay leaves behind.
+ * 0x91, which places the window at about -541..+36. Bits 15:8 are an
+ * unsigned position: increasing the byte raises the waveform counts.
+ * 0xff puts ADC byte 128 near count 0. The gain half and the low byte
+ * stay at the captured word. Ranges with no captured word use the 1 V
+ * word the replay leaves behind.
  */
 SR_PRIV uint32_t vto_ch1_r12_centered(int vdiv_idx);
-/* DAC codes that move CH1 by one header-ADC code. Increasing R164 lowers the ADC. */
-#define VTO_R164_PER_ADC	77
+/* DAC codes that move CH1 by one header-ADC code on this V/div. */
+SR_PRIV int vto_r164_per_adc(int vdiv_idx);
 /* Move a centre R164 code so the measured header zero lands near 0 (byte 128). */
-SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header);
+SR_PRIV uint16_t vto_r164_for_midscale(uint16_t code, double zero_header,
+		int vdiv_idx);
 /*
  * Live R12 word. Always 0. The official app does not rewrite R12 on a
  * V/div change; scaling the 1 V high half by EEPROM gain / 2.26835 railed
