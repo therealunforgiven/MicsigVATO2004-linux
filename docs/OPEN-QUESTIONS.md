@@ -73,8 +73,9 @@ volts-versus-code sweep is the part that is still open.
    mirror). CH1's centre-screen R164 code is `round(zero + coef * 250)`.
    The same 1 V / 2 V cells at position 165 are the capture's `0x7cbd` /
    `0x79b2`. R12 is not rewritten on a V/div change. R241 is written for
-   the eight captured steps. CH2–CH4 offset lanes stay at the init-replay
-   value. 5 mV, 5 V and 10 V still need a live R241 check, and 10 V needs
+   every channel: the eight captured steps, with 5 mV reusing 10 mV and
+   5 V / 10 V reusing 2 V. CH2–CH4 offset lanes stay at the init-replay
+   value. 5 V and 10 V still need a live R241 check, and 10 V needs
    a frame check now that nibble 1 is bracketed.
 
 4. **AC coupling versus ground.** `0x20` in the shift byte is set for DC

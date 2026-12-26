@@ -163,8 +163,9 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 	devc->mode_prog = VTO_MODE_AUTO;
 	devc->r55[3] = VTO_INIT_R55_CH4;
 	devc->r0_prog = VTO_R0_BASE;
-	/* Init replay leaves R241 at the 100 mV words, not the 1 V triple. */
-	devc->r241_vdiv = -1;
+	/* Init replay leaves every channel on the 100 mV R241 triple. */
+	for (ch = 0; ch < VTO_CHANNELS; ch++)
+		devc->r241_prog[ch] = -1;
 	devc->r164_ch1 = 0x7b34;
 	devc->offset_state = 0;
 	devc->reported_rate = vto_delivered_hz(VTO_ACQ_HZ,
@@ -1070,22 +1071,24 @@ static int prog_r241(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
 	uint32_t words[3];
-	int idx;
+	int ch, idx;
 
 	devc = sdi->priv;
-	idx = devc->want[0].vdiv_idx;
-	if (devc->r241_vdiv == idx)
-		return SR_OK;
-	if (!vto_r241_ch1(idx, words)) {
-		sr_warn("No captured R241 words for CH1 V/div index %d. "
-			"Leaving the replay coefficients.", idx);
-		return SR_OK;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		idx = devc->want[ch].vdiv_idx;
+		if (devc->r241_prog[ch] == idx)
+			continue;
+		if (!vto_r241_words(ch, idx, words)) {
+			sr_warn("No R241 words for CH%d V/div index %d. "
+				"Leaving the replay coefficients.", ch + 1, idx);
+			continue;
+		}
+		if (send_fpga(sdi, 241, words, 3) != SR_OK)
+			return SR_ERR_IO;
+		devc->r241_prog[ch] = idx;
+		sr_info("R241 for CH%d V/div index %d: 0x%08x 0x%08x 0x%08x.",
+			ch + 1, idx, words[0], words[1], words[2]);
 	}
-	if (send_fpga(sdi, 241, words, 3) != SR_OK)
-		return SR_ERR_IO;
-	devc->r241_vdiv = idx;
-	sr_info("R241 for CH1 V/div index %d: 0x%08x 0x%08x 0x%08x.",
-		idx, words[0], words[1], words[2]);
 	return SR_OK;
 }
 

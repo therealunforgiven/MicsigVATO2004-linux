@@ -70,7 +70,7 @@ struct dev_context {
 	int level_warned;
 	uint32_t r55[5];
 	uint32_t r0_prog;
-	int r241_vdiv;
+	int r241_prog[VTO_CHANNELS];
 	int header_sent;
 	uint16_t r164_ch1;
 	int offset_state;

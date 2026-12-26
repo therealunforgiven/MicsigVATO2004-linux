@@ -558,8 +558,11 @@ only the follow-ups below. They do not write the EEPROM and do not send
 - The front-end write is the section 19 handshake: R164, R240 `0x22/0x0c`,
   the optional pulse, the idle shift, ADC `0x2A` when the nibble word changes,
   R240 `0x22/0x0a`, R240 `0x22/0x0c`. A V/div change then waits 20 ms, writes
-  the captured R241 words when this step has them, and sends R240 command
-  `0x33`. Register 12 is not written on that V/div path. A bare R164 write
+  R241 for each channel whose range changed, and sends R240 command
+  `0x33`. Register 12 is not written on that V/div path. The init replay
+  leaves every channel on the 100 mV R241 triple (`0x10`/`0x20`/`0x40`/`0x80`).
+  Acquisition start rewrites all four channels. CH1-only rewrites left CH2–CH4
+  on that 100 mV gain, and a 5 V square on CH3 then read about 10x high. A bare R164 write
   during Run does not move CH1: the 26 Dec 2026 capture changed CH1 R164 by
   about 5,000 codes and the header ADC stayed at byte 255. The init replay
   never writes R164 alone. Each R164 write is followed by R240 `0x22/0x0c`,
@@ -700,9 +703,12 @@ update keeps that init lane so CH2 is not pulled off the 5 V code.
 | 7 | 1 V | `0x7cbd` | `0xE0` | 1 | `0x502f522f` | `0x12`, `0x0004`, `0x00001878` |
 | 8 | 2 V | `0x79b2` | `0xE4` | 1 (unchanged) | `0x50475247` | `0x12`, `0x0002`, `0x000019fc` |
 
-R241's first word is `0x10` on the low group and `0x12` from 500 mV up. The
-driver writes these eight triples. 5 mV, 5 V and 10 V were not in the capture,
-so their R241 words stay as the init replay left them. R55 word 0 moves by tens
+R241's first word is `0x10` on the low group and `0x12` from 500 mV up for CH1.
+CH2, CH3 and CH4 use `0x20`/`0x22`, `0x40`/`0x42` and `0x80`/`0x82`. The
+driver writes these eight triples on every channel. 5 mV reuses the 10 mV
+triple, and 5 V and 10 V reuse the 2 V triple, because those steps were not
+in the capture. Leaving the init 100 mV triple on CH2–CH4 made those channels
+read about 10x high. R55 word 0 moves by tens
 of counts, not with the attenuator ratio; it is this session's trigger level,
 and the driver does not paste it in over `triggerlevel`.
 

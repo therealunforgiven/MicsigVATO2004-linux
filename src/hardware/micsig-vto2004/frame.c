@@ -476,6 +476,38 @@ SR_PRIV int vto_r241_ch1(int vdiv_idx, uint32_t w[3])
 	return 0;
 }
 
+SR_PRIV int vto_r241_words(int ch, int vdiv_idx, uint32_t w[3])
+{
+	uint32_t base[3];
+	int src;
+
+	/*
+	 * Init writes one R241 triple per channel: CH1 0x10, CH2 0x20,
+	 * CH3 0x40, CH4 0x80, all with the 100 mV coefficients. The live
+	 * CH1 capture sets bit 0x02 on the high relay group (0x12).
+	 * 5 mV, 5 V and 10 V were not captured. Those ranges reuse the
+	 * nearest captured step in the same group so CH2-CH4 do not keep
+	 * the 100 mV gain after the analog front end has moved.
+	 */
+	if (!w || ch < 0 || ch >= VTO_CHANNELS)
+		return 0;
+	src = vdiv_idx;
+	if (!vto_r241_ch1(src, base)) {
+		if (vdiv_idx == VTO_VDIV_5MV)
+			src = VTO_VDIV_10MV;
+		else if (vdiv_idx == VTO_VDIV_5 || vdiv_idx == VTO_VDIV_10)
+			src = VTO_VDIV_2;
+		else
+			return 0;
+		if (!vto_r241_ch1(src, base))
+			return 0;
+	}
+	w[0] = (base[0] & 0x0fu) | (0x10u << ch);
+	w[1] = base[1];
+	w[2] = base[2];
+	return 1;
+}
+
 static int step_begin(struct vto_io_step *steps, unsigned cap, unsigned *n)
 {
 	if (*n >= cap)
@@ -593,7 +625,11 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 	if (vdiv_diff) {
 		if (!step_wait(steps, cap, &n, 20000))
 			return 0;
-		if (ch1_diff && vto_r241_ch1(to_idx[0], r241)) {
+		for (ch = 0; ch < VTO_CHANNELS; ch++) {
+			if (from_idx[ch] == to_idx[ch])
+				continue;
+			if (!vto_r241_words((int)ch, to_idx[ch], r241))
+				continue;
 			if (!step_fpga(steps, cap, &n, 241, 3, r241))
 				return 0;
 		}

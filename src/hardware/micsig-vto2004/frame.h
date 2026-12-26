@@ -217,6 +217,14 @@ SR_PRIV int vto_r164_in_range(uint16_t code);
 SR_PRIV void vto_r164_pack(uint16_t ch1, uint32_t out[2]);
 /* Captured CH1 R241 words. Returns 0 for ranges the capture did not step. */
 SR_PRIV int vto_r241_ch1(int vdiv_idx, uint32_t w[3]);
+/*
+ * R241 words for one channel. Word 0 selects the channel (CH1 0x10,
+ * CH2 0x20, CH3 0x40, CH4 0x80) and sets bit 0x02 on the high relay
+ * group. Uncaptured 5 mV / 5 V / 10 V steps reuse the nearest captured
+ * coefficients in that group. The init replay leaves every channel on
+ * the 100 mV triple.
+ */
+SR_PRIV int vto_r241_words(int ch, int vdiv_idx, uint32_t w[3]);
 
 enum {
 	VTO_STEP_FPGA = 1,
@@ -248,8 +256,8 @@ SR_PRIV unsigned vto_r164_latch_steps(uint16_t ch1_dac, const uint8_t shift[4],
  * Official-app CH1 V/div sequence. R164 (when have_ch1_dac), then
  * R240 0x22/0x0c, optional relay-only pulse and 3 ms, the idle shift
  * bytes, ADC 0x2A when its word changes, R240 0x22/0x0a, R240 0x22/0x0c.
- * A V/div change then waits 20 ms, writes R241 when this step was captured,
- * and refreshes with R240 0x33. Register 12 is never included.
+ * A V/div change then waits 20 ms, writes R241 for each channel whose
+ * range changed, and refreshes with R240 0x33. Register 12 is never included.
  * Returns 0 when nothing changed or cap is too small.
  */
 SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],

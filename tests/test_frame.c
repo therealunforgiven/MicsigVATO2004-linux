@@ -1038,6 +1038,21 @@ int main(void)
 		expect_int("r241 5V absent", vto_r241_ch1(VTO_VDIV_5, r241), 0);
 		expect_int("r241 10V absent", vto_r241_ch1(VTO_VDIV_10, r241), 0);
 		expect_int("r241 5mV absent", vto_r241_ch1(VTO_VDIV_5MV, r241), 0);
+		expect_int("r241 ch1 1V", vto_r241_words(0, VTO_VDIV_1, r241), 1);
+		expect_int("r241 ch1 1V select", r241[0], 0x12);
+		expect_int("r241 ch2 5V", vto_r241_words(1, VTO_VDIV_5, r241), 1);
+		expect_int("r241 ch2 5V select", r241[0], 0x22);
+		expect_int("r241 ch2 5V w1", r241[1], 0x0002);
+		expect_int("r241 ch3 5V", vto_r241_words(2, VTO_VDIV_5, r241), 1);
+		expect_int("r241 ch3 5V select", r241[0], 0x42);
+		expect_int("r241 ch3 5V not 100mV", r241[1] != 0x0024, 1);
+		expect_int("r241 ch3 10V", vto_r241_words(2, VTO_VDIV_10, r241), 1);
+		expect_int("r241 ch3 10V select", r241[0], 0x42);
+		expect_int("r241 ch4 1V", vto_r241_words(3, VTO_VDIV_1, r241), 1);
+		expect_int("r241 ch4 1V select", r241[0], 0x82);
+		expect_int("r241 ch3 100mV", vto_r241_words(2, VTO_VDIV_100MV, r241), 1);
+		expect_int("r241 ch3 100mV select", r241[0], 0x40);
+		expect_int("r241 ch3 100mV w1", r241[1], 0x0024);
 
 		/* 1 V is in the capture and still must not write R12. */
 		to[0] = VTO_VDIV_1;
@@ -1053,6 +1068,44 @@ int main(void)
 		expect_int("no change",
 			vto_frontend_steps(to, to, shift_to, shift_to,
 				0, 0, 1, steps, 16), 0);
+
+		/* CH3 5 V -> 10 V keeps the 0xEC idle byte and moves nibble 3 to 1.
+		 * R241 must follow CH3, not stay on the init 100 mV triple. */
+		for (i = 0; i < 4; i++) {
+			from[i] = (i == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
+			to[i] = from[i];
+			shift_from[i] = vto_shift_byte(from[i], VTO_COUP_DC, 1);
+			shift_to[i] = shift_from[i];
+		}
+		to[2] = VTO_VDIV_10;
+		shift_to[2] = vto_shift_byte(VTO_VDIV_10, VTO_COUP_DC, 1);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0, 0, 1, steps, 16);
+		saw_r241 = 0;
+		saw_adc = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].reg == 241) {
+				saw_r241 = 1;
+				expect_int("ch3 R241 select", steps[i].w[0], 0x42);
+				expect_int("ch3 R241 w1", steps[i].w[1], 0x0002);
+			}
+			if (steps[i].kind == VTO_STEP_BYTES &&
+					steps[i].aux == VTO_CMD_ADC) {
+				saw_adc = 1;
+				expect_int("ch3 adc hi", steps[i].raw[1], 0x31);
+				expect_int("ch3 adc lo", steps[i].raw[2], 0x31);
+			}
+			if (steps[i].kind == VTO_STEP_BYTES &&
+					steps[i].aux == VTO_CMD_SHIFT) {
+				expect_int("ch3 shift ch1", steps[i].raw[0], 0xe0);
+				expect_int("ch3 shift ch3", steps[i].raw[2], 0xec);
+			}
+		}
+		expect_int("ch3 10V writes R241", saw_r241, 1);
+		expect_int("ch3 10V writes ADC", saw_adc, 1);
+		expect_int("ch3 sample scale",
+			vto_sample_to_volts(55, 10.0, 1.0) > 9.9 &&
+			vto_sample_to_volts(55, 10.0, 1.0) < 10.1, 1);
 	}
 
 	{
