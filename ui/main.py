@@ -233,6 +233,7 @@ class OscilloscopeWindow(QMainWindow):
         self._live_flush_scheduled = False
         self._ring_buf = {}
         self._ring_fill = {}
+        self._ring_rate = 0.0
         self._ring_dir = None
         self._readout = "Ready — choose a test or press Run"
         self._bus = "Decoder off"
@@ -1213,6 +1214,7 @@ class OscilloscopeWindow(QMainWindow):
                 act.setChecked(act.text() == self.buf_cb.currentText())
         self._ring_buf = {}
         self._ring_fill = {}
+        self._ring_rate = 0.0
         self._ring_dir = tempfile.mkdtemp(prefix="scope_ring_")
         self._pan_follow = True
         self.pan_slider.blockSignals(True)
@@ -1262,9 +1264,38 @@ class OscilloscopeWindow(QMainWindow):
             stitched[ch] = mm[:cur_fill]
         return stitched
 
+    def _acquisition_running(self):
+        worker = self.active_worker()
+        return bool(worker is not None and getattr(worker, "running", False))
+
+    def _reset_live_ring(self):
+        """Drop the 1M/5M history while a capture is running.
+
+        Paused and stopped captures keep ``_last_traces`` so the timebase
+        control can still zoom a frozen record. The live ring is cleared only
+        when acquisition is running, so a timebase, sample-rate, or channel
+        change cannot stitch old samples onto the new capture.
+        """
+        if not self._acquisition_running():
+            return
+        mode = self.buf_cb.currentText() if hasattr(self, "buf_cb") else "100k"
+        if mode.startswith("100k"):
+            return
+        self._reset_ring_buffer()
+
     def on_frame(self, traces, rate, from_pan=False):
         if not from_pan:
+            rate_f = float(rate)
+            mode = self.buf_cb.currentText() if hasattr(self, "buf_cb") else "100k"
+            # A new sample rate cannot be appended to samples taken at the
+            # previous rate. Pan and zoom redisplay with from_pan=True and
+            # never reach this reset, so a paused capture stays intact.
+            if (not mode.startswith("100k") and self._ring_rate
+                    and rate_f != float(self._ring_rate)):
+                self._reset_ring_buffer()
             traces = self._append_to_ring(traces)
+            if not mode.startswith("100k"):
+                self._ring_rate = rate_f
             self._last_traces = traces
             self._last_rate = float(rate)
             if self._pan_follow and self.pan_slider.value() != 1000:
@@ -1524,6 +1555,7 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_slider.setValue(self.tb_cb.currentIndex())
         self.tb_slider.blockSignals(False)
         self.push_settings()
+        self._reset_live_ring()
         self._redisplay()
 
     def _set_timebase(self, label):
@@ -2409,6 +2441,11 @@ class OscilloscopeWindow(QMainWindow):
             self._paint_channel_button(index)
         if notify and changed:
             self.push_settings()
+            # A channel turned on mid-stream starts with an empty ring while
+            # the other channels already hold a full buffer. Reset so every
+            # active channel stays the same length. Paused captures keep the
+            # frozen traces for offline zoom.
+            self._reset_live_ring()
             self._redisplay()
 
     def _paint_channel_button(self, index):

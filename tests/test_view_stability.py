@@ -283,6 +283,90 @@ class ViewStabilityTests(unittest.TestCase):
         self.assertEqual(len(stitched["CH1"]), 1_000_000)
         self.assertEqual(float(stitched["CH1"][-1]), 1.0)
 
+    def _fill_live_ring(self, win, n=200_000, rate=50_000_000.0):
+        win.buf_cb.setCurrentText("1M (10x Disk/RAM)")
+        samples = np.linspace(0.0, 5.0, n, dtype=np.float32)
+        win.on_frame({"CH1": samples}, rate)
+        self._app.processEvents()
+        return samples
+
+    def test_live_channel_toggle_resets_the_ring_buffer(self):
+        """A channel enabled while running must not sit in a shorter ring.
+
+        CH1 can already hold a full 1M history. If CH3 starts empty, zooming
+        out draws CH1 across the grid while CH3 occupies only the newest strip.
+        """
+        win = self._window()
+        win.usb_worker.running = True
+        self._fill_live_ring(win)
+        self.assertEqual(win._ring_fill.get("CH1"), 200_000)
+        frozen = win._last_traces
+        win._set_channel_enabled(2, True)
+        self._app.processEvents()
+        self.assertEqual(win._ring_fill, {})
+        self.assertEqual(win._ring_rate, 0.0)
+        # The frozen display record is still the previous capture until the
+        # next live frame arrives.
+        self.assertIs(win._last_traces, frozen)
+
+        win.on_frame({
+            "CH1": np.zeros(80_000, dtype=np.float32),
+            "CH3": np.ones(80_000, dtype=np.float32),
+        }, 50_000_000.0)
+        self._app.processEvents()
+        self.assertEqual(win._ring_fill.get("CH1"), 80_000)
+        self.assertEqual(win._ring_fill.get("CH3"), 80_000)
+        win.usb_worker.running = False
+
+    def test_live_timebase_change_resets_the_ring_buffer(self):
+        win = self._window()
+        win.usb_worker.running = True
+        self._fill_live_ring(win)
+        self.assertEqual(win._ring_fill.get("CH1"), 200_000)
+        win.tb_cb.setCurrentText("2 ms/div")
+        self._app.processEvents()
+        self.assertEqual(win._ring_fill, {})
+        win.usb_worker.running = False
+
+    def test_paused_timebase_change_keeps_the_frozen_capture(self):
+        """Changing ms/div on a stopped capture must zoom, not wipe the record."""
+        win = self._window()
+        win.usb_worker.running = False
+        samples = self._fill_live_ring(win, n=120_000)
+        before = win._last_traces["CH1"]
+        self.assertEqual(len(before), 120_000)
+        win.tb_cb.setCurrentText("200 us/div")
+        self._app.processEvents()
+        self.assertEqual(win._ring_fill.get("CH1"), 120_000)
+        self.assertEqual(len(win._last_traces["CH1"]), 120_000)
+        self.assertAlmostEqual(float(win._last_traces["CH1"][-1]), float(samples[-1]), places=5)
+        # Offline pan still redisplays the frozen record.
+        win.pan_slider.setValue(400)
+        self._app.processEvents()
+        self.assertEqual(len(win._last_traces["CH1"]), 120_000)
+        self.assertFalse(str(win._status).startswith("Display error"), win._status)
+
+    def test_sample_rate_change_resets_the_ring_buffer(self):
+        win = self._window()
+        self._fill_live_ring(win, n=90_000, rate=50_000_000.0)
+        self.assertEqual(win._ring_fill.get("CH1"), 90_000)
+        self.assertEqual(win._ring_rate, 50_000_000.0)
+        win.on_frame({"CH1": np.ones(40_000, dtype=np.float32)}, 25_000_000.0)
+        self._app.processEvents()
+        # Old-rate samples are discarded; the ring holds only the new frame.
+        self.assertEqual(win._ring_fill.get("CH1"), 40_000)
+        self.assertEqual(win._ring_rate, 25_000_000.0)
+        self.assertEqual(len(win._last_traces["CH1"]), 40_000)
+
+    def test_paused_channel_toggle_keeps_the_frozen_capture(self):
+        win = self._window()
+        win.usb_worker.running = False
+        self._fill_live_ring(win, n=70_000)
+        win._set_channel_enabled(2, True)
+        self._app.processEvents()
+        self.assertEqual(win._ring_fill.get("CH1"), 70_000)
+        self.assertEqual(len(win._last_traces["CH1"]), 70_000)
+
     def test_crank_and_100k_buffer_also_hold_the_grid(self):
         win = self._window()
         win.buf_cb.setCurrentText("100k (Live Frame)")
