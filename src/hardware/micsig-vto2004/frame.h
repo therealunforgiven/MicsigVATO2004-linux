@@ -223,6 +223,16 @@ struct vto_io_step {
 };
 
 /*
+ * Init-replay commit that follows every R164 write: R164, R240 0x22/0x0c,
+ * the current shift bytes, R240 0x22/0x0a, R240 0x22/0x0c, 20 ms, R22,
+ * and R240 0x55. The caller writes the captured CH1 R12 word between the
+ * wait and R22. A bare R164 write does not move CH1.
+ * Returns 0 when the code is out of range or cap is too small.
+ */
+SR_PRIV unsigned vto_r164_latch_steps(uint16_t ch1_dac, const uint8_t shift[4],
+		unsigned r240_counter, struct vto_io_step *steps, unsigned cap);
+
+/*
  * Official-app CH1 V/div sequence. R164 (when have_ch1_dac), then
  * R240 0x22/0x0c, optional relay-only pulse and 3 ms, the idle shift
  * bytes, ADC 0x2A when its word changes, R240 0x22/0x0a, R240 0x22/0x0c.

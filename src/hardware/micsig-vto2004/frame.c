@@ -566,6 +566,45 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 	return n;
 }
 
+SR_PRIV unsigned vto_r164_latch_steps(uint16_t ch1_dac, const uint8_t shift[4],
+		unsigned r240_counter, struct vto_io_step *steps, unsigned cap)
+{
+	unsigned n, seq;
+	uint32_t r164[2];
+	uint32_t r22[2];
+	uint32_t word;
+
+	if (!shift || !steps || !cap || !vto_r164_in_range(ch1_dac))
+		return 0;
+
+	n = 0;
+	seq = r240_counter;
+	vto_r164_pack(ch1_dac, r164);
+	if (!step_fpga(steps, cap, &n, 164, 2, r164))
+		return 0;
+	word = vto_r240_pack(seq++, 0x22, 0x0c);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	if (!step_bytes(steps, cap, &n, VTO_CMD_SHIFT, shift))
+		return 0;
+	word = vto_r240_pack(seq++, 0x22, 0x0a);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	word = vto_r240_pack(seq++, 0x22, 0x0c);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	if (!step_wait(steps, cap, &n, 20000))
+		return 0;
+	r22[0] = 0;
+	r22[1] = 0;
+	if (!step_fpga(steps, cap, &n, 22, 2, r22))
+		return 0;
+	word = vto_r240_pack(seq++, 0x55, 0);
+	if (!step_fpga(steps, cap, &n, 240, 1, &word))
+		return 0;
+	return n;
+}
+
 SR_PRIV unsigned vto_depth_commit_steps(uint32_t depth, uint32_t r7,
 		struct vto_reg_step *steps, unsigned cap)
 {

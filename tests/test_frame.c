@@ -1043,6 +1043,31 @@ int main(void)
 				0, 0, 1, steps, 16), 0);
 	}
 
+	{
+		uint8_t shift[4];
+		struct vto_io_step steps[12];
+		unsigned n, i;
+
+		for (i = 0; i < 4; i++)
+			shift[i] = vto_shift_byte(i == 0 ? VTO_VDIV_1 : VTO_VDIV_5,
+					VTO_COUP_DC, 1);
+		n = vto_r164_latch_steps(0x7bb4, shift, 0x20, steps, 12);
+		expect_int("latch step count", n, 8);
+		expect_int("latch R164", steps[0].reg, 164);
+		expect_int("latch R164 ch1", steps[0].w[1] >> 16, 0x7bb4);
+		expect_int("latch R164 ch2", steps[0].w[1] & 0xffff, 0x8187);
+		expect_int("latch open", steps[1].w[0], 0x8020220c);
+		expect_int("latch shift", steps[2].raw[0], 0xe0);
+		expect_int("latch 220a", steps[3].w[0], 0x8021220a);
+		expect_int("latch 220c", steps[4].w[0], 0x8022220c);
+		expect_int("latch wait", steps[5].kind == VTO_STEP_WAIT &&
+			steps[5].aux == 20000, 1);
+		expect_int("latch R22", steps[6].reg, 22);
+		expect_int("latch update", steps[7].w[0], 0x80235500);
+		expect_int("latch rejects bare range",
+			vto_r164_latch_steps(0x1000, shift, 0x20, steps, 12), 0);
+	}
+
 	test_battery();
 
 	if (g_failed) {

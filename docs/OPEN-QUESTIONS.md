@@ -115,8 +115,11 @@ volts-versus-code sweep is the part that is still open.
 9. **Per-unit calibration.** A valid factory or user EEPROM block replaces
     the CH1 offset DAC for every offered V/div (`round(zero + coef * 250)`).
     The Dec 2026 app does not write R12 when V/div changes, and scaling R12
-    from the EEPROM gain railed 500 mV and 10 V, so the driver leaves R12 at
-    the init replay. The gain floats are still parsed. R241 words are known
+    from the EEPROM gain railed 500 mV and 10 V, so the V/div path leaves R12
+    at the init replay. A CH1 offset correction does rewrite the captured CH1
+    R12 word for 1 V, 2 V, and 5 V, because the init replay writes that word
+    about 20 ms after every R164 change. A bare R164 write does not move CH1.
+    The gain floats are still parsed. R241 words are known
     for 10 mV through 2 V only. CH2–CH4 offset DACs are parsed and not rewritten.
 
 10. **Header words 14 and 18–31**, register 244's coefficient sets, and the

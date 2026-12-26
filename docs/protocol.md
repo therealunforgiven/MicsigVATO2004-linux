@@ -559,7 +559,15 @@ only the follow-ups below. They do not write the EEPROM and do not send
   the optional pulse, the idle shift, ADC `0x2A` when the nibble word changes,
   R240 `0x22/0x0a`, R240 `0x22/0x0c`. A V/div change then waits 20 ms, writes
   the captured R241 words when this step has them, and sends R240 command
-  `0x33`. Register 12 is not written. The gain-ratio R12 word (1 V high half
+  `0x33`. Register 12 is not written on that V/div path. A bare R164 write
+  during Run does not move CH1: the 26 Dec 2026 capture changed CH1 R164 by
+  about 5,000 codes and the header ADC stayed at byte 255. The init replay
+  never writes R164 alone. Each R164 write is followed by R240 `0x22/0x0c`,
+  the shift bytes, R240 `0x22/0x0a`, R240 `0x22/0x0c`, then about 20 ms later
+  R12 and R22, and the group ends with R240 `0x55`. R165 is not written.
+  CH2's R164 lane stays at the init value `0x8187`, and an open CH2 uses the
+  full header range (bytes 0 and 255). If CH1's 0 V is away from header ADC 0,
+  the driver commits a measured R164 correction with that same latch. The gain-ratio R12 word (1 V high half
   `0x0917` times EEPROM gain / 2.26835, low half `0x91CC`) railed a 500 mV/div
   trace to about −102 V and a 10 V/div trace to about −371 V. The init replay
   still contains its own 1 V / 2 V / 5 V R12 words; a later V/div change leaves
