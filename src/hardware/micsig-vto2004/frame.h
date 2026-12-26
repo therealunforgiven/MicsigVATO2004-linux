@@ -258,12 +258,15 @@ SR_PRIV unsigned vto_r164_latch_steps(uint16_t ch1_dac, const uint8_t shift[4],
  * bytes, ADC 0x2A when its word changes, R240 0x22/0x0a, R240 0x22/0x0c.
  * A V/div change then waits 20 ms, writes R241 for each channel whose
  * range changed, and refreshes with R240 0x33. Register 12 is never included.
+ * force_relay pulses every channel into the requested group even when the
+ * software V/div already matches. The init replay pulses CH1 high (0x80)
+ * and CH2-CH4 low (0x40), so a later 5 V idle byte does not move those relays.
  * Returns 0 when nothing changed or cap is too small.
  */
 SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 		const uint8_t shift_from[4], const uint8_t shift_to[4],
 		uint16_t ch1_dac, int have_ch1_dac, unsigned r240_counter,
-		struct vto_io_step *steps, unsigned cap);
+		int force_relay, struct vto_io_step *steps, unsigned cap);
 
 /*
  * One FPGA write in the depth-commit sequence. Register 1 is never

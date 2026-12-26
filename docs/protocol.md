@@ -555,7 +555,11 @@ only the follow-ups below. They do not write the EEPROM and do not send
   idle byte is `0xC0 | gain | DC | off`. Crossing the low group (5–200 mV) and
   the high group (500 mV–10 V) sends relay-only bytes (`0x40` or `0x80` for
   every channel), waits 3 ms, then sends the idle byte. 1 V / 2 V / 5 V stay
-  inside the high group, so those steps do not pulse.
+  inside the high group, so those steps do not pulse. The init replay's only
+  relay pulse is `80 40 40 40`: CH1 high, CH2–CH4 low. The later `ecececec`
+  idle bytes do not move those relays. Acquisition start therefore pulses
+  every channel into the requested group before the first frame. Without that
+  pulse, CH3 at 5 V/div railed the header ADC to bytes 0 and 255.
 - The front-end write is the section 19 handshake: R164, R240 `0x22/0x0c`,
   the optional pulse, the idle shift, ADC `0x2A` when the nibble word changes,
   R240 `0x22/0x0a`, R240 `0x22/0x0c`. A V/div change then waits 20 ms, writes

@@ -771,6 +771,9 @@ SR_PRIV int vto_dev_open(struct sr_dev_inst *sdi)
 init_regs:
 	if (replay_init(sdi) != SR_OK)
 		goto err;
+	/* Init pulses CH1 high and CH2-CH4 low. The next acquisition must
+	 * pulse every channel into the requested V/div relay group. */
+	devc->relay_latched = 0;
 	/*
 	 * The blob's last R240 is 0x55, not Stop, and its last Run is
 	 * still in effect. Stop and drain before anything reads EP6.
@@ -830,10 +833,17 @@ static int prog_frontend(const struct sr_dev_inst *sdi)
 				"Leaving the offset DAC. R12 is not rewritten.");
 	}
 	n = vto_frontend_steps(from_idx, to_idx, shift_from, shift_to,
-			dac, have, devc->r240_next, steps, 16);
+			dac, have, devc->r240_next, !devc->relay_latched, steps, 16);
 	if (!n)
 		return SR_OK;
-	if (to_idx[0] != from_idx[0])
+	if (!devc->relay_latched)
+		sr_info("Front-end relay latch: pulse %02x %02x %02x %02x, "
+			"R240 0x220c / shift / ADC / 0x220a / 0x220c.",
+			vto_relay_pulse_byte(to_idx[0]),
+			vto_relay_pulse_byte(to_idx[1]),
+			vto_relay_pulse_byte(to_idx[2]),
+			vto_relay_pulse_byte(to_idx[3]));
+	else if (to_idx[0] != from_idx[0])
 		sr_info("CH1 V/div front end: R164 hi=0x%04x, "
 			"R240 0x220c / shift / ADC / 0x220a / 0x220c. "
 			"R12 is left at the init value.",
@@ -861,6 +871,7 @@ static int prog_frontend(const struct sr_dev_inst *sdi)
 		if (s->reg == 240)
 			devc->r240_next = ((s->w[0] >> 16) & 0x7fffu) + 1u;
 	}
+	devc->relay_latched = 1;
 	return SR_OK;
 }
 
@@ -1935,6 +1946,9 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	 */
 	if (stop_and_resync(sdi) != SR_OK)
 		return SR_ERR_IO;
+	/* Each Run follows Stop. Pulse the relays again so CH2-CH4 cannot
+	 * stay in the init low group while the requested range is 5 V or 10 V. */
+	devc->relay_latched = 0;
 	ret = apply_settings(sdi);
 	if (ret != SR_OK)
 		return ret;

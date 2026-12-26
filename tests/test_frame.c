@@ -955,13 +955,13 @@ int main(void)
 		shift_from[0] = vto_shift_byte(VTO_VDIV_200MV, VTO_COUP_DC, 1);
 		shift_to[0] = vto_shift_byte(VTO_VDIV_500MV, VTO_COUP_DC, 1);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7e42, 1, 0x10, steps, 16);
+				0x7e42, 1, 0x10, 0, steps, 16);
 		expect_int("cross step count", n, 11);
 		expect_int("cross tiny cap",
 			vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7e42, 1, 0x10, steps, 4), 0);
+				0x7e42, 1, 0x10, 0, steps, 4), 0);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7e42, 1, 0x10, steps, 16);
+				0x7e42, 1, 0x10, 0, steps, 16);
 		expect_int("cross R164", steps[0].kind == VTO_STEP_FPGA &&
 			steps[0].reg == 164, 1);
 		expect_int("cross R164 ch1", steps[0].w[1] >> 16, 0x7e42);
@@ -1007,7 +1007,7 @@ int main(void)
 		shift_from[0] = vto_shift_byte(VTO_VDIV_20MV, VTO_COUP_DC, 1);
 		shift_to[0] = vto_shift_byte(VTO_VDIV_50MV, VTO_COUP_DC, 1);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7845, 1, 0x20, steps, 16);
+				0x7845, 1, 0x20, 0, steps, 16);
 		saw_adc = 0;
 		saw_r12 = 0;
 		saw_r164 = 0;
@@ -1058,7 +1058,7 @@ int main(void)
 		to[0] = VTO_VDIV_1;
 		shift_to[0] = vto_shift_byte(VTO_VDIV_1, VTO_COUP_DC, 1);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0x7cbd, 1, 1, steps, 16);
+				0x7cbd, 1, 1, 0, steps, 16);
 		saw_r12 = 0;
 		for (i = 0; i < n; i++) {
 			if (steps[i].reg == 12)
@@ -1067,7 +1067,7 @@ int main(void)
 		expect_int("1V live skips R12", saw_r12, 0);
 		expect_int("no change",
 			vto_frontend_steps(to, to, shift_to, shift_to,
-				0, 0, 1, steps, 16), 0);
+				0, 0, 1, 0, steps, 16), 0);
 
 		/* CH3 5 V -> 10 V keeps the 0xEC idle byte and moves nibble 3 to 1.
 		 * R241 must follow CH3, not stay on the init 100 mV triple. */
@@ -1080,7 +1080,7 @@ int main(void)
 		to[2] = VTO_VDIV_10;
 		shift_to[2] = vto_shift_byte(VTO_VDIV_10, VTO_COUP_DC, 1);
 		n = vto_frontend_steps(from, to, shift_from, shift_to,
-				0, 0, 1, steps, 16);
+				0, 0, 1, 0, steps, 16);
 		saw_r241 = 0;
 		saw_adc = 0;
 		for (i = 0; i < n; i++) {
@@ -1103,6 +1103,42 @@ int main(void)
 		}
 		expect_int("ch3 10V writes R241", saw_r241, 1);
 		expect_int("ch3 10V writes ADC", saw_adc, 1);
+		saw_r164 = 0;
+		for (i = 0; i < n; i++) {
+			if (steps[i].kind == VTO_STEP_BYTES &&
+					steps[i].aux == VTO_CMD_SHIFT &&
+					steps[i].raw[0] == 0x80 &&
+					steps[i].raw[2] == 0x80)
+				saw_r164 = 1;
+		}
+		expect_int("ch3 5V to 10V skips relay", saw_r164, 0);
+
+		/* Startup must pulse CH2-CH4 into the high group even when the
+		 * software range already matches the init 5 V assumption.
+		 * Init left those relays in the low group (pulse 80 40 40 40). */
+		for (i = 0; i < 4; i++) {
+			from[i] = to[i] = (i == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
+			shift_from[i] = shift_to[i] =
+				vto_shift_byte(to[i], VTO_COUP_DC, i == 2);
+		}
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0, 0, 1, 1, steps, 16);
+		expect_int("startup latch emits steps", n > 0, 1);
+		expect_int("startup pulse", steps[1].kind == VTO_STEP_BYTES &&
+			steps[1].aux == VTO_CMD_SHIFT, 1);
+		expect_int("startup pulse ch1", steps[1].raw[0], 0x80);
+		expect_int("startup pulse ch2", steps[1].raw[1], 0x80);
+		expect_int("startup pulse ch3", steps[1].raw[2], 0x80);
+		expect_int("startup pulse ch4", steps[1].raw[3], 0x80);
+		expect_int("startup wait", steps[2].kind == VTO_STEP_WAIT &&
+			steps[2].aux == 3000, 1);
+
+		to[2] = VTO_VDIV_10;
+		shift_to[2] = vto_shift_byte(VTO_VDIV_10, VTO_COUP_DC, 1);
+		n = vto_frontend_steps(from, to, shift_from, shift_to,
+				0, 0, 1, 1, steps, 16);
+		expect_int("startup 10V pulse ch3", steps[1].raw[2], 0x80);
+		expect_int("startup 10V pulse ch4", steps[1].raw[3], 0x80);
 		expect_int("ch3 sample scale",
 			vto_sample_to_volts(55, 10.0, 1.0) > 9.9 &&
 			vto_sample_to_volts(55, 10.0, 1.0) < 10.1, 1);

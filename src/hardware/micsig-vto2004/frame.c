@@ -588,7 +588,7 @@ static int step_wait(struct vto_io_step *steps, unsigned cap, unsigned *n,
 SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 		const uint8_t shift_from[4], const uint8_t shift_to[4],
 		uint16_t ch1_dac, int have_ch1_dac, unsigned r240_counter,
-		struct vto_io_step *steps, unsigned cap)
+		int force_relay, struct vto_io_step *steps, unsigned cap)
 {
 	unsigned n, ch, seq;
 	int cross, shift_diff, vdiv_diff, ch1_diff;
@@ -601,7 +601,7 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 
 	adc_from = vto_adc_2a(from_idx);
 	adc_to = vto_adc_2a(to_idx);
-	cross = 0;
+	cross = force_relay ? 1 : 0;
 	shift_diff = 0;
 	vdiv_diff = 0;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
@@ -614,7 +614,7 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 		pulse[ch] = vto_relay_pulse_byte(to_idx[ch]);
 	}
 	ch1_diff = from_idx[0] != to_idx[0];
-	if (!vdiv_diff && !shift_diff && adc_from == adc_to && !cross)
+	if (!force_relay && !vdiv_diff && !shift_diff && adc_from == adc_to && !cross)
 		return 0;
 
 	n = 0;
@@ -637,7 +637,7 @@ SR_PRIV unsigned vto_frontend_steps(const int from_idx[4], const int to_idx[4],
 	}
 	if (!step_bytes(steps, cap, &n, VTO_CMD_SHIFT, shift_to))
 		return 0;
-	if (adc_from != adc_to) {
+	if (force_relay || adc_from != adc_to) {
 		adc_raw[0] = 0x2a;
 		adc_raw[1] = (uint8_t)(adc_to >> 8);
 		adc_raw[2] = (uint8_t)adc_to;
