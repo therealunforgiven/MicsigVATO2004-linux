@@ -115,6 +115,9 @@ struct vto_frame_info {
 	int n_ch;
 	uint32_t wave_len;
 	uint16_t frame_counter;
+	/* Header words 6..9: low byte min-128, high byte max-128. */
+	int adc_min[VTO_CHANNELS];
+	int adc_max[VTO_CHANNELS];
 };
 
 SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
@@ -153,7 +156,7 @@ struct vto_cal {
 SR_PRIV unsigned vto_vdiv_count(void);
 SR_PRIV const struct vto_vdiv_info *vto_vdiv_get(unsigned idx);
 SR_PRIV double vto_vdiv_volts(int vdiv_idx);
-/* Per-range vertical gain trim for ranges without captured R241 words (5 V, 10 V). */
+/* Always 1. The 5 V and 10 V software trims shrank an unclipped 10 V/div reading. */
 SR_PRIV double vto_vdiv_scale(int vdiv_idx);
 /* Match num/den even when the fraction is reduced (1/5 == 200 mV). */
 SR_PRIV int vto_vdiv_find(uint64_t num, uint64_t den);

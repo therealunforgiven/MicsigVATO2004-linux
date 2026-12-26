@@ -1204,19 +1204,31 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			continue;
 		if (ch >= info.n_ch)
 			break;
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx) *
-			vto_vdiv_scale(devc->want[ch].vdiv_idx);
-		for (i = 0; i < n; i++) {
-			int16_t s;
+		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
+		{
+			int16_t raw_min = 32767;
+			int16_t raw_max = -32768;
 
-			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
-					ch, i, info.wave_len, &s) != 0) {
-				sr_err("Sample %u of slot %d is outside the frame.",
-					i, ch);
-				return SR_ERR_DATA;
+			for (i = 0; i < n; i++) {
+				int16_t s;
+
+				if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+						ch, i, info.wave_len, &s) != 0) {
+					sr_err("Sample %u of slot %d is outside the frame.",
+						i, ch);
+					return SR_ERR_DATA;
+				}
+				if (s < raw_min)
+					raw_min = s;
+				if (s > raw_max)
+					raw_max = s;
+				devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
+						(double)devc->want[ch].probe);
 			}
-			devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
-					(double)devc->want[ch].probe);
+			if (devc->frames_got == 0)
+				sr_info("CH%d raw counts min %d max %d, header ADC min %d max %d.",
+					ch + 1, raw_min, raw_max,
+					info.adc_min[ch], info.adc_max[ch]);
 		}
 		send_analog(sdi, devc->ch[ch], devc->samples, n,
 				devc->want[ch].coupling);

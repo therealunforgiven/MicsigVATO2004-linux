@@ -75,6 +75,10 @@ SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
 	info->n_ch = channel_count(w[1]);
 	info->wave_len = rd_le32_pair(buf + 4);
 	info->frame_counter = w[16];
+	for (i = 0; i < VTO_CHANNELS; i++) {
+		info->adc_min[i] = (int)(w[6 + i] & 0xff) - 128;
+		info->adc_max[i] = (int)(w[6 + i] >> 8) - 128;
+	}
 
 	if (info->wave_len > VTO_MAX_SAMPLES)
 		return -1;
@@ -191,15 +195,13 @@ SR_PRIV double vto_vdiv_volts(int vdiv_idx)
 SR_PRIV double vto_vdiv_scale(int vdiv_idx)
 {
 	/*
-	 * 5 V and 10 V were absent from the R241 capture, so the FPGA retains
-	 * the 1 V R241 digital gain. On a 3.00 Vpp square wave (2.91 Vpp at 1 V),
-	 * unscaled 5 V reads 8.18 Vpp (9 counts) and 10 V reads 9.09 Vpp (5 counts).
-	 * Trim those two ranges to match the 3.00 Vpp reference (~2.97 V and ~3.03 V).
+	 * The 26 Dec 2026 10 V/div sweep of a 5.0 V square landed near
+	 * 29 counts, about 55 counts/div, once this trim was removed.
+	 * The old 4/11 and 1/3 factors shrank that unclipped reading.
+	 * 5 V/div still needs its own R241 words; a software trim does
+	 * not replace them. vdiv_idx is unused while every range is 1.
 	 */
-	if (vdiv_idx == VTO_VDIV_5)
-		return 4.0 / 11.0;
-	if (vdiv_idx == VTO_VDIV_10)
-		return 1.0 / 3.0;
+	(void)vdiv_idx;
 	return 1.0;
 }
 

@@ -498,8 +498,8 @@ int main(void)
 	/* Vertical gain trim for 5 V and 10 V ranges (missing from R241 capture). */
 	expect_near("scale 1V", vto_vdiv_scale(VTO_VDIV_1), 1.0);
 	expect_near("scale 2V", vto_vdiv_scale(VTO_VDIV_2), 1.0);
-	expect_near("scale 5V", vto_vdiv_scale(VTO_VDIV_5), 4.0 / 11.0);
-	expect_near("scale 10V", vto_vdiv_scale(VTO_VDIV_10), 1.0 / 3.0);
+	expect_near("scale 5V", vto_vdiv_scale(VTO_VDIV_5), 1.0);
+	expect_near("scale 10V", vto_vdiv_scale(VTO_VDIV_10), 1.0);
 
 	coup[0] = coup[1] = coup[2] = coup[3] = VTO_COUP_DC;
 	expect_int("r0 dc", vto_r0_with_gnd(VTO_R0_BASE, coup), VTO_R0_BASE);
@@ -526,6 +526,10 @@ int main(void)
 	expect_int("wave_len", info.wave_len, 4);
 	expect_int("wave valid", info.wave_valid, 1);
 	expect_int("counter", info.frame_counter, 16);
+	put_u16(buf, 12, (unsigned)(uint16_t)((0x80 << 8) | 0x40));
+	expect_int("reparse adc", vto_frame_parse(buf, VTO_FRAME_BYTES, &info), 0);
+	expect_int("adc min ch1", info.adc_min[0], 0x40 - 128);
+	expect_int("adc max ch1", info.adc_max[0], 0x80 - 128);
 	expect_int("s0", vto_frame_sample(buf, 0, 0), 55);
 	expect_int("s1", vto_frame_sample(buf, 0, 1), -55);
 	expect_int("s3", vto_frame_sample(buf, 0, 3), 12);
