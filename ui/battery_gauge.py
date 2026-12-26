@@ -8,9 +8,11 @@ from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtWidgets import QWidget
 
 BATTERY_NONE = 110
-LOW_PCT = 20
+LOW_PCT = 30
 MID_PCT = 50
+WARNING_PCT = 25
 CRITICAL_PCT = 10
+LOCKED_NOTICE_LIMIT = 3
 GAUGE_HEIGHT = 28
 
 COLOR_HEALTHY = QColor("#3FB950")
@@ -58,18 +60,68 @@ def battery_label(level, charging=False):
     return f"BAT {pct}%"
 
 
+def _pct_or_none(level):
+    if level is None:
+        return None
+    try:
+        return int(level)
+    except (TypeError, ValueError):
+        return None
+
+
+def battery_needs_charge_warning(level, charging, present):
+    """True when a live reading is at or below the 25% warning stage."""
+    pct = _pct_or_none(level)
+    return bool(present) and not charging and pct is not None and 0 <= pct <= WARNING_PCT
+
+
+def battery_blocks_run(level, charging, present):
+    """True when a live reading is at or below the 10% hard-stop stage."""
+    pct = _pct_or_none(level)
+    return bool(present) and not charging and pct is not None and 0 <= pct <= CRITICAL_PCT
+
+
+def warning_text(level):
+    pct = int(level)
+    return (
+        f"The scope battery is at {pct}%. Please charge it soon so a capture "
+        "does not run the pack down."
+    )
+
+
 def critical_warning_text(level):
     pct = int(level)
     return (
-        f"The scope battery is at {pct}%. That is way below where the battery "
-        "should be. Please charge to at least 50% and come back."
+        f"The scope battery is at {pct}%. Capture was stopped to protect the "
+        "battery. Run is locked for battery protection until the scope is "
+        "plugged in or charging, or the battery is back above "
+        f"{CRITICAL_PCT}%. This is not a software lockup. You can dismiss this "
+        "popup; Run stays locked. This safety lockout cannot be turned off. "
+        "Please charge to at least 50% and come back."
+    )
+
+
+def run_locked_notice_text(level):
+    pct = int(level)
+    return (
+        f"Run is still locked for battery protection. The scope battery is at "
+        f"{pct}%. This is not a software lockup. Plug in the charger or charge "
+        f"above {CRITICAL_PCT}% to resume. You can dismiss this notice; Run "
+        "stays locked, and this safety lockout cannot be turned off."
+    )
+
+
+def run_locked_status_text():
+    return (
+        f"Run locked (battery <= {CRITICAL_PCT}% — plug in to resume)"
     )
 
 
 class BatteryWarningState:
-    """Show the 10% dialog once per discharge dip, never on every poll."""
+    """Show a threshold dialog once per discharge dip, never on every poll."""
 
-    def __init__(self):
+    def __init__(self, threshold=WARNING_PCT):
+        self.threshold = int(threshold)
         self._armed = True
         self._visible = False
 
@@ -81,9 +133,15 @@ class BatteryWarningState:
         self._visible = False
         self._armed = False
 
+    def disarm(self):
+        """Keep this stage quiet for the rest of the current dip."""
+        self._visible = False
+        self._armed = False
+
     def update(self, level, charging, present):
-        if not present or charging or level is None or int(level) > CRITICAL_PCT:
-            if charging or (present and level is not None and int(level) > CRITICAL_PCT):
+        pct = _pct_or_none(level)
+        if not present or charging or pct is None or pct > self.threshold:
+            if charging or (present and pct is not None and pct > self.threshold):
                 self._armed = True
             self._visible = False
             return False

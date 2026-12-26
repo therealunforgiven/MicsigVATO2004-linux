@@ -82,10 +82,17 @@ from reference_math import (
 )
 from app_icon import apply_app_icon, apply_window_icon, apply_windows_app_id
 from battery_gauge import (
+    CRITICAL_PCT,
     GAUGE_HEIGHT,
+    LOCKED_NOTICE_LIMIT,
+    WARNING_PCT,
     BatteryBorderGauge,
     BatteryWarningState,
+    battery_blocks_run,
     critical_warning_text,
+    run_locked_notice_text,
+    run_locked_status_text,
+    warning_text,
 )
 from driver_api import (
     SOURCE_HANTEK,
@@ -271,8 +278,13 @@ class OscilloscopeWindow(QMainWindow):
         self._secondary_timer.setInterval(33)
         self._secondary_timer.timeout.connect(self._paint_secondary_views)
         self._secondary_timer.start()
-        self._battery_warn = BatteryWarningState()
+        self._battery_warn = BatteryWarningState(WARNING_PCT)
+        self._battery_crit = BatteryWarningState(CRITICAL_PCT)
         self._battery_dlg = None
+        self._battery_dlg_stage = None
+        self._last_battery = None
+        self._battery_recheck = False
+        self._battery_lock_notices = 0
 
         self._docks = {}
         self._build_central()
@@ -1094,7 +1106,7 @@ class OscilloscopeWindow(QMainWindow):
                     act.setChecked(act.text() == self.hw_cb.currentText())
             if hasattr(self, "battery_gauge"):
                 self.battery_gauge.clear()
-                self._battery_warn.reset()
+                self._reset_battery_protection()
             if was:
                 self.start_acq()
         finally:
@@ -1118,6 +1130,7 @@ class OscilloscopeWindow(QMainWindow):
             worker.update_settings(cfg)
 
     def start_acq(self):
+        recheck = self._battery_run_lockout()
         self.push_settings()
         worker = self.active_worker()
         if worker.isRunning():
@@ -1130,16 +1143,25 @@ class OscilloscopeWindow(QMainWindow):
                 worker.running = True
             if hasattr(worker, "paused"):
                 worker.paused = False
-            return
-        # Arm before start() so stop() during thread startup is not undone
-        # by run() forcing the flag back on.
-        worker.running = True
-        if hasattr(worker, "paused"):
-            worker.paused = False
-        worker.start()
+        else:
+            # Arm before start() so stop() during thread startup is not undone
+            # by run() forcing the flag back on.
+            worker.running = True
+            if hasattr(worker, "paused"):
+                worker.paused = False
+            worker.start()
+        if recheck:
+            # Pause stops EP4 battery polls, so Run after a 10% stop starts a
+            # short recheck. The next reading either clears the lockout or
+            # stops capture again.
+            self._battery_recheck = True
+            self._status = "Checking scope battery before run…"
+            self._refresh_status()
+            self._show_run_locked_notice()
 
     def stop_acq(self):
         self._pending_live_frame = None
+        self._battery_recheck = False
         for worker in self._all_workers():
             pause = getattr(worker, "pause", None)
             if pause is not None:
@@ -1148,10 +1170,7 @@ class OscilloscopeWindow(QMainWindow):
                 worker.stop()
         if hasattr(self, "battery_gauge"):
             self.battery_gauge.clear()
-        self._battery_warn.reset()
-        if self._battery_dlg is not None:
-            self._battery_dlg.close()
-            self._battery_dlg = None
+        self._reset_battery_protection()
         self._status = "Stopping…"
         self._refresh_status()
 
@@ -1518,32 +1537,119 @@ class OscilloscopeWindow(QMainWindow):
         present = bool(reading.get("present"))
         level = reading.get("level")
         charging = bool(reading.get("charging"))
+        self._last_battery = {
+            "level": level,
+            "charging": charging,
+            "present": present,
+        }
         self.battery_gauge.set_reading(level, charging, present)
         if charging or not present:
-            if self._battery_dlg is not None:
-                self._battery_dlg.close()
-                self._battery_dlg = None
-        if self._battery_warn.update(level, charging, present):
-            self._show_critical_battery(level)
+            self._close_battery_dialogs()
+            self._battery_recheck = False
+            self._battery_lock_notices = 0
+        crit = self._battery_crit.update(level, charging, present)
+        warn = self._battery_warn.update(level, charging, present)
+        if battery_blocks_run(level, charging, present):
+            self._stop_capture_for_battery(level)
+            if crit:
+                self._battery_warn.disarm()
+                self._battery_lock_notices = 0
+                self._show_battery_dialog("critical", level)
+            self._battery_recheck = False
+        else:
+            self._battery_recheck = False
+            if not battery_blocks_run(level, charging, present):
+                self._battery_lock_notices = 0
+            if warn:
+                self._show_battery_dialog("warning", level)
+        self._refresh_status()
         self.battery_gauge.raise_()
 
-    def _show_critical_battery(self, level):
+    def _battery_run_lockout(self):
+        if self.active_worker() is not self.usb_worker:
+            return False
+        reading = self._last_battery
+        if not reading:
+            return False
+        return battery_blocks_run(
+            reading.get("level"),
+            bool(reading.get("charging")),
+            bool(reading.get("present")),
+        )
+
+    def _stop_capture_for_battery(self, level):
+        """Pause live USB capture without clearing the last battery reading."""
+        self._pending_live_frame = None
+        worker = self.usb_worker
+        pause = getattr(worker, "pause", None)
+        if pause is not None:
+            pause()
+        else:
+            worker.running = False
+        try:
+            pct = int(level)
+        except (TypeError, ValueError):
+            pct = CRITICAL_PCT
+        self._status = (
+            f"Stopped: battery at {pct}%. Charge above {CRITICAL_PCT}% or plug in."
+        )
+        self._refresh_status()
+
+    def _show_run_locked_notice(self):
+        if not self._battery_run_lockout():
+            return
+        if self._battery_lock_notices >= LOCKED_NOTICE_LIMIT:
+            self._refresh_status()
+            return
+        reading = self._last_battery or {}
+        level = reading.get("level", CRITICAL_PCT)
+        self._battery_lock_notices += 1
+        self._show_battery_dialog("locked", level)
+
+    def _reset_battery_protection(self):
+        self._battery_warn.reset()
+        self._battery_crit.reset()
+        self._last_battery = None
+        self._battery_recheck = False
+        self._battery_lock_notices = 0
+        self._close_battery_dialogs()
+
+    def _close_battery_dialogs(self):
         if self._battery_dlg is not None:
             self._battery_dlg.close()
+            self._battery_dlg = None
+        self._battery_dlg_stage = None
+
+    def _show_battery_dialog(self, stage, level):
+        self._close_battery_dialogs()
         box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
+        box.setIcon(
+            QMessageBox.Icon.Critical if stage == "critical" else QMessageBox.Icon.Warning
+        )
         box.setWindowTitle("Scope battery")
-        box.setText(critical_warning_text(level))
+        if stage == "critical":
+            box.setText(critical_warning_text(level))
+        elif stage == "locked":
+            box.setText(run_locked_notice_text(level))
+        else:
+            box.setText(warning_text(level))
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.setModal(False)
-        box.finished.connect(lambda _result: self._battery_warn.dismiss())
+        if stage == "critical":
+            box.finished.connect(lambda _result: self._battery_crit.dismiss())
+        elif stage == "locked":
+            box.finished.connect(lambda _result: None)
+        else:
+            box.finished.connect(lambda _result: self._battery_warn.dismiss())
         box.show()
         self._battery_dlg = box
+        self._battery_dlg_stage = stage
 
     def _refresh_status(self):
         if not hasattr(self, "status_lbl"):
             return
-        parts = [self._readout, self._bus, self._rulers, self._status]
+        lock = run_locked_status_text() if self._battery_run_lockout() else ""
+        parts = [self._readout, self._bus, self._rulers, self._status, lock]
         self.status_lbl.setText("    |    ".join(part for part in parts if part))
 
     # ----- view controls ------------------------------------------------
