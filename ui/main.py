@@ -448,7 +448,7 @@ class OscilloscopeWindow(QMainWindow):
         self.hw_cb = QComboBox()
         self.hw_cb.blockSignals(True)
         self.hw_cb.addItems(list(SOURCES))
-        self.hw_cb.setCurrentText("Simulator")
+        self.hw_cb.setCurrentText(SOURCE_MICSIG)
         self.hw_cb.blockSignals(False)
         self.hw_cb.currentTextChanged.connect(self._on_hw_changed)
         lay.addWidget(self.hw_cb)
@@ -493,7 +493,7 @@ class OscilloscopeWindow(QMainWindow):
             cp.currentTextChanged.connect(self.push_settings)
             pr = QComboBox()
             pr.addItems(list(PROBE_SCALES.keys()))
-            pr.setCurrentText("x10 (10:1)")
+            pr.setCurrentText("x1 (1:1)")
             pr.currentTextChanged.connect(self.push_settings)
             label = QLineEdit()
             label.setPlaceholderText("signal")
@@ -1229,13 +1229,18 @@ class OscilloscopeWindow(QMainWindow):
             self._reset_ring_buffer()
         stitched = {}
         for ch, arr in traces.items():
-            arr32 = np.asarray(arr, dtype=np.float32)
-            n_new = len(arr32)
-            if ch not in self._ring_buf:
+            arr32 = np.asarray(arr, dtype=np.float32).reshape(-1)
+            n_new = int(len(arr32))
+            mm = self._ring_buf.get(ch)
+            if mm is None or int(getattr(mm, "shape", (0,))[0]) != cap:
                 mm_path = os.path.join(self._ring_dir, f"{ch}.dat")
-                self._ring_buf[ch] = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(cap,))
-            cur_fill = self._ring_fill.get(ch, 0)
-            mm = self._ring_buf[ch]
+                mm = np.memmap(mm_path, dtype=np.float32, mode="w+", shape=(cap,))
+                self._ring_buf[ch] = mm
+                self._ring_fill[ch] = 0
+            cur_fill = int(self._ring_fill.get(ch, 0))
+            if n_new <= 0:
+                stitched[ch] = mm[:cur_fill]
+                continue
             if n_new >= cap:
                 mm[:] = arr32[-cap:]
                 cur_fill = cap
@@ -1243,8 +1248,14 @@ class OscilloscopeWindow(QMainWindow):
                 mm[cur_fill:cur_fill + n_new] = arr32
                 cur_fill += n_new
             else:
-                shift = (cur_fill + n_new) - cap
-                mm[:cap - shift] = mm[shift:cur_fill]
+                # The buffer is not always full when a later frame is longer.
+                # Enabling another channel can change the live sample count, so
+                # drop only the overflow and keep the newest ``cap`` samples.
+                overflow = (cur_fill + n_new) - cap
+                keep = cur_fill - overflow
+                if keep > 0:
+                    kept = np.array(mm[overflow:cur_fill], dtype=np.float32, copy=True)
+                    mm[:keep] = kept
                 mm[cap - n_new:cap] = arr32
                 cur_fill = cap
             self._ring_fill[ch] = cur_fill

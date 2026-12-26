@@ -443,16 +443,17 @@ class ScopeDropTests(unittest.TestCase):
         self.assertLessEqual(pp / span, 0.82)
 
     def test_drop_fits_low_voltage_square_on_auto_scale(self):
-        """A ~2.3 V square dropped onto the default ±40 V Auto grid must fill the plot."""
+        """A ~2.3 V square dropped onto the default ±4 V Auto grid must fill the plot."""
         win, folder = self._window()
         traces, rate = win.sim_worker._generate_frame()
         win.on_frame(traces, rate)
         self._app.processEvents()
         y0, y1, span = self._y_span(win)
         self.assertEqual(win.screen_vdiv_cb.currentText(), "Auto")
-        self.assertAlmostEqual(span, 80.0, delta=1.0)
-        self.assertLess(y0, -30.0)
-        self.assertGreater(y1, 30.0)
+        self.assertEqual(win.ch_probe[0].currentText(), "x1 (1:1)")
+        self.assertAlmostEqual(span, 8.0, delta=0.2)
+        self.assertLess(y0, -3.0)
+        self.assertGreater(y1, 3.0)
 
         # Metadata keeps the wide 1 V/div × 10X front end. The plot still has to fit.
         path = os.path.join(folder, "square.npz")
@@ -475,13 +476,13 @@ class ScopeDropTests(unittest.TestCase):
         self.assertGreater(float(np.max(ref_y) - np.min(ref_y)), 2.0)
         self._assert_vertical_fit(win)
 
-        # Plain CSV has no V/div. Inference must not leave the default ±40 V grid.
+        # Plain CSV has no V/div. Inference must not leave a mismatched Auto grid.
         win2, folder2 = self._window()
         traces, rate = win2.sim_worker._generate_frame()
         win2.on_frame(traces, rate)
         self._app.processEvents()
         _y0, _y1, wide = self._y_span(win2)
-        self.assertAlmostEqual(wide, 80.0, delta=1.0)
+        self.assertAlmostEqual(wide, 8.0, delta=0.2)
         csv_path = os.path.join(folder2, "plain.csv")
         tt = np.arange(0.0, 0.02, 1.0 / 100_000.0)
         volts = np.where(np.mod(tt * 1000.0, 1.0) < 0.5, 2.30, 0.0)
@@ -490,7 +491,7 @@ class ScopeDropTests(unittest.TestCase):
                 handle.write(f"{ts:.9g},{value:.6g}\n")
         win2.dropEvent(self._make_drop([csv_path]))
         self._app.processEvents()
-        self.assertNotEqual(win2.ch_probe[0].currentText(), "x10 (10:1)")
+        self.assertEqual(win2.ch_probe[0].currentText(), "x1 (1:1)")
         self._assert_vertical_fit(win2)
 
     def test_known_good_npz_drop_infers_scale(self):

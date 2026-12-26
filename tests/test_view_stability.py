@@ -242,6 +242,47 @@ class ViewStabilityTests(unittest.TestCase):
         self.assertGreater(float(drawn.max() - drawn.min()), 3.0)
         self.assertGreater((float(drawn.max()) - float(drawn.min())) / y_span, 0.05)
 
+    def test_ring_accepts_900000_then_968000_sample_frames(self):
+        """A longer live frame must not broadcast into the previous ring fill.
+
+        Enabling CH3 mid-stream changed the VTO sample count. The 1M ring then
+        copied a 900000-sample slice into a 968000-sample destination and the
+        status bar showed that broadcast error.
+        """
+        win = self._window()
+        win.buf_cb.setCurrentText("1M (10x Disk/RAM)")
+        win.ch_vdiv[0].setCurrentText("1V")
+        win.ch_vdiv[2].setCurrentText("5V")
+        rate = 50_000_000.0
+        first = np.linspace(0.8, 5.22, 900_000, dtype=np.float32)
+        win.on_frame({"CH1": first}, rate)
+        self._app.processEvents()
+        self.assertFalse(str(win._status).startswith("Display error"), win._status)
+        self.assertEqual(win._ring_fill.get("CH1"), 900_000)
+
+        win._set_channel_enabled(2, True)
+        second_ch1 = np.linspace(0.8, 5.22, 968_000, dtype=np.float32)
+        second_ch3 = np.zeros(968_000, dtype=np.float32)
+        win.on_frame({"CH1": second_ch1, "CH3": second_ch3}, rate)
+        self._app.processEvents()
+        self.assertFalse(str(win._status).startswith("Display error"), win._status)
+        self.assertEqual(win._ring_fill.get("CH1"), 1_000_000)
+        self.assertEqual(win._ring_fill.get("CH3"), 968_000)
+        self.assertEqual(len(win._last_traces["CH1"]), 1_000_000)
+        self.assertEqual(len(win._last_traces["CH3"]), 968_000)
+        # Newest CH1 samples stay at the end of the ring after the wrap.
+        self.assertAlmostEqual(float(win._last_traces["CH1"][-1]), float(second_ch1[-1]), places=5)
+        self.assertIn("CH1", win.view._export)
+        self.assertIn("CH3", win.view._export)
+
+        # The wrap that produced the reported shapes: 932000 already stored,
+        # then a 100000-sample frame. Destination 968000, source 900000.
+        win._reset_ring_buffer()
+        win._append_to_ring({"CH1": np.zeros(932_000, dtype=np.float32)})
+        stitched = win._append_to_ring({"CH1": np.ones(100_000, dtype=np.float32)})
+        self.assertEqual(len(stitched["CH1"]), 1_000_000)
+        self.assertEqual(float(stitched["CH1"][-1]), 1.0)
+
     def test_crank_and_100k_buffer_also_hold_the_grid(self):
         win = self._window()
         win.buf_cb.setCurrentText("100k (Live Frame)")
