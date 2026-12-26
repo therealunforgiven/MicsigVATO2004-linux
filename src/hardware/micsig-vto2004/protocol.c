@@ -1290,9 +1290,16 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 		} else {
 			sr_info("CH1 0 V is at header ADC %.1f (bytes min %u max %u). Target is 0.",
 				zero, info.adc_min_byte[0], info.adc_max_byte[0]);
+			/*
+			 * Count 0 is 0 V only while the lower level still sits
+			 * near count 0. The 9f76971 2 V step left 0 V at count
+			 * -133, so count 0 was the 5 V high and this estimate
+			 * reported a near-zero header. Skip that residual.
+			 */
 			if (devc->offset_state == 2 &&
 					(zero <= -8.0 || zero >= 8.0) &&
 					devc->r164_ch1 != devc->offset_code0 &&
+					raw_min > -30 && raw_min < 30 &&
 					info.adc_min_byte[0] != 0 &&
 					info.adc_max_byte[0] != 255) {
 				double moved = zero - devc->offset_zero0;

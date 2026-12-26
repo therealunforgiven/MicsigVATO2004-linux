@@ -374,16 +374,17 @@ SR_PRIV uint32_t vto_ch1_r12_centered(int vdiv_idx)
 SR_PRIV int vto_r164_per_adc(int vdiv_idx)
 {
 	/*
-	 * a4fba34 live slopes, DAC codes per header-ADC code.
+	 * Live slopes, DAC codes per header-ADC code.
 	 * 5 V: 0x68a1 -> 0x889e moved 0 V from byte 230 to byte 73, 52.2.
 	 * 10 V: 0x51e2 -> 0x7244 moved 0 V from byte 234 to byte 155, 104.9.
-	 * 1 V and 2 V used 77 and railed at byte 0, so those slopes are
-	 * below the rail bounds 33 and 36.
+	 * 9f76971 2 V: 0x769a -> 0x8463 moved 0 V from byte 238 to byte 45,
+	 * 18.3 codes per ADC code. Slope 32 overshot. 1 V railed at byte 0
+	 * with slope 30, so its slope is half the 2 V slope.
 	 */
 	if (vdiv_idx == VTO_VDIV_1)
-		return 30;
+		return 9;
 	if (vdiv_idx == VTO_VDIV_2)
-		return 32;
+		return 18;
 	if (vdiv_idx == VTO_VDIV_5)
 		return 52;
 	if (vdiv_idx == VTO_VDIV_10)

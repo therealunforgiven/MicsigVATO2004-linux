@@ -577,10 +577,12 @@ only the follow-ups below. They do not write the EEPROM and do not send
   describe the field, because `0x13` is `+19` and the trace still moved
   down. Position `0xff` raises the old center from -252.5 to about -3, so
   ADC byte 128 lands near count 0. The driver writes that byte and moves
-  R164 with the `a4fba34` slopes: 30 codes per ADC code at 1 V, 32 at 2 V,
-  52 at 5 V, and 105 at 10 V. The 1 V and 2 V values stay under the rail
-  bounds measured when slope 77 drove those ranges to byte 0. A second
-  frame then corrects any residual from the slope measured on that step.
+  R164 with the measured slopes: 9 codes per ADC code at 1 V, 18 at 2 V,
+  52 at 5 V, and 105 at 10 V. The `9f76971` 2 V step of 32 codes per ADC
+  code moved 0 V from byte 238 to byte 45, so the slope is 18. Slope 30
+  railed 1 V at byte 0. A second frame corrects a residual only while the
+  lower level is still within 30 counts of 0. After a bad step, count 0
+  is the high level and that estimate is not 0 V.
   The gain half of R12 is left at the captured value. The gain-ratio R12 word (1 V high half
   `0x0917` times EEPROM gain / 2.26835, low half `0x91CC`) railed a 500 mV/div
   trace to about −102 V and a 10 V/div trace to about −371 V. The init replay

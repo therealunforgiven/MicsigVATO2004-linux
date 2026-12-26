@@ -391,12 +391,14 @@ int main(void)
 	expect_int("r12 centered 2V", vto_ch1_r12_centered(VTO_VDIV_2), 0x090bff3b);
 	expect_int("r12 centered 5V", vto_ch1_r12_centered(VTO_VDIV_5), 0x0907ff25);
 	expect_int("r12 centered 10V", vto_ch1_r12_centered(VTO_VDIV_10), 0x0917ffcc);
-	expect_int("r164 slope 1V", vto_r164_per_adc(VTO_VDIV_1), 30);
-	expect_int("r164 slope 2V", vto_r164_per_adc(VTO_VDIV_2), 32);
+	expect_int("r164 slope 1V", vto_r164_per_adc(VTO_VDIV_1), 9);
+	expect_int("r164 slope 2V", vto_r164_per_adc(VTO_VDIV_2), 18);
 	expect_int("r164 slope 5V", vto_r164_per_adc(VTO_VDIV_5), 52);
 	expect_int("r164 slope 10V", vto_r164_per_adc(VTO_VDIV_10), 105);
 	expect_int("r164 midscale", vto_r164_for_midscale(0x7b34, 96.0, VTO_VDIV_1),
-			0x7b34 + 96 * 30);
+			0x7b34 + 96 * 9);
+	expect_int("r164 midscale 2V", vto_r164_for_midscale(0x769a, 110.0, VTO_VDIV_2),
+			0x769a + 110 * 18);
 	expect_int("r164 midscale 5V", vto_r164_for_midscale(0x68a1, 102.0, VTO_VDIV_5),
 			0x68a1 + 102 * 52);
 
