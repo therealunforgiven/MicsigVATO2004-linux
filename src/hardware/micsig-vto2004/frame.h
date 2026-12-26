@@ -287,6 +287,12 @@ SR_PRIV unsigned vto_depth_commit_steps(uint32_t depth, uint32_t r7,
  * Read one waveform sample. Returns 0 and writes *out, or -1 if the index
  * is outside wave_len / the slot, or the byte would fall outside len.
  */
+/*
+ * Waveform slot for one enabled channel. A 4-channel header keeps the
+ * channel index. When n_ch equals the enabled count and is below 4, slots
+ * are packed in channel order. Returns -1 if the channel is off or has no slot.
+ */
+SR_PRIV int vto_wave_slot(const int enabled[VTO_CHANNELS], int n_ch, int ch);
 SR_PRIV int vto_frame_read_sample(const uint8_t *buf, size_t len, int slot,
 		uint32_t index, uint32_t wave_len, int16_t *out);
 

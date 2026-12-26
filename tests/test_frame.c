@@ -1133,6 +1133,31 @@ int main(void)
 			vto_r164_latch_steps(0x1000, shift, 0x20, steps, 12), 0);
 	}
 
+	{
+		int enabled[4];
+
+		enabled[0] = enabled[1] = enabled[2] = enabled[3] = 1;
+		expect_int("slot ch3 4ch", vto_wave_slot(enabled, 4, 2), 2);
+		enabled[0] = 0;
+		enabled[1] = 0;
+		enabled[2] = 1;
+		enabled[3] = 0;
+		expect_int("slot ch3 alone 4ch", vto_wave_slot(enabled, 4, 2), 2);
+		expect_int("slot ch3 alone packed", vto_wave_slot(enabled, 1, 2), 0);
+		enabled[0] = 1;
+		enabled[2] = 1;
+		expect_int("slot ch1 packed", vto_wave_slot(enabled, 2, 0), 0);
+		expect_int("slot ch3 packed", vto_wave_slot(enabled, 2, 2), 1);
+		expect_int("slot ch3 fixed", vto_wave_slot(enabled, 4, 2), 2);
+		expect_int("slot ch2 off", vto_wave_slot(enabled, 4, 1), -1);
+		/* 60.89 V at 5 V/div and probe 1 is about 670 counts.
+		 * The same reading divided by a 10x probe is about 67 counts. */
+		expect_near("ch3 5V x1 counts",
+			vto_sample_to_volts(670, 5.0, 1.0), 670.0 * 5.0 / 55.0);
+		expect_near("ch3 5V if probe 10",
+			vto_sample_to_volts(67, 5.0, 1.0), 67.0 * 5.0 / 55.0);
+	}
+
 	test_battery();
 
 	if (g_failed) {

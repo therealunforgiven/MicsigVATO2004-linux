@@ -1203,6 +1203,61 @@ static void send_analog(const struct sr_dev_inst *sdi, struct sr_channel *ch,
 	g_slist_free(channels);
 }
 
+static void log_first_frame(const struct sr_dev_inst *sdi,
+		const struct vto_frame_info *info, uint32_t n)
+{
+	struct dev_context *devc = sdi->priv;
+	int enabled[VTO_CHANNELS];
+	int ch, slot;
+	uint32_t i;
+	uint8_t shift[VTO_CHANNELS];
+	uint16_t adc;
+	int vdiv_idx[VTO_CHANNELS];
+
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		enabled[ch] = devc->want[ch].enabled;
+		vdiv_idx[ch] = devc->want[ch].vdiv_idx;
+		shift[ch] = vto_shift_byte(devc->want[ch].vdiv_idx,
+				devc->want[ch].coupling, devc->want[ch].enabled);
+	}
+	adc = vto_adc_2a(vdiv_idx);
+	sr_info("First frame n_ch %d wave_len %u shift %02x%02x%02x%02x ADC 0x2A 0x%04x.",
+		info->n_ch, n, shift[0], shift[1], shift[2], shift[3], adc);
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		int16_t raw_min = 32767;
+		int16_t raw_max = -32768;
+		uint32_t r241[3];
+		double vdiv;
+
+		if (!devc->want[ch].enabled)
+			continue;
+		slot = vto_wave_slot(enabled, info->n_ch, ch);
+		if (slot < 0)
+			continue;
+		for (i = 0; i < n; i++) {
+			int16_t s;
+
+			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+					slot, i, info->wave_len, &s) != 0)
+				break;
+			if (s < raw_min)
+				raw_min = s;
+			if (s > raw_max)
+				raw_max = s;
+		}
+		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
+		if (!vto_r241_words(ch, devc->want[ch].vdiv_idx, r241))
+			r241[0] = r241[1] = r241[2] = 0;
+		sr_info("CH%d slot %d vdiv %.4g V probe %lu raw counts min %d max %d, "
+			"header ADC min %d max %d (bytes %u/%u), R241 0x%08x 0x%08x 0x%08x.",
+			ch + 1, slot, vdiv, (unsigned long)devc->want[ch].probe,
+			raw_min, raw_max,
+			info->adc_min[ch], info->adc_max[ch],
+			info->adc_min_byte[ch], info->adc_max_byte[ch],
+			r241[0], r241[1], r241[2]);
+	}
+}
+
 static int handle_frame(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
@@ -1259,6 +1314,11 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			return SR_OK;
 		if (lim - have < n)
 			n = (uint32_t)(lim - have);
+	}
+
+	if (!devc->first_frame_logged) {
+		log_first_frame(sdi, &info, n);
+		devc->first_frame_logged = 1;
 	}
 
 	if (devc->want[0].enabled && devc->offset_state < 4) {
@@ -1350,37 +1410,31 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 	slot = 0;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		double vdiv;
+		int enabled[VTO_CHANNELS];
+		int wave_slot;
+		int ech;
 
 		if (!devc->want[ch].enabled)
 			continue;
-		if (ch >= info.n_ch)
-			break;
+		for (ech = 0; ech < VTO_CHANNELS; ech++)
+			enabled[ech] = devc->want[ech].enabled;
+		wave_slot = vto_wave_slot(enabled, info.n_ch, ch);
+		if (wave_slot < 0)
+			continue;
 		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
 		{
-			int16_t raw_min = 32767;
-			int16_t raw_max = -32768;
-
 			for (i = 0; i < n; i++) {
 				int16_t s;
 
 				if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
-						ch, i, info.wave_len, &s) != 0) {
+						wave_slot, i, info.wave_len, &s) != 0) {
 					sr_err("Sample %u of slot %d is outside the frame.",
-						i, ch);
+						i, wave_slot);
 					return SR_ERR_DATA;
 				}
-				if (s < raw_min)
-					raw_min = s;
-				if (s > raw_max)
-					raw_max = s;
 				devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
 						(double)devc->want[ch].probe);
 			}
-			if (devc->frames_got == 0)
-				sr_info("CH%d raw counts min %d max %d, header ADC min %d max %d (bytes %u/%u).",
-					ch + 1, raw_min, raw_max,
-					info.adc_min[ch], info.adc_max[ch],
-					info.adc_min_byte[ch], info.adc_max_byte[ch]);
 		}
 		send_analog(sdi, devc->ch[ch], devc->samples, n,
 				devc->want[ch].coupling);
@@ -1896,6 +1950,7 @@ SR_PRIV int vto_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->frames_got = 0;
 	devc->meta_sent = 0;
 	devc->header_sent = 0;
+	devc->first_frame_logged = 0;
 	devc->stop_requested = 0;
 	devc->offset_state = 0;
 	devc->acq_state = VTO_ACQ_RUNNING;

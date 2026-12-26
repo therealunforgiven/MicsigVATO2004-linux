@@ -87,6 +87,35 @@ SR_PRIV int vto_frame_parse(const uint8_t *buf, size_t len,
 	return 0;
 }
 
+SR_PRIV int vto_wave_slot(const int enabled[VTO_CHANNELS], int n_ch, int ch)
+{
+	int enabled_count, slot, i;
+
+	/*
+	 * protocol.md: slot k is the k-th sampled channel. A 4-channel frame
+	 * keeps CH1..CH4 in slots 0..3 even when some channels are off. When
+	 * the header channel count equals the enabled count and that count is
+	 * below 4, the enabled channels are packed into the first slots.
+	 * CH3 alone must not be read from slot 2 of a 1-channel frame.
+	 */
+	if (!enabled || ch < 0 || ch >= VTO_CHANNELS || !enabled[ch])
+		return -1;
+	enabled_count = 0;
+	slot = 0;
+	for (i = 0; i < VTO_CHANNELS; i++) {
+		if (!enabled[i])
+			continue;
+		if (i < ch)
+			slot++;
+		enabled_count++;
+	}
+	if (n_ch == enabled_count && enabled_count < VTO_CHANNELS)
+		return slot;
+	if (ch >= n_ch)
+		return -1;
+	return ch;
+}
+
 SR_PRIV int vto_frame_read_sample(const uint8_t *buf, size_t len, int slot,
 		uint32_t index, uint32_t wave_len, int16_t *out)
 {

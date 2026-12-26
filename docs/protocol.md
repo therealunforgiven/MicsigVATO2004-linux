@@ -497,7 +497,8 @@ Frames read straight from the scope with PyUSB (FPGA upload + replay of the app'
 - ✅ Frame layout (2,012,160 bytes): 1024-byte header (one 64-byte block ×16) | 1,126,400-byte bitmap
   = 1024×550 RGB565 FPGA-rendered traces | 2×32,768 serial-decode area | 4×204,800 waveform slots.
 - ✅ Waveform samples: **int16 little-endian**, `wave_len` per slot, slot k = k-th sampled channel
-  (2-channel mode: CH1, CH2 in slots 0, 1). Units are display pixels from the channel zero line, positive up
+  (2-channel mode: CH1, CH2 in slots 0, 1). A 4-channel header keeps CH1–CH4 in slots 0–3.
+  When the header channel count equals the enabled count and is below 4, the driver reads the packed slot. Units are display pixels from the channel zero line, positive up
   (checked against the bitmap trace: r = −0.9998). Volts = sample × (V/div ÷ pixels per division).
 - ✅ Header word 0 = R240 rolling counter (bits 16–30); word 1 flags (bitmap/wave/serial valid, trigger,
   sample, roll, slow-scale, channel count in bits 9/11); words 2–3 wave length (= R3 depth); words 6–9
