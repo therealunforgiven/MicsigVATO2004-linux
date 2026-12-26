@@ -84,11 +84,14 @@ from app_icon import apply_app_icon, apply_window_icon, apply_windows_app_id
 from battery_gauge import (
     CRITICAL_PCT,
     GAUGE_HEIGHT,
+    LOCKED_NOTICE_LIMIT,
     WARNING_PCT,
     BatteryBorderGauge,
     BatteryWarningState,
     battery_blocks_run,
     critical_warning_text,
+    run_locked_notice_text,
+    run_locked_status_text,
     warning_text,
 )
 from driver_api import (
@@ -281,6 +284,7 @@ class OscilloscopeWindow(QMainWindow):
         self._battery_dlg_stage = None
         self._last_battery = None
         self._battery_recheck = False
+        self._battery_lock_notices = 0
 
         self._docks = {}
         self._build_central()
@@ -1153,6 +1157,7 @@ class OscilloscopeWindow(QMainWindow):
             self._battery_recheck = True
             self._status = "Checking scope battery before run…"
             self._refresh_status()
+            self._show_run_locked_notice()
 
     def stop_acq(self):
         self._pending_live_frame = None
@@ -1541,18 +1546,23 @@ class OscilloscopeWindow(QMainWindow):
         if charging or not present:
             self._close_battery_dialogs()
             self._battery_recheck = False
+            self._battery_lock_notices = 0
         crit = self._battery_crit.update(level, charging, present)
         warn = self._battery_warn.update(level, charging, present)
         if battery_blocks_run(level, charging, present):
             self._stop_capture_for_battery(level)
-            if crit or self._battery_recheck:
+            if crit:
                 self._battery_warn.disarm()
+                self._battery_lock_notices = 0
                 self._show_battery_dialog("critical", level)
             self._battery_recheck = False
         else:
             self._battery_recheck = False
+            if not battery_blocks_run(level, charging, present):
+                self._battery_lock_notices = 0
             if warn:
                 self._show_battery_dialog("warning", level)
+        self._refresh_status()
         self.battery_gauge.raise_()
 
     def _battery_run_lockout(self):
@@ -1585,11 +1595,23 @@ class OscilloscopeWindow(QMainWindow):
         )
         self._refresh_status()
 
+    def _show_run_locked_notice(self):
+        if not self._battery_run_lockout():
+            return
+        if self._battery_lock_notices >= LOCKED_NOTICE_LIMIT:
+            self._refresh_status()
+            return
+        reading = self._last_battery or {}
+        level = reading.get("level", CRITICAL_PCT)
+        self._battery_lock_notices += 1
+        self._show_battery_dialog("locked", level)
+
     def _reset_battery_protection(self):
         self._battery_warn.reset()
         self._battery_crit.reset()
         self._last_battery = None
         self._battery_recheck = False
+        self._battery_lock_notices = 0
         self._close_battery_dialogs()
 
     def _close_battery_dialogs(self):
@@ -1605,13 +1627,18 @@ class OscilloscopeWindow(QMainWindow):
             QMessageBox.Icon.Critical if stage == "critical" else QMessageBox.Icon.Warning
         )
         box.setWindowTitle("Scope battery")
-        box.setText(
-            critical_warning_text(level) if stage == "critical" else warning_text(level)
-        )
+        if stage == "critical":
+            box.setText(critical_warning_text(level))
+        elif stage == "locked":
+            box.setText(run_locked_notice_text(level))
+        else:
+            box.setText(warning_text(level))
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.setModal(False)
         if stage == "critical":
             box.finished.connect(lambda _result: self._battery_crit.dismiss())
+        elif stage == "locked":
+            box.finished.connect(lambda _result: None)
         else:
             box.finished.connect(lambda _result: self._battery_warn.dismiss())
         box.show()
@@ -1621,7 +1648,8 @@ class OscilloscopeWindow(QMainWindow):
     def _refresh_status(self):
         if not hasattr(self, "status_lbl"):
             return
-        parts = [self._readout, self._bus, self._rulers, self._status]
+        lock = run_locked_status_text() if self._battery_run_lockout() else ""
+        parts = [self._readout, self._bus, self._rulers, self._status, lock]
         self.status_lbl.setText("    |    ".join(part for part in parts if part))
 
     # ----- view controls ------------------------------------------------

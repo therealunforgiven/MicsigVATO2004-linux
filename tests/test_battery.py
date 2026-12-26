@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from battery_gauge import (  # noqa: E402
     CRITICAL_PCT,
+    LOCKED_NOTICE_LIMIT,
     LOW_PCT,
     WARNING_PCT,
     BatteryBorderGauge,
@@ -24,8 +25,11 @@ from battery_gauge import (  # noqa: E402
     battery_label,
     battery_needs_charge_warning,
     critical_warning_text,
+    run_locked_notice_text,
+    run_locked_status_text,
     warning_text,
 )
+from PyQt6.QtWidgets import QMessageBox  # noqa: E402
 from main import OscilloscopeWindow  # noqa: E402
 from PyQt6.QtCore import QSettings  # noqa: E402
 import tempfile  # noqa: E402
@@ -252,8 +256,21 @@ class UiWarningTests(unittest.TestCase):
         text = critical_warning_text(9)
         self.assertIn("9%", text)
         self.assertIn("Capture was stopped to protect the battery", text)
+        self.assertIn("Run is locked for battery protection", text)
+        self.assertIn("not a software lockup", text)
+        self.assertIn("You can dismiss this popup; Run stays locked", text)
+        self.assertIn("cannot be turned off", text)
         self.assertIn("charge to at least 50%", text)
         self.assertIn("come back", text)
+        notice = run_locked_notice_text(8)
+        self.assertIn("Run is still locked for battery protection", notice)
+        self.assertIn("not a software lockup", notice)
+        self.assertIn("cannot be turned off", notice)
+        self.assertEqual(
+            run_locked_status_text(),
+            "Run locked (battery <= 10% — plug in to resume)",
+        )
+        self.assertEqual(LOCKED_NOTICE_LIMIT, 3)
         self.assertTrue(battery_blocks_run(10, False, True))
         self.assertFalse(battery_blocks_run(11, False, True))
         self.assertFalse(battery_blocks_run(10, True, True))
@@ -313,6 +330,14 @@ class UiWarningTests(unittest.TestCase):
         self.assertTrue(win.battery_gauge.isVisible())
         self.assertEqual(win._battery_dlg_stage, "critical")
         self.assertIn("Capture was stopped to protect the battery", win._battery_dlg.text())
+        self.assertIn("Run is locked for battery protection", win._battery_dlg.text())
+        self.assertIn("not a software lockup", win._battery_dlg.text())
+        self.assertIsNone(win._battery_dlg.checkBox())
+        self.assertEqual(
+            win._battery_dlg.standardButtons(),
+            QMessageBox.StandardButton.Ok,
+        )
+        self.assertIn(run_locked_status_text(), win.status_lbl.text())
         self.assertTrue(win._battery_run_lockout())
         win.on_battery({"level": 9, "charge": 0, "charging": False, "present": True})
         self._app.processEvents()
@@ -337,6 +362,55 @@ class UiWarningTests(unittest.TestCase):
         self.assertEqual(win._battery_dlg_stage, "critical")
         self.assertIn("8%", win._battery_dlg.text())
         self.assertFalse(win._battery_warn.visible)
+
+    def _arm_paused_usb(self, win):
+        win.usb_worker.isRunning = lambda: True
+        win.usb_worker.resume = lambda: setattr(win.usb_worker, "running", True)
+        win.usb_worker.pause = lambda: setattr(win.usb_worker, "running", False)
+
+    def test_blocked_run_shows_lock_notice_and_keeps_status(self):
+        win = self._live_window()
+        self._arm_paused_usb(win)
+        win.usb_worker.running = True
+        win.on_battery({"level": 10, "charge": 0, "charging": False, "present": True})
+        self._app.processEvents()
+        self.assertEqual(win._battery_dlg_stage, "critical")
+        win._battery_dlg.close()
+        self._app.processEvents()
+        self.assertTrue(win._battery_run_lockout())
+        self.assertIn(run_locked_status_text(), win.status_lbl.text())
+
+        for attempt in range(1, LOCKED_NOTICE_LIMIT + 1):
+            win.start_acq()
+            self._app.processEvents()
+            self.assertEqual(win._battery_dlg_stage, "locked")
+            self.assertIn("Run is still locked for battery protection", win._battery_dlg.text())
+            self.assertIsNone(win._battery_dlg.checkBox())
+            self.assertEqual(win._battery_lock_notices, attempt)
+            win._battery_dlg.close()
+            self._app.processEvents()
+            win.on_battery({"level": 9, "charge": 0, "charging": False, "present": True})
+            self._app.processEvents()
+            self.assertFalse(win.usb_worker.running)
+            self.assertTrue(win._battery_run_lockout())
+            self.assertIn(run_locked_status_text(), win.status_lbl.text())
+
+        win.start_acq()
+        self._app.processEvents()
+        self.assertEqual(win._battery_lock_notices, LOCKED_NOTICE_LIMIT)
+        self.assertFalse(win._battery_dlg is not None and win._battery_dlg.isVisible())
+        win.on_battery({"level": 9, "charge": 0, "charging": False, "present": True})
+        self._app.processEvents()
+        self.assertFalse(win.usb_worker.running)
+        self.assertIn(run_locked_status_text(), win.status_lbl.text())
+
+        win.on_status("Stopped")
+        self.assertIn(run_locked_status_text(), win.status_lbl.text())
+        win.on_battery({"level": 9, "charge": 1, "charging": True, "present": True})
+        self._app.processEvents()
+        self.assertFalse(win._battery_run_lockout())
+        self.assertNotIn(run_locked_status_text(), win.status_lbl.text())
+        self.assertEqual(win._battery_lock_notices, 0)
 
 
 if __name__ == "__main__":

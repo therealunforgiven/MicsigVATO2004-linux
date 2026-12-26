@@ -12,6 +12,7 @@ LOW_PCT = 30
 MID_PCT = 50
 WARNING_PCT = 25
 CRITICAL_PCT = 10
+LOCKED_NOTICE_LIMIT = 3
 GAUGE_HEIGHT = 28
 
 COLOR_HEALTHY = QColor("#3FB950")
@@ -92,7 +93,27 @@ def critical_warning_text(level):
     pct = int(level)
     return (
         f"The scope battery is at {pct}%. Capture was stopped to protect the "
-        "battery. Please charge to at least 50% and come back."
+        "battery. Run is locked for battery protection until the scope is "
+        "plugged in or charging, or the battery is back above "
+        f"{CRITICAL_PCT}%. This is not a software lockup. You can dismiss this "
+        "popup; Run stays locked. This safety lockout cannot be turned off. "
+        "Please charge to at least 50% and come back."
+    )
+
+
+def run_locked_notice_text(level):
+    pct = int(level)
+    return (
+        f"Run is still locked for battery protection. The scope battery is at "
+        f"{pct}%. This is not a software lockup. Plug in the charger or charge "
+        f"above {CRITICAL_PCT}% to resume. You can dismiss this notice; Run "
+        "stays locked, and this safety lockout cannot be turned off."
+    )
+
+
+def run_locked_status_text():
+    return (
+        f"Run locked (battery <= {CRITICAL_PCT}% — plug in to resume)"
     )
 
 
