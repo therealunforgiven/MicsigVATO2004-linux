@@ -229,6 +229,7 @@ class OscilloscopeWindow(QMainWindow):
         self._pan_follow = True
         self._last_traces = None
         self._last_rate = 0.0
+        self._usb_hw_sig = None
         self._pending_live_frame = None
         self._live_flush_scheduled = False
         self._ring_buf = {}
@@ -1114,6 +1115,15 @@ class OscilloscopeWindow(QMainWindow):
             "device_mode": self.mode_cb.currentText(),
             "timebase": self.tb_cb.currentText().replace("/div", "").replace(" ", ""),
         }
+        vdiv_sig = tuple(cfg["vdiv"])
+        prev_vdiv = getattr(self, "_usb_hw_sig", None)
+        live_usb = (
+            self.active_worker() is self.usb_worker
+            and bool(getattr(self.usb_worker, "running", False))
+        )
+        if prev_vdiv is not None and vdiv_sig != prev_vdiv and live_usb:
+            self._mark_trace_stale()
+        self._usb_hw_sig = vdiv_sig
         for worker in self._all_workers():
             worker.update_settings(cfg)
 
@@ -1263,6 +1273,19 @@ class OscilloscopeWindow(QMainWindow):
             self._ring_fill[ch] = cur_fill
             stitched[ch] = mm[:cur_fill]
         return stitched
+
+    def _mark_trace_stale(self):
+        """Drop the previous hardware range so a restart cannot freeze it."""
+        self._last_traces = None
+        self._last_rate = 0.0
+        self._pending_live_frame = None
+        self._reset_ring_buffer()
+        names = list(getattr(self.view, "curves", {}))
+        for name in names:
+            if name in self.view.curves:
+                self.view.curves[name].setData([], [])
+        self._status = "Applying settings…"
+        self._refresh_status()
 
     def _acquisition_running(self):
         worker = self.active_worker()
