@@ -70,6 +70,7 @@ struct dev_context {
 	int level_warned;
 	uint32_t r55[5];
 	uint32_t r0_prog;
+	int r241_vdiv;
 	int header_sent;
 
 	uint64_t reported_rate;

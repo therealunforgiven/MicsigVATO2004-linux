@@ -119,7 +119,12 @@ static void ch_defaults(struct vto_ch *ch, int which)
 	ch->vdiv_idx = (which == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
 	ch->coupling = VTO_COUP_DC;
 	ch->enabled = 1;
-	ch->probe = 10;
+	/*
+	 * The Qt suite treats driver samples as BNC volts and applies the
+	 * panel probe itself. A default of 10 made a 1:1 lead read 10x high
+	 * whenever the UI left probe_factor unset.
+	 */
+	ch->probe = 1;
 }
 
 SR_PRIV void vto_state_init(struct dev_context *devc)
@@ -158,6 +163,8 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 	devc->mode_prog = VTO_MODE_AUTO;
 	devc->r55[3] = VTO_INIT_R55_CH4;
 	devc->r0_prog = VTO_R0_BASE;
+	/* Init replay leaves R241 at the 100 mV words, not the 1 V triple. */
+	devc->r241_vdiv = -1;
 	devc->reported_rate = vto_delivered_hz(VTO_ACQ_HZ,
 			VTO_DEPTH_CONFIRMED, VTO_DEPTH_CONFIRMED / 5u);
 	vto_battery_clear(&devc->battery);
@@ -972,8 +979,8 @@ static int prog_level(const struct sr_dev_inst *sdi)
 		vdiv = vdiv_volts(devc->want[src].vdiv_idx);
 		probe = (double)devc->want[src].probe;
 		/*
-		 * level_want is probe-tip volts. probe defaults to 10, so
-		 * 1.5 at 1 V/div is 0.15 V at the BNC. The packed word keeps
+		 * level_want is probe-tip volts. probe defaults to 1, so
+		 * 1.5 at 1 V/div is 1.5 V at the BNC. The packed word keeps
 		 * a 0x200-count hysteresis pair; the other channels stay
 		 * at the idle pair.
 		 */
@@ -998,6 +1005,29 @@ static int prog_level(const struct sr_dev_inst *sdi)
 	return SR_OK;
 }
 
+static int prog_r241(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc;
+	uint32_t words[3];
+	int idx;
+
+	devc = sdi->priv;
+	idx = devc->want[0].vdiv_idx;
+	if (devc->r241_vdiv == idx)
+		return SR_OK;
+	if (!vto_r241_ch1(idx, words)) {
+		sr_warn("No captured R241 words for CH1 V/div index %d. "
+			"Leaving the replay coefficients.", idx);
+		return SR_OK;
+	}
+	if (send_fpga(sdi, 241, words, 3) != SR_OK)
+		return SR_ERR_IO;
+	devc->r241_vdiv = idx;
+	sr_info("R241 for CH1 V/div index %d: 0x%08x 0x%08x 0x%08x.",
+		idx, words[0], words[1], words[2]);
+	return SR_OK;
+}
+
 static int apply_settings(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
@@ -1016,6 +1046,9 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 	if (ret != SR_OK)
 		return ret;
 	ret = prog_frontend(sdi);
+	if (ret != SR_OK)
+		return ret;
+	ret = prog_r241(sdi);
 	if (ret != SR_OK)
 		return ret;
 	ret = prog_r0(sdi);
@@ -1500,6 +1533,8 @@ static int frontend_dirty(const struct dev_context *devc)
 		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
 			return 1;
 		if (devc->want[ch].coupling != devc->prog[ch].coupling)
+			return 1;
+		if (devc->want[ch].enabled != devc->prog[ch].enabled)
 			return 1;
 	}
 	return 0;

@@ -41,8 +41,8 @@ and a live test on the same unit (CH1, about 3 Vpp square, 1 V/div).
    3 with `0x80e580e5`. Leaving the high half at 0 opened a band down to
    `0x0000`, which is why Normal at 1.5 V never re-armed.
 
-`triggerlevel` is probe-tip volts. The channel probe defaults to 10, so
-`triggerlevel=1.5` at 1 V/div is 0.15 divisions (0.15 V at the BNC). Zero
+`triggerlevel` is probe-tip volts. The channel probe defaults to 1, so
+`triggerlevel=1.5` at 1 V/div is 1.5 divisions (1.5 V at the BNC). Zero
 pixels is still code `0x5b4b`. The captured upper threshold `0x4002` is
 that session's level at 1 V/div and is the idle R55 word, not a new zero.
 The scale write-up is [protocol.md](protocol.md) section 20. A

@@ -124,10 +124,21 @@ class ScopeWorker(QThread):
             device_opts.append(f"timebase={tb}")
         if mode in ("Normal", "Single"):
             level = float(settings.get("triggerlevel", 0.0))
+            # The driver now emits BNC volts (probe factor 1). The level
+            # spin is in display units, so convert with the source probe.
+            source = str(settings.get("triggersource", "CH1"))
+            probes = settings.get("probe", [1.0, 1.0, 1.0, 1.0])
+            try:
+                src_idx = int(source.replace("CH", "")) - 1
+            except ValueError:
+                src_idx = 0
+            factor = 1.0
+            if isinstance(probes, (list, tuple)) and 0 <= src_idx < len(probes):
+                factor = float(probes[src_idx]) or 1.0
             device_opts += [
-                f"triggersource={settings.get('triggersource', 'CH1')}",
+                f"triggersource={source}",
                 f"triggerslope={settings.get('triggerslope', 'r')}",
-                f"triggerlevel={level:.3f}",
+                f"triggerlevel={level / factor:.3f}",
                 f"device_mode={mode}",
             ]
         if device_opts:

@@ -153,6 +153,17 @@ class BuildCommandTests(unittest.TestCase):
         self.assertIn("device_mode=Single", device)
         self.assertIn("triggerlevel=0.200", device)
 
+    def test_trigger_level_is_sent_as_bnc_volts(self):
+        worker = self._worker(
+            device_mode="Normal",
+            triggersource="CH1",
+            triggerlevel=15.0,
+            probe=[10.0, 1.0, 1.0, 1.0],
+            timebase="1ms",
+        )
+        device = _configs(worker._build_cmd())[0]
+        self.assertIn("triggerlevel=1.500", device)
+
         worker.update_settings({"device_mode": "Off"})
         free = worker._build_cmd()
         configs = _configs(free)

@@ -322,7 +322,7 @@ SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,
 /*
  * Probe-tip volts to the R55 upper-threshold code. Same unit as
  * vto_sample_to_volts(). Zero pixels is 0x5b4b. The channel probe
- * defaults to 10.
+ * defaults to 1 so samples are BNC volts.
  */
 SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe);
 /*

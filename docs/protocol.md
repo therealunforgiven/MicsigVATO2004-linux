@@ -541,7 +541,7 @@ Frames read straight from the scope with PyUSB (FPGA upload + replay of the app'
 
 ### Note: stock probe is fixed x10
 
-The probe that comes with the scope (Micsig P130A) is a fixed 10:1 passive probe with no x1/x10 switch (https://www.micsig.com/PassiveProbe/43.html). The probe ratio is never sent to the scope; the host applies it in software. A driver should default every channel to x10. With that, the session 5/6 calibration capture (0.22 V p-p raw at 1X) is about 2.2 V p-p, which is right for the cal output.
+The probe that comes with the scope (Micsig P130A) is a fixed 10:1 passive probe with no x1/x10 switch (https://www.micsig.com/PassiveProbe/43.html). The probe ratio is never sent to the scope; the host applies it in software. The driver defaults every channel to x1 and reports BNC volts. The Qt panel applies the selected probe, and a stock P130A capture is shown at x10. The session 5/6 calibration capture (0.22 V p-p at the BNC) is about 2.2 V p-p with that x10 panel setting.
 
 ## 17. What the driver sends
 
@@ -770,11 +770,11 @@ The driver always uses `0x0200`, which is the gap in both words above.
 (`sample × V/div × probe ÷ 55`). `vto_r55_level_code()` converts that to
 pixels with `volts / (V/div × probe) × 55`, then to a code with
 `23371 + pixels × (128/3)`. Zero pixels is `0x5b4b`. One division is
-2346.667 codes. `ch_defaults()` sets probe = 10, so
-`sigrok-cli -c triggerlevel=1.5` at 1 V/div is 1.5 V at the probe tip:
-0.15 V at the BNC, 0.15 divisions, code `0x5cab`. A 1.5 V BNC threshold is
-`triggerlevel=15` with the 10× probe, or probe factor 1 and
-`triggerlevel=1.5` (code `0x690b`, 1.5 divisions).
+2346.667 codes. `ch_defaults()` sets probe = 1, so samples and `triggerlevel` are BNC volts.
+`sigrok-cli -c triggerlevel=1.5` at 1 V/div is 1.5 V at the BNC
+(code `0x690b`, 1.5 divisions). A 1.5 V tip threshold with a 10× probe is
+`triggerlevel=15`, or `probe_factor=10` and `triggerlevel=1.5`
+(code `0x5cab`, 0.15 divisions).
 
 The captured upper threshold `0x4002` is the official app's level for the
 11 Dec session at 1 V/div. Under this formula it sits 2.977 divisions below

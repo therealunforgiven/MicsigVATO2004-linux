@@ -482,9 +482,9 @@ int main(void)
 	expect_int("r55 clamp 1ff", vto_r55_level_word(0x01ff), 0x000001ff);
 	expect_int("r55 just over", vto_r55_level_word(0x0201), 0x00010201);
 	/*
-	 * Probe-tip volts. Zero pixels is 0x5b4b. Probe 10 is the channel
-	 * default, so 1.5 V at 1 V/div is 0.15 div (code 0x5cab). Probe 1
-	 * makes the same number a BNC voltage: 1.5 div, code 0x690b.
+	 * Probe-tip volts. Zero pixels is 0x5b4b. Probe 1 is the channel
+	 * default, so 1.5 V at 1 V/div is 1.5 div (code 0x690b). Probe 10
+	 * makes the same number a tip voltage: 0.15 div, code 0x5cab.
 	 * One displayed division (10 V tip, probe 10, 1 V/div) is 25718.
 	 */
 	expect_int("level 0", vto_r55_level_code(0.0, 1.0, 10.0), 0x5b4b);

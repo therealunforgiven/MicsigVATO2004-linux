@@ -217,6 +217,31 @@ class ViewStabilityTests(unittest.TestCase):
         _xr, yr = win.view.viewRange()
         self.assertAlmostEqual(yr[1] - yr[0], 80.0, delta=1.0)
 
+    def test_open_channel_spikes_do_not_squash_ch1(self):
+        win = self._window()
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        win.ch_vdiv[0].setCurrentText("5V")
+        win.ch_vdiv[1].setCurrentText("5V")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        win.ch_probe[1].setCurrentText("x1 (1:1)")
+        win._set_channel_enabled(0, True)
+        win._set_channel_enabled(1, True)
+        n = 4000
+        t = np.arange(n)
+        ch1 = np.where(t % 40 < 20, 3.45, 0.05)
+        ch2 = np.zeros(n)
+        ch2[100] = 69.0
+        ch2[200] = -63.0
+        win.on_frame({"CH1": ch1, "CH2": ch2}, 100_000.0)
+        self._app.processEvents()
+        _xr, yr = win.view.viewRange()
+        y_span = yr[1] - yr[0]
+        # 5 V/div, eight divisions. The CH2 spikes must not open a ±70 V grid.
+        self.assertLess(y_span, 50.0)
+        _t, drawn = win.view._export["CH1"]
+        self.assertGreater(float(drawn.max() - drawn.min()), 3.0)
+        self.assertGreater((float(drawn.max()) - float(drawn.min())) / y_span, 0.05)
+
     def test_crank_and_100k_buffer_also_hold_the_grid(self):
         win = self._window()
         win.buf_cb.setCurrentText("100k (Live Frame)")

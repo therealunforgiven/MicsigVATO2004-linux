@@ -1106,6 +1106,7 @@ class OscilloscopeWindow(QMainWindow):
             "vdiv": [box.currentText() for box in self.ch_vdiv],
             "coupling": [box.currentText() for box in self.ch_coup],
             "enabled": [box.isChecked() for box in self.ch_en],
+            "probe": [PROBE_SCALES[box.currentText()] for box in self.ch_probe],
             "triggersource": self.src_cb.currentText(),
             "triggerslope": ["r", "f", "e"][slope_i],
             "triggerlevel": self.lvl_spin.value(),

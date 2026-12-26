@@ -895,7 +895,21 @@ class WaveformView(pg.PlotWidget):
                 self.curves["MATH"].setData([], [])
 
         self._export = export
-        y_lock = [np.asarray(window, dtype=np.float64) for window in self._channel_windows.values() if len(window)]
+        y_lock = []
+        for window in self._channel_windows.values():
+            y = np.asarray(window, dtype=np.float64).reshape(-1)
+            if len(y) == 0:
+                continue
+            # Rare open-input spikes must not stretch the shared grid and
+            # squash the other channels. The body of each trace still sets
+            # the window; a real signal taller than the grid still expands.
+            if len(y) >= 32:
+                y_lock.append(np.array([
+                    float(np.percentile(y, 0.5)),
+                    float(np.percentile(y, 99.5)),
+                ], dtype=np.float64))
+            else:
+                y_lock.append(y)
         if not lock_vertical:
             overlay, has_ref = self._overlay_levels()
             if has_ref and overlay:

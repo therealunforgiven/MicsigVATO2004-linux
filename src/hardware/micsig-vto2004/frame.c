@@ -702,10 +702,9 @@ SR_PRIV uint16_t vto_r55_level_code(double volts, double vdiv, double probe)
 
 	/*
 	 * volts are probe-tip volts, the same unit as vto_sample_to_volts().
-	 * ch_defaults() sets probe to 10, so triggerlevel 1.5 at 1 V/div is
-	 * 1.5 V at the tip: 0.15 V at the BNC, 0.15 divisions. A 1.5 V BNC
-	 * threshold is triggerlevel 15 with that probe, or probe 1 and
-	 * triggerlevel 1.5.
+	 * ch_defaults() sets probe to 1, so triggerlevel 1.5 at 1 V/div is
+	 * 1.5 V at the BNC. A 1.5 V tip threshold with a 10x probe is
+	 * triggerlevel 15, or probe 10 and triggerlevel 1.5.
 	 *
 	 * 0 pixels = 0x5b4b (23371), then 128/3 codes per pixel (one
 	 * division is 2346.667 codes). The 11 Dec capture's upper threshold
