@@ -108,10 +108,20 @@ def save_range_lines(text, path=None):
     if folder:
         os.makedirs(folder, exist_ok=True)
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    block = "".join("%s %s\n" % (stamp, line) for line in kept)
     try:
-        with open(path, "a", encoding="utf-8") as fh:
-            for line in kept:
-                fh.write("%s %s\n" % (stamp, line))
+        previous = ""
+        if os.path.isfile(path) and os.path.getsize(path) > _CAL_LOG_LIMIT:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                previous = fh.read()[-(_CAL_LOG_LIMIT // 2):]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(previous)
+                if previous and not previous.endswith("\n"):
+                    fh.write("\n")
+                fh.write(block)
+        else:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(block)
     except OSError:
         return None
     return path
@@ -328,7 +338,9 @@ class ScopeWorker(QThread):
         elif "us" in label or label.endswith("us") or "u" in label:
             period = value * 10.0 / 1_000_000.0
         # Frame period is about one screen. Allow several frames plus USB open.
-        return max(2.5, period * 8.0 + 1.5)
+        # Soak 3 reset-zoom timeouts missed this deadline by 17-30 ms,
+        # while the apply confirmation was still in flight.
+        return max(2.5, period * 8.0 + 1.5) + 0.25
 
     def _note_live_apply(self, text):
         if not text:
@@ -742,6 +754,13 @@ class ScopeWorker(QThread):
                         self._awaiting_apply = False
                         self.applied_gen = int(self.settings_gen)
                 if self._awaiting_apply and time.monotonic() >= self._apply_deadline:
+                    # One more stderr read: the confirmation can arrive in
+                    # the same slice that crosses the deadline.
+                    late, _tail = self._pull_stderr(cap)
+                    if late and self._note_live_apply(late) == "applied":
+                        self._awaiting_apply = False
+                        self.applied_gen = int(self.settings_gen)
+                        continue
                     # The loaded driver never applied the live change.
                     self._awaiting_apply = False
                     self._close_capture(cap)

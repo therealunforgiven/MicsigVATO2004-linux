@@ -1604,7 +1604,28 @@ class WaveformView(pg.PlotWidget):
         # Noise spreads through the middle, so the two rails together stay low.
         if low_frac < 0.025 or high_frac < 0.025:
             return False
-        return (low_frac + high_frac) >= 0.55
+        if (low_frac + high_frac) < 0.55:
+            return False
+        # CH1 soak readings of 45 kHz and 1.19 MHz were 2-4 sample spikes
+        # on a clipped cam edge. A real pulse, including a 5% crank tooth,
+        # stays on the narrow rail for several samples.
+        return self._rail_runs_are_wide(y, vmin, vmax, pk_pk)
+
+    def _rail_runs_are_wide(self, y, vmin, vmax, pk_pk):
+        low = y <= (vmin + 0.25 * pk_pk)
+        high = y >= (vmax - 0.25 * pk_pk)
+        widths = []
+        for mask in (low, high):
+            if not np.any(mask):
+                return False
+            padded = np.concatenate(([False], mask, [False]))
+            edges = np.diff(padded.astype(np.int8))
+            starts = np.flatnonzero(edges == 1)
+            stops = np.flatnonzero(edges == -1)
+            if len(starts) == 0 or len(starts) != len(stops):
+                return False
+            widths.append(float(np.median(stops - starts)))
+        return min(widths) >= 6.0
 
     def _estimate_freq(self, y, sample_rate):
         """Rising-edge frequency with hysteresis and a median period.

@@ -1168,14 +1168,14 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 		 * is not labeled with the new short depth. 100000 stays a
 		 * legal length afterwards: the 0x0105 unit returns it on
 		 * the short depths. */
-		devc->depth_inflight = 1;
+		devc->depth_inflight = 2;
 		devc->stale_100k_drops = 0;
 		devc->learned_short_100k = 0;
 		devc->last_wave_len = 0;
 	}
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
-			devc->range_log_pending = 1;
+			devc->range_log_pending = 4;
 	}
 	if (devc->want[0].vdiv_idx != devc->prog[0].vdiv_idx)
 		devc->offset_state = 0;
@@ -1395,10 +1395,11 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
-	if (!devc->first_frame_logged || devc->range_log_pending) {
+	if (!devc->first_frame_logged || devc->range_log_pending > 0) {
 		log_first_frame(sdi, &info, n);
 		devc->first_frame_logged = 1;
-		devc->range_log_pending = 0;
+		if (devc->range_log_pending > 0)
+			devc->range_log_pending--;
 	}
 
 	if (devc->want[0].enabled && devc->offset_state < 4) {

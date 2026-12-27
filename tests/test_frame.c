@@ -432,7 +432,7 @@ int main(void)
 	expect_int("settle clean", vto_settle_drop_count(0, 0), 0);
 	expect_int("settle pre-run vdiv", vto_settle_drop_count(1, 0), 0);
 	expect_int("settle mid-run idle", vto_settle_drop_count(0, 1), 0);
-	expect_int("settle mid-run dirty", vto_settle_drop_count(1, 1), 3);
+	expect_int("settle mid-run dirty", vto_settle_drop_count(1, 1), 5);
 	{
 		int stale = 0;
 		int learned = 0;
@@ -703,25 +703,25 @@ int main(void)
 		expect_int("delivered 100ms",
 			vto_delivered_hz(250000000ull / 500u, 500000, 100000),
 			100000ull);
-		/* FPGA kept wave_len 100000. Do not report 500 MHz..10 GHz. */
-		expect_int("cap 20us",
+		/* FPGA kept wave_len 100000. Samples stay at clock/5. */
+		expect_int("short 20us",
 			vto_delivered_hz(250000000ull, 50000, 100000),
-			250000000ull);
-		expect_int("cap 10us",
+			50000000ull);
+		expect_int("short 10us",
 			vto_delivered_hz(250000000ull, 25000, 100000),
-			250000000ull);
-		expect_int("cap 2us",
+			50000000ull);
+		expect_int("short 2us",
 			vto_delivered_hz(250000000ull, 5000, 100000),
-			250000000ull);
-		expect_int("cap 1us",
+			50000000ull);
+		expect_int("short 1us",
 			vto_delivered_hz(250000000ull, 2500, 100000),
-			250000000ull);
-		expect_int("cap 50us",
+			50000000ull);
+		expect_int("short 50us",
 			vto_delivered_hz(250000000ull / 5u, 25000, 100000),
-			250000000ull / 5u);
-		expect_int("cap 100us",
+			10000000ull);
+		expect_int("short 100us",
 			vto_delivered_hz(250000000ull / 5u, 50000, 100000),
-			250000000ull / 5u);
+			10000000ull);
 		expect_int("20us when depth stuck",
 			vto_delivered_hz(250000000ull, 50000, 10000),
 			50000000ull);

@@ -343,6 +343,48 @@ class SoakRegressionTests(unittest.TestCase):
         x0, x1 = win.view.viewRange()[0]
         self.assertAlmostEqual(x1 - x0, 0.01, delta=0.002)
 
+    def test_100us_rate_keeps_a_1khz_square_near_1khz(self):
+        from reference_math import live_rate_for_timebase
+        win = self._window()
+        rate = live_rate_for_timebase("100 us/div")
+        self.assertEqual(rate, 10_000_000.0)
+        n = 100_000
+        t = np.arange(n) / rate
+        square = np.where(np.sin(2 * np.pi * 1000.0 * t) >= 0.0, 2.5, -1.5)
+        metrics = win.view._calc_metrics(square, rate, volts_per_div=5.0)
+        self.assertIsNotNone(metrics["freq"])
+        self.assertLess(abs(metrics["freq"] - 1000.0), 20.0)
+        # The soak label of 50 MS/s is what turned that square into 5 kHz.
+        wrong = win.view._calc_metrics(square, 50_000_000.0, volts_per_div=5.0)
+        self.assertGreater(wrong["freq"], 4000.0)
+
+    def test_short_spikes_do_not_report_ch1_frequency(self):
+        win = self._window()
+        rate = 1_000_000.0
+        y = np.full(100_000, -0.07)
+        for i in range(100, len(y) - 100, 22):
+            y[i:i + 4] = 0.345
+        metrics = win.view._calc_metrics(y, rate, volts_per_div=1.0)
+        self.assertIsNone(metrics["freq"])
+        self.assertEqual(metrics["Freq."], "---")
+
+    def test_pending_timebase_keeps_the_capture_axis_and_save_label(self):
+        win = self._window()
+        win.tb_cb.setCurrentText("2 ms/div")
+        rate = 5_000_000.0
+        y = np.linspace(-1.0, 1.0, 1000).astype(np.float32)
+        win.on_frame({"CH1": y, "CH2": y, "CH3": y, "CH4": y}, rate)
+        win._acquisition_running = lambda: True
+        win.tb_cb.setCurrentText("100 us/div")
+        self._app.processEvents()
+        x0, x1 = win.view.viewRange()[0]
+        self.assertAlmostEqual(x1 - x0, 0.02, delta=0.003)
+        self.assertIn("Waiting for a capture at 100 us/div", win._status)
+        self.assertIn("2 ms/div", win._status)
+        saved = win._capture_settings()
+        self.assertEqual(saved["timebase"], "2 ms/div")
+        self.assertEqual(saved["sample_rate"], rate)
+
     def test_launcher_rebuilds_with_bash(self):
         path = os.path.join(os.path.dirname(__file__), "..", "launch_scope.sh")
         with open(path, encoding="utf-8") as fh:

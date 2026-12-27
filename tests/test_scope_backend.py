@@ -660,6 +660,14 @@ class LiveStreamBehaviorTests(unittest.TestCase):
         self.assertIn("raw counts min -80 max 90", saved_range)
         self.assertNotIn("unrelated", saved_range)
         self.assertTrue(range_log_path().endswith(os.path.join("micsig-scope", "range.log")))
+        with open(range_path, "w", encoding="utf-8") as fh:
+            fh.write("old\n" * 80000)
+        self.assertGreater(os.path.getsize(range_path), 256 * 1024)
+        save_range_lines(range_text, range_path)
+        self.assertLessEqual(os.path.getsize(range_path), 256 * 1024)
+        with open(range_path, encoding="utf-8") as fh:
+            trimmed = fh.read()
+        self.assertIn("raw counts min -80 max 90", trimmed)
 
     def test_live_apply_keeps_the_child_and_advances_generation(self):
         tmp = tempfile.TemporaryDirectory()

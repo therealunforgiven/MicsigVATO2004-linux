@@ -159,12 +159,13 @@ class EepromTests(unittest.TestCase):
         self.assertEqual(delivered_hz(acq, 500_000, 100_000), 50_000_000)
         self.assertEqual(delivered_hz(acq // 250, 500_000, 100_000), 200_000)
         self.assertEqual(delivered_hz(acq // 500, 500_000, 100_000), 100_000)
-        # FPGA still sent 100000 samples. Cap at the acquisition clock.
-        self.assertEqual(delivered_hz(acq, 50_000, 100_000), acq)
-        self.assertEqual(delivered_hz(acq, 25_000, 100_000), acq)
-        self.assertEqual(delivered_hz(acq, 5_000, 100_000), acq)
-        self.assertEqual(delivered_hz(acq, 2_500, 100_000), acq)
-        self.assertEqual(delivered_hz(acq // 5, 25_000, 100_000), acq // 5)
+        # FPGA still sent 100000 samples. They stay at clock/5.
+        self.assertEqual(delivered_hz(acq, 50_000, 100_000), acq // 5)
+        self.assertEqual(delivered_hz(acq, 25_000, 100_000), acq // 5)
+        self.assertEqual(delivered_hz(acq, 5_000, 100_000), acq // 5)
+        self.assertEqual(delivered_hz(acq, 2_500, 100_000), acq // 5)
+        self.assertEqual(delivered_hz(acq // 5, 25_000, 100_000), acq // 25)
+        self.assertEqual(delivered_hz(acq // 5, 50_000, 100_000), 10_000_000)
         self.assertEqual(delivered_hz(acq, 50_000, 10_000), 50_000_000)
         # 200 mV scaling is 0.2 V/div, not the 1 V/div scale.
         self.assertAlmostEqual(sample_to_volts(55, 0.2, 10.0), 2.0)

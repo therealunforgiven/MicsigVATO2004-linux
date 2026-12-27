@@ -767,24 +767,23 @@ SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth)
 SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 		uint32_t wave_len)
 {
-	uint64_t rate;
 	uint32_t expect;
 
 	if (!acq_hz || !depth || !wave_len)
 		return 0;
 	/*
-	 * A committed depth decimates to depth/5 samples. The 0x0105 unit
-	 * kept wave_len at 100000 for the short depths, and
-	 * acq * 100000 / depth then reported 500 MHz, 1 GHz and 10 GHz.
-	 * Never report a rate above the acquisition clock in that case.
+	 * A committed depth decimates to depth/5 samples, so the sample
+	 * rate is the acquisition clock / 5. The soak unit kept wave_len
+	 * at 100000 on the short depths. acq * 100000 / depth then
+	 * reported 500 MHz and above, and capping that at the clock
+	 * reported 50 MHz at 100 us/div. Soak 3 drew a 1 kHz square as
+	 * 5 kHz on that label: the 100000 samples were still spaced at
+	 * clock/5. Extra samples lengthen the record. They do not raise
+	 * the rate above the decimated clock.
 	 */
 	expect = depth / 5u;
-	if (!expect || wave_len > expect) {
-		if (wave_len >= depth)
-			return acq_hz;
-		rate = acq_hz * (uint64_t)wave_len / (uint64_t)depth;
-		return rate > acq_hz ? acq_hz : rate;
-	}
+	if (!expect || wave_len > expect)
+		return acq_hz / 5u;
 	return acq_hz * (uint64_t)wave_len / (uint64_t)depth;
 }
 
@@ -877,7 +876,9 @@ SR_PRIV int vto_settle_drop_count(int frontend_changed,
 {
 	if (!frontend_changed || !acquisition_running)
 		return 0;
-	return 3;
+	/* Soak 3 kept a first frame whose raw counts still belonged to the
+	 * previous range. Three drops were not enough on that transition. */
+	return 5;
 }
 
 SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,

@@ -258,6 +258,7 @@ class OscilloscopeWindow(QMainWindow):
         self._pan_follow = True
         self._last_traces = None
         self._last_rate = 0.0
+        self._shown_capture = None
         self._pending_live_frame = None
         self._live_flush_scheduled = False
         self._capture_gen = 0
@@ -1308,6 +1309,7 @@ class OscilloscopeWindow(QMainWindow):
             self._scale_sig = hardware[:4]
             if scale_changed and self._acquisition_running():
                 self._reset_ring_buffer()
+                self._note_waiting_for_capture()
         # One generation for every worker. The worker must not invent its own,
         # or init plus start_acq leaves applied_gen ahead of the window and
         # every live frame is dropped.
@@ -1547,13 +1549,16 @@ class OscilloscopeWindow(QMainWindow):
                 self._ring_rate = rate_f
             self._last_traces = traces
             self._last_rate = float(rate)
+            self._shown_capture = self._settings_snapshot()
+            if self._status.startswith("Waiting for a capture"):
+                self._status = ""
             if self._pan_follow and self.pan_slider.value() != 1000:
                 self.pan_slider.blockSignals(True)
                 self.pan_slider.setValue(1000)
                 self.pan_slider.blockSignals(False)
         enabled = [box.isChecked() for box in self.ch_en]
         mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
-        tb_us = timebase_to_us(self.tb_cb.currentText())
+        tb_us = timebase_to_us(self._display_timebase())
         pan = self.pan_slider.value() / 1000.0
         self._newest_traces = traces
         self._newest_rate = float(rate)
@@ -1592,12 +1597,55 @@ class OscilloscopeWindow(QMainWindow):
         self._refresh_status()
         return stats
 
+    def _settings_snapshot(self):
+        return {
+            "timebase": self.tb_cb.currentText(),
+            "vdiv": [box.currentText() for box in self.ch_vdiv],
+            "rate": float(self._last_rate or 0.0),
+            "trigger_mode": self.mode_cb.currentText(),
+            "trigger_source": self.src_cb.currentText(),
+            "trigger_level": float(self.lvl_spin.value()),
+        }
+
+    def _capture_is_pending(self):
+        shown = getattr(self, "_shown_capture", None)
+        if not shown or not self._acquisition_running():
+            return False
+        if shown.get("timebase") != self.tb_cb.currentText():
+            return True
+        return list(shown.get("vdiv") or []) != [box.currentText() for box in self.ch_vdiv]
+
+    def _display_timebase(self):
+        if self._capture_is_pending():
+            return self._shown_capture["timebase"]
+        return self.tb_cb.currentText()
+
+    def _display_vdivs(self):
+        if self._capture_is_pending():
+            return list(self._shown_capture.get("vdiv") or [])
+        return [box.currentText() for box in self.ch_vdiv]
+
+    def _note_waiting_for_capture(self):
+        if not self._acquisition_running():
+            return
+        shown = getattr(self, "_shown_capture", None) or {}
+        held = shown.get("timebase") or "the previous capture"
+        mode = self.mode_cb.currentText()
+        wait = " Waiting for trigger." if mode in ("Normal", "Single") else ""
+        self._status = (
+            f"Waiting for a capture at {self.tb_cb.currentText()}. "
+            f"Showing the capture taken at {held}.{wait}"
+        )
+        self._refresh_status()
+
     def _channel_metric_vdivs(self, probe_mults):
         """Hardware V/div times the probe, in the same volts the metrics use."""
         scales = []
+        labels = self._display_vdivs()
         for index, box in enumerate(self.ch_vdiv):
             try:
-                hw = hardware_vdiv_volts(box.currentText())
+                label = labels[index] if index < len(labels) else box.currentText()
+                hw = hardware_vdiv_volts(label)
             except ValueError:
                 hw = 1.0
             probe = 1.0
@@ -1616,11 +1664,13 @@ class OscilloscopeWindow(QMainWindow):
         if self._screen_vdiv is not None:
             return self._screen_vdiv
         scales = []
+        labels = self._display_vdivs()
         for index, on in enumerate(enabled):
             if not on:
                 continue
             try:
-                hw = hardware_vdiv_volts(self.ch_vdiv[index].currentText())
+                label = labels[index] if index < len(labels) else self.ch_vdiv[index].currentText()
+                hw = hardware_vdiv_volts(label)
             except ValueError:
                 hw = 1.0
             scales.append(max(hw, 1e-6) * float(probe_mults[index]))
@@ -1920,16 +1970,17 @@ class OscilloscopeWindow(QMainWindow):
         self.push_settings()
         self._reset_live_ring()
         self.view.reset_zoom()
+        # The samples on screen belong to the previous timebase. Keep that
+        # axis until a frame captured at the new timebase arrives. Moving
+        # the axis first drew a 2 ms capture under a 100 us grid.
+        if self._acquisition_running() and self._last_traces is not None:
+            self._note_waiting_for_capture()
+            self._redisplay()
+            return
         span = timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0
         # Move the axis to the selected timebase immediately. Leaving the
         # previous range made 1 ms/div open on a 0-1 s axis.
         self.view.setXRange(0.0, span, padding=0)
-        # The samples on screen belong to the previous timebase. Leave that
-        # plot up until a frame captured at the new timebase arrives.
-        if self._acquisition_running():
-            self._status = f"Waiting for a capture at {self.tb_cb.currentText()}"
-            self._refresh_status()
-            return
         self._redisplay()
 
     def _set_timebase(self, label):
@@ -2570,24 +2621,27 @@ class OscilloscopeWindow(QMainWindow):
     def _capture_settings(self):
         """Scope setup written into a capture so a later drop can restore it."""
         slope = ["r", "f", "e"][min(2, max(0, self.edge_cb.currentIndex()))]
+        shown = getattr(self, "_shown_capture", None) or {}
+        vdivs = list(shown.get("vdiv") or [])
         channels = []
         for index in range(4):
             probe = self.ch_probe[index].currentText()
+            vdiv = vdivs[index] if index < len(vdivs) else self.ch_vdiv[index].currentText()
             channels.append({
                 "name": f"CH{index + 1}",
                 "enabled": self.ch_en[index].isChecked(),
-                "vdiv": self.ch_vdiv[index].currentText(),
+                "vdiv": vdiv,
                 "coupling": self.ch_coup[index].currentText(),
                 "probe": probe,
                 "label": self.ch_label[index].text().strip(),
                 "probe_factor": float(PROBE_SCALES.get(probe, 1.0)),
             })
         return {
-            "sample_rate": float(self._last_rate or 0.0),
-            "timebase": self.tb_cb.currentText(),
-            "trigger_mode": self.mode_cb.currentText(),
-            "trigger_source": self.src_cb.currentText(),
-            "trigger_level": float(self.lvl_spin.value()),
+            "sample_rate": float(shown.get("rate") or self._last_rate or 0.0),
+            "timebase": shown.get("timebase") or self.tb_cb.currentText(),
+            "trigger_mode": shown.get("trigger_mode") or self.mode_cb.currentText(),
+            "trigger_source": shown.get("trigger_source") or self.src_cb.currentText(),
+            "trigger_level": float(shown.get("trigger_level", self.lvl_spin.value())),
             "trigger_slope": slope,
             "title": self._active_test.title if self._active_test else "capture",
             "notes": self.session_notes.get("notes", ""),

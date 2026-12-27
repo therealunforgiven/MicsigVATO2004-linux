@@ -220,17 +220,18 @@ def choose_display_vdiv(peak_to_peak, steps=None):
 def live_rate_for_timebase(label):
     """Sample rate this VTO2004 reports when a frame holds 100000 samples.
 
-    The soak unit returned 100000 samples at every timebase, so the rate is
-    acquisition_clock * 100000 / depth, capped at the acquisition clock.
+    The soak unit returned 100000 samples at every timebase. Those samples
+    stay at the decimated rate, acquisition clock / 5. At 100 us/div that
+    is 10 MS/s. Reporting the 50 MHz clock drew a 1 kHz square as 5 kHz.
     """
     text = str(label or "")
     table = {
-        "1 us/div": 250_000_000.0,
-        "2 us/div": 250_000_000.0,
-        "10 us/div": 250_000_000.0,
-        "20 us/div": 250_000_000.0,
-        "50 us/div": 50_000_000.0,
-        "100 us/div": 50_000_000.0,
+        "1 us/div": 50_000_000.0,
+        "2 us/div": 50_000_000.0,
+        "10 us/div": 50_000_000.0,
+        "20 us/div": 50_000_000.0,
+        "50 us/div": 10_000_000.0,
+        "100 us/div": 10_000_000.0,
         "200 us/div": 50_000_000.0,
         "1 ms/div": 10_000_000.0,
         "2 ms/div": 5_000_000.0,
