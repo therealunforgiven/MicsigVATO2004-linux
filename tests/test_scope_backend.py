@@ -30,7 +30,9 @@ from scope_backend import (  # noqa: E402
     _parse_rate,
     calibration_log_path,
     live_usb_exit_status,
+    range_log_path,
     save_calibration_lines,
+    save_range_lines,
 )
 from vto_stream import VtoFrameParser, encode_vto_frame, split_config  # noqa: E402
 
@@ -644,6 +646,20 @@ class LiveStreamBehaviorTests(unittest.TestCase):
         self.assertNotIn("noise that should not be saved", body)
         self.assertTrue(calibration_log_path().endswith(os.path.join("micsig-scope", "calibration.log")))
         self.assertIsNone(save_calibration_lines(text, path))
+        range_path = os.path.join(tmp.name, "range.log")
+        range_text = (
+            "sr: CH2 slot 1 scale range 5 V want 5 V depth 50000 probe 1 "
+            "raw counts min -80 max 90, header ADC min 10 max 200 (bytes 1/2), "
+            "R241 0x1 0x2 0x3.\n"
+            "sr: unrelated\n"
+        )
+        self.assertEqual(save_range_lines(range_text, range_path), range_path)
+        with open(range_path, encoding="utf-8") as fh:
+            saved_range = fh.read()
+        self.assertIn("scale range 5 V want 5 V", saved_range)
+        self.assertIn("raw counts min -80 max 90", saved_range)
+        self.assertNotIn("unrelated", saved_range)
+        self.assertTrue(range_log_path().endswith(os.path.join("micsig-scope", "range.log")))
 
     def test_live_apply_keeps_the_child_and_advances_generation(self):
         tmp = tempfile.TemporaryDirectory()

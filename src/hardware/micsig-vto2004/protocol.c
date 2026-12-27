@@ -1173,6 +1173,10 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 		devc->learned_short_100k = 0;
 		devc->last_wave_len = 0;
 	}
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
+			devc->range_log_pending = 1;
+	}
 	if (devc->want[0].vdiv_idx != devc->prog[0].vdiv_idx)
 		devc->offset_state = 0;
 
@@ -1292,12 +1296,15 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 			if (s > raw_max)
 				raw_max = s;
 		}
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
-		if (!vto_r241_words(ch, devc->want[ch].vdiv_idx, r241))
+		/* Scaling uses prog. want can already name the next range. */
+		vdiv = vdiv_volts(devc->prog[ch].vdiv_idx);
+		if (!vto_r241_words(ch, devc->prog[ch].vdiv_idx, r241))
 			r241[0] = r241[1] = r241[2] = 0;
-		sr_info("CH%d slot %d vdiv %.4g V probe %lu raw counts min %d max %d, "
+		sr_info("CH%d slot %d scale range %.4g V want %.4g V depth %" PRIu64
+			" probe %lu raw counts min %d max %d, "
 			"header ADC min %d max %d (bytes %u/%u), R241 0x%08x 0x%08x 0x%08x.",
-			ch + 1, slot, vdiv, (unsigned long)devc->want[ch].probe,
+			ch + 1, slot, vdiv, vdiv_volts(devc->want[ch].vdiv_idx),
+			devc->depth_prog, (unsigned long)devc->prog[ch].probe,
 			raw_min, raw_max,
 			info->adc_min[ch], info->adc_max[ch],
 			info->adc_min_byte[ch], info->adc_max_byte[ch],
@@ -1388,9 +1395,10 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
-	if (!devc->first_frame_logged) {
+	if (!devc->first_frame_logged || devc->range_log_pending) {
 		log_first_frame(sdi, &info, n);
 		devc->first_frame_logged = 1;
+		devc->range_log_pending = 0;
 	}
 
 	if (devc->want[0].enabled && devc->offset_state < 4) {

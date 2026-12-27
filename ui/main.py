@@ -1308,10 +1308,6 @@ class OscilloscopeWindow(QMainWindow):
             self._scale_sig = hardware[:4]
             if scale_changed and self._acquisition_running():
                 self._reset_ring_buffer()
-            if scale_changed:
-                # The analog range can still be the previous V/div for a
-                # few frames after the driver reports the change applied.
-                self._vdiv_settle_until = time.monotonic() + 0.08
         # One generation for every worker. The worker must not invent its own,
         # or init plus start_acq leaves applied_gen ahead of the window and
         # every live frame is dropped.
@@ -1412,8 +1408,6 @@ class OscilloscopeWindow(QMainWindow):
         lengths = [len(v) for v in (traces or {}).values()]
         self._pending_live_n = max(lengths) if lengths else 0
         if self._live_rate_mismatch(rate):
-            return
-        if time.monotonic() < float(getattr(self, "_vdiv_settle_until", 0.0)):
             return
         self._pending_live_frame = (traces, rate, meta)
         if self._live_flush_scheduled:

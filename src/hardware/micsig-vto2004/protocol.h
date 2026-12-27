@@ -73,6 +73,7 @@ struct dev_context {
 	int r241_prog[VTO_CHANNELS];
 	int header_sent;
 	int first_frame_logged;
+	int range_log_pending;
 	int relay_latched;
 	uint16_t r164_ch1;
 	int offset_state;

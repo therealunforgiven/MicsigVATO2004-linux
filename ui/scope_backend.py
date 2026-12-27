@@ -38,6 +38,11 @@ _CAL_LOG_LIMIT = 256 * 1024
 _LAST_CAL_SIGNATURE = None
 
 
+def range_log_path():
+    """Sibling of the calibration log, with raw counts after each V/div change."""
+    return os.path.join(os.path.dirname(calibration_log_path()), "range.log")
+
+
 def calibration_log_path():
     """File the UI writes driver calibration lines to after a hardware run."""
     if os.name == "nt":
@@ -82,6 +87,31 @@ def save_calibration_lines(text, path=None):
         else:
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(block)
+    except OSError:
+        return None
+    return path
+
+
+def save_range_lines(text, path=None):
+    """Append raw-count lines that name the scale range and the requested range."""
+    if not text:
+        return None
+    kept = [
+        line.rstrip()
+        for line in str(text).splitlines()
+        if "raw counts" in line and "scale range" in line
+    ]
+    if not kept:
+        return None
+    path = path or range_log_path()
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            for line in kept:
+                fh.write("%s %s\n" % (stamp, line))
     except OSError:
         return None
     return path
@@ -147,6 +177,7 @@ class ScopeWorker(QThread):
         self._stderr_hold = ""
         self._cal_hold = ""
         self.calibration_log = calibration_log_path()
+        self.range_log = range_log_path()
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._meta_lock = threading.Lock()
@@ -592,9 +623,11 @@ class ScopeWorker(QThread):
         self._cal_hold += text
         lines = self._cal_hold.split("\n")
         self._cal_hold = lines[-1]
-        saved = save_calibration_lines("\n".join(lines[:-1]), self.calibration_log)
+        chunk = "\n".join(lines[:-1])
+        saved = save_calibration_lines(chunk, self.calibration_log)
         if saved:
             self.calibration_log = saved
+        save_range_lines(chunk, getattr(self, "range_log", None))
 
     def _note_battery(self, text):
         if not text:
