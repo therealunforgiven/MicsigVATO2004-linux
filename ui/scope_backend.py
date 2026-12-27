@@ -99,7 +99,9 @@ def save_range_lines(text, path=None):
     kept = [
         line.rstrip()
         for line in str(text).splitlines()
-        if "raw counts" in line and "scale range" in line
+        if ("raw counts" in line and "scale range" in line)
+        or "do not match the" in line
+        or "level step inside the frame" in line
     ]
     if not kept:
         return None
@@ -780,8 +782,11 @@ class ScopeWorker(QThread):
                         same_channels = (
                             self._restart_signature() == getattr(self, "_active_restart", None)
                         )
-                        single = (self._settings_view().get("device_mode") == "Single")
-                        if same_channels and not single and self._apply_live_settings(cap):
+                        # Entering or leaving Single still restarts: the child
+                        # is opened with --frames 1 or --continuous. A V/div
+                        # change while Single is already armed can stay on
+                        # the open session.
+                        if same_channels and self._apply_live_settings(cap):
                             active = signature
                             self._active_sig = active
                             pending_sig = None

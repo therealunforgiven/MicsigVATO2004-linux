@@ -308,6 +308,9 @@ class SoakRegressionTests(unittest.TestCase):
         self.assertIn("vto_keep_wave_len", src)
         self.assertIn("scale range", src)
         self.assertIn("range_log_pending", src)
+        self.assertIn("arm_next_frame(sdi)", src)
+        self.assertIn("do not match the", src)
+        self.assertIn("level step inside the frame", src)
         self.assertIn("vdiv_volts(devc->prog[ch].vdiv_idx)", src)
         self.assertIn("do not touch R12", src)
         self.assertNotIn("CH1 R12 centered", src)
@@ -357,6 +360,36 @@ class SoakRegressionTests(unittest.TestCase):
         # The soak label of 50 MS/s is what turned that square into 5 kHz.
         wrong = win.view._calc_metrics(square, 50_000_000.0, volts_per_div=5.0)
         self.assertGreater(wrong["freq"], 4000.0)
+
+    def test_slow_timebase_pulses_and_squares_keep_frequency(self):
+        win = self._window()
+        cases = (
+            ("5% 1 kHz at 100 ms", 100_000.0, 1000.0, 0.05),
+            ("5% 2 kHz at 50 ms", 200_000.0, 2000.0, 0.05),
+            ("10% 2 kHz at 100 ms", 100_000.0, 2000.0, 0.10),
+            ("50% 20 kHz at 50 ms", 200_000.0, 20000.0, 0.50),
+            ("50% 10 kHz at 100 ms", 100_000.0, 10000.0, 0.50),
+        )
+        for name, rate, freq, duty in cases:
+            n = int(rate * 0.02)
+            t = np.arange(n) / rate
+            wave = np.where((t * freq) % 1.0 < duty, 4.0, 0.0)
+            metrics = win.view._calc_metrics(wave, rate, volts_per_div=1.0)
+            self.assertIsNotNone(metrics["freq"], name)
+            self.assertLess(abs(metrics["freq"] - freq), freq * 0.04, name)
+
+    def test_save_uses_the_current_trigger_when_no_capture_is_pending(self):
+        win = self._window()
+        win.tb_cb.setCurrentText("2 ms/div")
+        rate = 5_000_000.0
+        y = np.linspace(-1.0, 1.0, 200).astype(np.float32)
+        win.on_frame({"CH1": y}, rate)
+        win.mode_cb.setCurrentText("Normal")
+        win.lvl_spin.setValue(1.25)
+        saved = win._capture_settings()
+        self.assertEqual(saved["trigger_mode"], "Normal")
+        self.assertAlmostEqual(saved["trigger_level"], 1.25)
+        self.assertEqual(saved["timebase"], "2 ms/div")
 
     def test_short_spikes_do_not_report_ch1_frequency(self):
         win = self._window()

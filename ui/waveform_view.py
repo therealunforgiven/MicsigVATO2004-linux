@@ -1606,9 +1606,9 @@ class WaveformView(pg.PlotWidget):
             return False
         if (low_frac + high_frac) < 0.55:
             return False
-        # CH1 soak readings of 45 kHz and 1.19 MHz were 2-4 sample spikes
-        # on a clipped cam edge. A real pulse, including a 5% crank tooth,
-        # stays on the narrow rail for several samples.
+        # CH1 soak readings of 45 kHz and 1.19 MHz were 4-sample spikes
+        # on a clipped cam edge. A 5% pulse at a slow timebase is only
+        # about 5 samples wide, so the floor stays below that.
         return self._rail_runs_are_wide(y, vmin, vmax, pk_pk)
 
     def _rail_runs_are_wide(self, y, vmin, vmax, pk_pk):
@@ -1625,7 +1625,7 @@ class WaveformView(pg.PlotWidget):
             if len(starts) == 0 or len(starts) != len(stops):
                 return False
             widths.append(float(np.median(stops - starts)))
-        return min(widths) >= 6.0
+        return min(widths) >= 5.0
 
     def _estimate_freq(self, y, sample_rate):
         """Rising-edge frequency with hysteresis and a median period.

@@ -1277,6 +1277,10 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		int16_t raw_min = 32767;
 		int16_t raw_max = -32768;
+		int64_t high_first = 0;
+		int64_t high_second = 0;
+		unsigned high_first_n = 0;
+		unsigned high_second_n = 0;
 		uint32_t r241[3];
 		double vdiv;
 
@@ -1295,6 +1299,15 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 				raw_min = s;
 			if (s > raw_max)
 				raw_max = s;
+			if (s > 20) {
+				if (i < n / 2) {
+					high_first += s;
+					high_first_n++;
+				} else {
+					high_second += s;
+					high_second_n++;
+				}
+			}
 		}
 		/* Scaling uses prog. want can already name the next range. */
 		vdiv = vdiv_volts(devc->prog[ch].vdiv_idx);
@@ -1309,6 +1322,24 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 			info->adc_min[ch], info->adc_max[ch],
 			info->adc_min_byte[ch], info->adc_max_byte[ch],
 			r241[0], r241[1], r241[2]);
+		/* A 5 V or 2 V square on this unit stays inside about +/-90
+		 * counts. Soak 3's 10x history jump matched counts near 309
+		 * scaled as 5 V. Log that mismatch, and a mid-frame level
+		 * change, so the next run can tell a bad frame from a join. */
+		if (vdiv >= 2.0 && (raw_max > 220 || raw_min < -220))
+			sr_info("CH%d raw counts %d..%d do not match the %.4g V range.",
+				ch + 1, raw_min, raw_max, vdiv);
+		if (high_first_n > 8 && high_second_n > 8) {
+			int first_high = (int)(high_first / (int64_t)high_first_n);
+			int second_high = (int)(high_second / (int64_t)high_second_n);
+			int delta = first_high - second_high;
+
+			if (delta < 0)
+				delta = -delta;
+			if (delta > 25)
+				sr_info("CH%d level step inside the frame: high count %d then %d.",
+					ch + 1, first_high, second_high);
+		}
 	}
 }
 
@@ -1940,6 +1971,14 @@ static int receive_data(int fd, int revents, void *cb_data)
 			return TRUE;
 		}
 		sr_info("Live settings applied.");
+		/* A V/div write ends in R240 0x33. Soak 3 then sat about 9 s
+		 * with no frames. The frame armed before that write is gone,
+		 * and 0x55 alone does not arm the next one. */
+		if (arm_next_frame(sdi) != SR_OK) {
+			sr_err("Could not re-arm after a live setting change.");
+			devc->stop_requested = 1;
+			return TRUE;
+		}
 	}
 
 	/* Parse EP4 instead of discarding it, then keep the endpoint empty. */
