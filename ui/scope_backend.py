@@ -295,10 +295,15 @@ class ScopeWorker(QThread):
     def _close_capture(self, cap):
         if cap is None:
             return
+        # Ask the streamer to leave sr_session_run before SIGTERM. Trigger Off
+        # after Normal/Single restarts this child; a blocking USB wait must not
+        # pin the worker, and the GUI thread never joins this close.
+        self._send_child(cap, "quit")
         self._finish_proc(cap.proc)
-        for reader in cap.readers:
-            reader.join(timeout=2)
+        # Close pipes before join so a reader blocked in read() can exit.
         self._close_pipes(cap.proc)
+        for reader in cap.readers:
+            reader.join(timeout=0.4)
         with self._lock:
             if self._proc is cap.proc:
                 self._proc = None

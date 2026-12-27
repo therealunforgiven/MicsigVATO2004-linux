@@ -90,6 +90,7 @@ from app_icon import (
     mark_png_path,
 )
 from math_channels import MATH_OPS, OP_LABELS, MathChannelSpec, spec_from_legacy_mode
+from viewport import slider_to_zoom_factor, zoom_factor_to_slider
 from zoom_overview import ZoomOverviewBar
 from battery_gauge import (
     CRITICAL_PCT,
@@ -158,7 +159,10 @@ QMenuBar { background: #161B22; color: #E6EDF3; }
 QMenuBar::item:selected { background: #1F6FEB; }
 QMenu { background: #161B22; color: #E6EDF3; border: 1px solid #30363D; }
 QMenu::item:selected { background: #1F6FEB; }
-QToolBar { background: #161B22; border-bottom: 1px solid #30363D; spacing: 6px; padding: 2px; }
+QToolBar { background: #161B22; border-bottom: 1px solid #30363D; spacing: 2px; padding: 1px; }
+QToolBar QPushButton { padding: 4px 7px; }
+QToolBar QComboBox, QToolBar QLineEdit { padding: 2px 4px; }
+QToolBar QLabel { padding: 0 1px; }
 QDockWidget { color: #E6EDF3; font-weight: bold; }
 QDockWidget::title { background: #21262D; padding: 6px; border: 1px solid #30363D; }
 QStatusBar { background: #0D1117; color: #C9D1D9; }
@@ -248,6 +252,8 @@ class OscilloscopeWindow(QMainWindow):
         self._in_compare_set = False
         self._decoder = "Off"
         self._decoder_baud = None
+        self._trigger_mode_busy = False
+        self._trigger_settings_pending = False
         self._pan_follow = True
         self._last_traces = None
         self._last_rate = 0.0
@@ -348,6 +354,18 @@ class OscilloscopeWindow(QMainWindow):
         zoom_row = QHBoxLayout(self.zoom_bar)
         zoom_row.setContentsMargins(0, 0, 0, 0)
         zoom_row.addWidget(QLabel("Zoom"))
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setObjectName("zoomSlider")
+        self.zoom_slider.setRange(0, 1000)
+        self.zoom_slider.setValue(0)
+        self.zoom_slider.setToolTip("Left is 1.0x (full capture). Slide right to zoom in.")
+        self.zoom_slider.valueChanged.connect(self._on_zoom_slider)
+        zoom_row.addWidget(self.zoom_slider, stretch=1)
+        self.zoom_readout = QLabel("1.0x")
+        self.zoom_readout.setMinimumWidth(52)
+        self.zoom_readout.setToolTip("Current time zoom. 1.0x is the full capture.")
+        zoom_row.addWidget(self.zoom_readout)
+        zoom_row.addWidget(QLabel("Pan"))
         self.zoom_overview = ZoomOverviewBar()
         self.zoom_overview.window_changed.connect(self._on_overview_window)
         zoom_row.addWidget(self.zoom_overview, stretch=1)
@@ -451,11 +469,12 @@ class OscilloscopeWindow(QMainWindow):
         if os.path.isfile(mark):
             pix = QPixmap(mark)
             if not pix.isNull():
-                self.brand_badge.setPixmap(pix.scaledToHeight(22, Qt.TransformationMode.SmoothTransformation))
+                self.brand_badge.setPixmap(pix.scaledToHeight(18, Qt.TransformationMode.SmoothTransformation))
+        self.brand_badge.setContentsMargins(0, 0, 0, 0)
         self.toolbar.addWidget(self.brand_badge)
         tag = QLabel(BRAND_TAGLINE)
         tag.setObjectName("brandTagline")
-        tag.setStyleSheet("color: #67E8F9; font-weight: bold; padding: 0 6px;")
+        tag.setStyleSheet("color: #67E8F9; font-weight: bold; font-size: 12px; padding: 0 2px;")
         self.toolbar.addWidget(tag)
         self.toolbar.addSeparator()
         self.toolbar.addWidget(self.run_btn)
@@ -484,14 +503,15 @@ class OscilloscopeWindow(QMainWindow):
                 action.setVisible(False)
                 btn.hide()
         self.toolbar.addSeparator()
-        self.toolbar.addWidget(QLabel(" Timebase "))
+        self.toolbar.addWidget(QLabel("Timebase"))
         self.tb_cb = QComboBox()
         self.tb_cb.addItems(list(TIMEBASE_LABELS))
+        self.tb_cb.setMaximumWidth(92)
         self.tb_cb.setCurrentText("1 ms/div")
         self.tb_cb.currentTextChanged.connect(self._on_tb_combo)
         self.toolbar.addWidget(self.tb_cb)
         self.toolbar.addSeparator()
-        self.toolbar.addWidget(QLabel(" Trigger "))
+        self.toolbar.addWidget(QLabel("Trigger"))
         self.mode_cb = QComboBox()
         self.mode_cb.addItems(["Off", "Auto", "Normal", "Single"])
         self.mode_cb.setCurrentText("Off")
@@ -502,7 +522,7 @@ class OscilloscopeWindow(QMainWindow):
         self.auto_scale_btn.setToolTip("Fit the vertical grid to the enabled channels")
         self.auto_scale_btn.clicked.connect(self.auto_scale)
         self.toolbar.addWidget(self.auto_scale_btn)
-        self.toolbar.addWidget(QLabel(" V/div "))
+        self.toolbar.addWidget(QLabel("V/div"))
         self.screen_vdiv_cb = QComboBox()
         self.screen_vdiv_cb.setToolTip(
             "On-screen vertical zoom. Does not change the hardware V/div sent to the scope."
@@ -510,23 +530,29 @@ class OscilloscopeWindow(QMainWindow):
         self.screen_vdiv_cb.addItem("Auto")
         for _value, label in DISPLAY_VDIV_STEPS:
             self.screen_vdiv_cb.addItem(label)
+        self.screen_vdiv_cb.setMaximumWidth(92)
         self.screen_vdiv_cb.setCurrentText("Auto")
         self.screen_vdiv_cb.currentTextChanged.connect(self._on_screen_vdiv)
         self.toolbar.addWidget(self.screen_vdiv_cb)
         self._screen_vdiv = None
         self.toolbar.addSeparator()
-        load_ref = QPushButton("Load Waveform")
+        load_ref = QPushButton("Load")
         load_ref.setToolTip("Load one or two reference waveforms (.csv, .npz, .json)")
         load_ref.clicked.connect(self._load_ref_dialog)
         self.toolbar.addWidget(load_ref)
-        clear_ref = QPushButton("Clear Refs")
+        clear_ref = QPushButton("Clear")
         clear_ref.setToolTip("Remove Ref A and Ref B")
         clear_ref.clicked.connect(self._clear_reference)
         self.toolbar.addWidget(clear_ref)
-        self.toolbar.addWidget(QLabel(" Compare "))
+        self.toolbar.addWidget(QLabel("Compare"))
         self.compare_preset_tb = QComboBox()
         self.compare_preset_tb.setObjectName("comparePresetToolbar")
         self.compare_preset_tb.addItems(list(COMPARE_PRESETS))
+        self.compare_preset_tb.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compare_preset_tb.setMinimumContentsLength(8)
+        self.compare_preset_tb.setMaximumWidth(124)
         self.compare_preset_tb.setToolTip(COMPARE_PRESET_TIPS["Off"])
         self.compare_preset_tb.currentTextChanged.connect(self._set_compare_preset)
         self.toolbar.addWidget(self.compare_preset_tb)
@@ -1250,6 +1276,13 @@ class OscilloscopeWindow(QMainWindow):
             worker.running = True
             if hasattr(worker, "paused"):
                 worker.paused = False
+            # shutdown() latches _quit/_shutdown. A later Run must clear that
+            # before the thread starts, and run() must not clear it again or a
+            # shutdown that arrives before run() begins is lost.
+            if hasattr(worker, "_quit"):
+                worker._quit = False
+            if hasattr(worker, "_shutdown"):
+                worker._shutdown = False
             worker.start()
         if recheck:
             # Pause stops EP4 battery polls, so Run after a 10% stop starts a
@@ -1835,8 +1868,37 @@ class OscilloscopeWindow(QMainWindow):
             self.view.set_trigger_visible(not self._trigger_is_off())
 
     def _on_trigger_mode_changed(self, _text=None):
-        self._sync_trigger_line()
+        # Trigger Off only hides the level line and updates device_mode.
+        # Keep this slot non-blocking: never wait for USB close/restart here.
+        if self._trigger_mode_busy:
+            return
+        self._trigger_mode_busy = True
+        try:
+            self._sync_trigger_line()
+            if self._trigger_is_off():
+                self.view.set_trigger_visible(False)
+            self._schedule_trigger_settings()
+        finally:
+            self._trigger_mode_busy = False
+
+    def _schedule_trigger_settings(self):
+        if self._trigger_settings_pending:
+            return
+        self._trigger_settings_pending = True
+        QTimer.singleShot(0, self._apply_trigger_settings)
+
+    def _apply_trigger_settings(self):
+        self._trigger_settings_pending = False
+        # Copy the combo state onto the workers. The capture thread notices a
+        # signature change (Off/Auto omit trigger keys; Normal/Single add them)
+        # and restarts on its own thread after the debounce.
         self.push_settings()
+        mode = self.mode_cb.currentText()
+        if mode == "Off":
+            self._status = "Trigger Off — free run"
+        else:
+            self._status = f"Trigger {mode}"
+        self._refresh_status()
 
     def _on_rulers_moved(self, dv, dt, hz):
         self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
@@ -1968,6 +2030,19 @@ class OscilloscopeWindow(QMainWindow):
             return
         frac0, frac1 = self.view.time_viewport.fractions()
         self.zoom_overview.set_fractions(frac0, frac1)
+        if hasattr(self, "zoom_slider"):
+            factor = self.view.time_viewport.zoom_factor()
+            max_factor = self.view.time_viewport.max_zoom_factor()
+            self.zoom_slider.blockSignals(True)
+            self.zoom_slider.setValue(zoom_factor_to_slider(factor, max_factor, self.zoom_slider.maximum()))
+            self.zoom_slider.blockSignals(False)
+            self.zoom_readout.setText(f"{factor:.1f}x")
+
+    def _on_zoom_slider(self, value):
+        max_factor = self.view.time_viewport.max_zoom_factor()
+        factor = slider_to_zoom_factor(value, max_factor, self.zoom_slider.maximum())
+        self.view.set_zoom_factor(factor)
+        self._sync_zoom_overview()
 
     def _on_overview_window(self, frac0, frac1):
         self.view.set_zoom_fractions(frac0, frac1)
@@ -2833,14 +2908,14 @@ class OscilloscopeWindow(QMainWindow):
             btn.setStyleSheet(
                 "QPushButton {"
                 f"background: {color}; color: #121417; font-weight: bold;"
-                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 3px 7px;"
                 "}"
             )
         else:
             btn.setStyleSheet(
                 "QPushButton {"
                 f"background: #0D1117; color: {color}; font-weight: bold;"
-                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 3px 7px;"
                 "}"
                 "QPushButton:hover { background: #21262D; }"
             )

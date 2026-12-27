@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ui"))
 
 import numpy as np
 from PyQt6.QtCore import QSettings
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QToolButton
 
 from channel_layout import (  # noqa: E402
     ChannelLayout,
@@ -115,6 +115,42 @@ class ChannelLayoutUiTests(unittest.TestCase):
         self.assertTrue(hasattr(win, "math_enable"))
         self.assertTrue(win.zoom_bar.isVisible())
         self.assertTrue(win.math_bar.isVisible())
+        self.assertEqual(win.zoom_slider.value(), 0)
+        self.assertEqual(win.zoom_readout.text(), "1.0x")
+        win.zoom_slider.setValue(win.zoom_slider.maximum())
+        self._app.processEvents()
+        self.assertGreater(win.view.time_viewport.zoom_factor(), 1.0)
+        self.assertTrue(win.view.time_viewport.is_zoomed())
+        win.zoom_slider.setValue(0)
+        self._app.processEvents()
+        self.assertAlmostEqual(win.view.time_viewport.zoom_factor(), 1.0, places=6)
+        self.assertFalse(win.view.time_viewport.is_zoomed())
+
+    def test_top_axis_ticks_have_room_and_toolbar_keeps_compare(self):
+        win = self._window()
+        margins = win.view.getPlotItem().layout.getContentsMargins()
+        self.assertGreaterEqual(margins[1], 16.0)
+        win.view.setYRange(-1.0, 1.0, padding=0)
+        self._app.processEvents()
+        left = win.view.getAxis("left")
+        right = win.view.getAxis("right")
+        self.assertGreaterEqual(left.geometry().top(), 16.0)
+        self.assertGreaterEqual(right.geometry().top(), 16.0)
+
+        for width in (1366, 1280):
+            win.resize(width, 820)
+            self._app.processEvents()
+            compare = win.compare_preset_tb
+            self.assertTrue(compare.isVisible(), f"Compare hidden at {width}px")
+            top_left = compare.mapTo(win, compare.rect().topLeft())
+            self.assertGreaterEqual(top_left.x(), 0)
+            self.assertLessEqual(top_left.x() + compare.width(), win.width())
+            overflow = win.toolbar.findChild(QToolButton, "qt_toolbar_ext_button")
+            if overflow is not None:
+                self.assertFalse(
+                    overflow.isVisible(),
+                    f"toolbar overflow visible at {width}px",
+                )
 
 
 if __name__ == "__main__":

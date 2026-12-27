@@ -298,6 +298,10 @@ class WaveformView(pg.PlotWidget):
         self.setLabel("bottom", "Time", units="s")
         self.setLabel("left", "Scaled Level", units="V/A")
         self.showAxis("right", True)
+        # Top tick labels are centered on the axis end, so half the text sits
+        # above the plot. Keep enough top margin that 1.0 is fully visible on
+        # both the left and right Y-axes.
+        self.getPlotItem().layout.setContentsMargins(6, 18, 8, 4)
         self._y_spacing = None
         self.setMenuEnabled(False)
         self.time_viewport = TimeViewport.full(0.0, 0.01)
@@ -717,7 +721,11 @@ class WaveformView(pg.PlotWidget):
         self._refresh_trigger_label()
 
     def set_trigger_visible(self, visible):
-        self.trig_line.setVisible(bool(visible))
+        visible = bool(visible)
+        self.trig_line.setVisible(visible)
+        if visible:
+            # Leaving Trigger Off shows the handle at the current level.
+            self._pin_trigger_line()
 
     def _on_trig_dragging(self, *_args):
         # Clamp to the screen, then follow the mouse. Sign does not matter.
@@ -1062,6 +1070,15 @@ class WaveformView(pg.PlotWidget):
     def pan_view(self, delta):
         self.time_viewport.pan(delta)
         self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        self.viewport_changed.emit()
+
+    def set_zoom_factor(self, factor):
+        center = 0.5 * (self.time_viewport.t0 + self.time_viewport.t1)
+        self.time_viewport.set_zoom_factor(factor, center=center)
+        if self.time_viewport.is_zoomed():
+            self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        else:
+            self.setXRange(self.time_viewport.full_t0, self.time_viewport.full_t1, padding=0)
         self.viewport_changed.emit()
 
     def set_zoom_fractions(self, frac0, frac1):

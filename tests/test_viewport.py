@@ -14,7 +14,11 @@ from capture_buffer import (  # noqa: E402
     index_window_for_times,
     slice_by_time,
 )
-from viewport import TimeViewport  # noqa: E402
+from viewport import (  # noqa: E402
+    TimeViewport,
+    slider_to_zoom_factor,
+    zoom_factor_to_slider,
+)
 
 
 class ViewportTests(unittest.TestCase):
@@ -60,6 +64,25 @@ class ViewportTests(unittest.TestCase):
         self.assertGreater(stop - start, 50)
         self.assertGreaterEqual(start, 0)
         self.assertLessEqual(stop, n)
+
+    def test_zoom_slider_left_is_1x_and_right_is_max_zoom(self):
+        view = TimeViewport.full(0.0, 1.0)
+        max_factor = view.max_zoom_factor()
+        self.assertEqual(zoom_factor_to_slider(1.0, max_factor), 0)
+        self.assertEqual(slider_to_zoom_factor(0, max_factor), 1.0)
+        self.assertAlmostEqual(slider_to_zoom_factor(1000, max_factor), max_factor, places=6)
+        self.assertEqual(zoom_factor_to_slider(max_factor, max_factor), 1000)
+        mid = slider_to_zoom_factor(500, max_factor)
+        self.assertGreater(mid, 1.0)
+        self.assertLess(mid, max_factor)
+        view.set_zoom_factor(1.0)
+        self.assertFalse(view.is_zoomed())
+        self.assertAlmostEqual(view.zoom_factor(), 1.0)
+        view.set_zoom_factor(mid, center=0.5)
+        self.assertTrue(view.is_zoomed())
+        self.assertAlmostEqual(view.zoom_factor(), mid, places=6)
+        view.set_zoom_factor(max_factor, center=0.5)
+        self.assertAlmostEqual(view.span, view.min_span, places=9)
 
     def test_metrics_window_is_the_zoomed_raw_slice(self):
         y = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)

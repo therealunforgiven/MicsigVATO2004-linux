@@ -19,7 +19,10 @@ class ZoomOverviewBar(QWidget):
         super().__init__(parent)
         self.setMinimumHeight(18)
         self.setMaximumHeight(22)
-        self.setToolTip("Drag the window to pan. Drag an edge to zoom. Double-click to reset.")
+        self.setToolTip(
+            "Pan overview of the full capture. Drag the window to pan. "
+            "Use the Zoom slider to magnify: left is 1.0x, right is max zoom."
+        )
         self._frac0 = 0.0
         self._frac1 = 1.0
         self._drag = None

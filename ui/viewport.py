@@ -7,6 +7,7 @@ voltage.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -54,6 +55,27 @@ class TimeViewport:
 
     def is_zoomed(self, tol=1e-12):
         return (self.t0 > self.full_t0 + tol) or (self.t1 < self.full_t1 - tol)
+
+    def zoom_factor(self):
+        """1.0 when the full capture is visible; larger when zoomed in."""
+        return self.full_span / self.span
+
+    def max_zoom_factor(self):
+        return self.full_span / self.min_span
+
+    def set_zoom_factor(self, factor, center=None):
+        """Set magnification. ``1.0`` restores the full span. Keeps the window center."""
+        factor = float(factor)
+        max_factor = self.max_zoom_factor()
+        factor = min(max(factor, 1.0), max_factor)
+        if center is None:
+            center = 0.5 * (self.t0 + self.t1)
+        center = min(max(float(center), self.full_t0), self.full_t1)
+        new_span = self.full_span / factor
+        self.t0 = center - 0.5 * new_span
+        self.t1 = center + 0.5 * new_span
+        self._clamp()
+        return self
 
     def fractions(self):
         span = self.full_span
@@ -145,3 +167,23 @@ class TimeViewport:
             self.t0 = self.t1 - span
         self.t0 = max(self.full_t0, self.t0)
         self.t1 = min(self.full_t1, max(self.t1, self.t0 + self.min_span))
+
+
+def zoom_factor_to_slider(factor, max_factor, steps=1000):
+    """Map magnification onto a slider. Left/0 is 1.0x; right/steps is max zoom."""
+    steps = int(steps)
+    max_factor = max(float(max_factor), 1.0 + 1e-12)
+    factor = min(max(float(factor), 1.0), max_factor)
+    if factor <= 1.0 + 1e-12:
+        return 0
+    return int(round(steps * math.log(factor) / math.log(max_factor)))
+
+
+def slider_to_zoom_factor(value, max_factor, steps=1000):
+    """Inverse of ``zoom_factor_to_slider``. Left is 1.0x, right is max zoom."""
+    steps = max(int(steps), 1)
+    max_factor = max(float(max_factor), 1.0 + 1e-12)
+    t = min(max(float(value) / steps, 0.0), 1.0)
+    if t <= 0.0:
+        return 1.0
+    return max_factor ** t
