@@ -88,6 +88,10 @@ class ScopeWorker(QThread):
         self._stderr_hold = ""
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
+        self._frame_meta = []
+        self.settings_gen = 0
+        self.applied_gen = 0
         self._user_stop = False
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
@@ -117,6 +121,54 @@ class ScopeWorker(QThread):
     def update_settings(self, s):
         with self._settings_lock:
             self.settings.update(s)
+            self.settings_gen += 1
+
+    def _capture_meta(self):
+        settings = self._settings_view()
+        return {
+            "gen": int(self.applied_gen),
+            "vdiv": list(settings.get("vdiv") or []),
+            "timebase": settings.get("timebase"),
+        }
+
+    def pop_frame_meta(self):
+        with self._meta_lock:
+            if not self._frame_meta:
+                return None
+            return self._frame_meta.pop(0)
+
+    def _live_config_specs(self, settings=None):
+        """Config lists that can be applied without closing the USB session."""
+        args = self._build_args(settings)
+        specs = []
+        i = 0
+        while i < len(args):
+            if args[i] == "--config" and i + 1 < len(args):
+                specs.append(args[i + 1])
+                i += 2
+                continue
+            i += 1
+        mode = (settings or self._settings_view()).get("device_mode", "Off")
+        if mode in ("Off", "Auto"):
+            specs.append("device_mode=Auto")
+        return specs
+
+    def _restart_signature(self, settings=None):
+        """Channel enable and Single vs continuous still need a new process."""
+        settings = self._settings_view() if settings is None else settings
+        mode = settings.get("device_mode", "Off")
+        enabled = tuple(bool(v) for v in settings.get("enabled", []))
+        return (enabled, mode == "Single")
+
+    def _apply_live_settings(self, cap):
+        if cap is None or not str(self._cli_bin).endswith("vto_stream.py"):
+            return False
+        self._drop_buffered_frames(cap)
+        for spec in self._live_config_specs():
+            if not self._send_child(cap, "cfg " + spec):
+                return False
+        self.applied_gen = int(self.settings_gen)
+        return True
 
     def _settings_view(self):
         with self._settings_lock:
@@ -380,6 +432,8 @@ class ScopeWorker(QThread):
                 continue
             if not self.running or self._paused:
                 return emitted
+            with self._meta_lock:
+                self._frame_meta.append(self._capture_meta())
             self.frame_ready.emit(traces, float(rate))
             emitted = "data"
             if cap.single:
@@ -462,6 +516,8 @@ class ScopeWorker(QThread):
                     self.status_changed.emit("Running (Live USB)")
                     active = self._command_signature()
                     self._active_sig = active
+                    self._active_restart = self._restart_signature()
+                    self.applied_gen = int(self.settings_gen)
                     try:
                         cap = self._open_capture(active)
                     except Exception as exc:
@@ -494,6 +550,19 @@ class ScopeWorker(QThread):
                         pending_sig = signature
                         pending_since = time.monotonic()
                     elif time.monotonic() - pending_since >= RESTART_DEBOUNCE_S:
+                        # V/div, timebase, and trigger stay on the open USB
+                        # session. Closing it for every click left the old
+                        # frame on screen for 10 s while the next open lost
+                        # the race with the following click.
+                        same_channels = (
+                            self._restart_signature() == getattr(self, "_active_restart", None)
+                        )
+                        if same_channels and self._apply_live_settings(cap):
+                            active = signature
+                            self._active_sig = active
+                            pending_sig = None
+                            pending_since = None
+                            continue
                         self._close_capture(cap)
                         cap = None
                         continue

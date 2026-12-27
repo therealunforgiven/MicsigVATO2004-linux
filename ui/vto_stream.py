@@ -611,10 +611,34 @@ def run_session(argv):
     # only reference is the one handed to C.
     run_session._feed_cb = feed_cb
 
+    def apply_live_config(spec):
+        """Apply one ``--config`` list on the open device. Return False on error."""
+        try:
+            group_name, pairs = split_config(spec)
+            group = _find_group(api, sdi, group_name)
+            for key_name, value in pairs:
+                key_id, datatype = _key_info(api, key_name)
+                caps = api["sr_dev_config_capabilities_list"](sdi, group, key_id) & 0xFFFFFFFF
+                if not (caps & SR_CONF_SET):
+                    raise RuntimeError("option %s is not settable" % key_name)
+                data = _variant_for(api, datatype, value)
+                rc = api["sr_config_set"](sdi, group, key_id, data)
+                if rc != SR_OK:
+                    raise RuntimeError("config %s failed" % key_name)
+            return True
+        except Exception as exc:
+            sys.stderr.write("live config failed: %s\n" % exc)
+            sys.stderr.flush()
+            return False
+
     def watch_stdin():
         try:
             for raw in sys.stdin:
-                cmd = raw.strip().lower()
+                text = raw.strip()
+                cmd = text.lower()
+                if cmd.startswith("cfg "):
+                    apply_live_config(text[4:].strip())
+                    continue
                 if cmd == "pause":
                     control["paused"] = True
                     session_now = control["session"]

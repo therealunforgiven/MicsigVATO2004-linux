@@ -36,7 +36,7 @@ from reference_math import (
     voltage_axis_unit,
 )
 from serial_decoders import decode_lin_trace, decode_uart_trace
-from viewport import TimeViewport
+from viewport import MIN_ZOOM_SAMPLES, TimeViewport
 
 CH_COLORS = {
     "CH1": "#FFD600",
@@ -64,12 +64,13 @@ HIRES_BOXCAR = 5
 
 
 def _trace_pen(color, width, style=None):
-    """Cosmetic pixel pen with round caps so dense segments stay sharp."""
+    """Cosmetic pixel pen. Flat caps keep a dense trace sharp without the
+    round-cap joins that made a few thousand points take hundreds of ms."""
     kwargs = {"color": color, "width": float(width), "cosmetic": True}
     if style is not None:
         kwargs["style"] = style
     pen = pg.mkPen(**kwargs)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     return pen
 
@@ -230,8 +231,18 @@ class LevelAxis(pg.AxisItem):
     def __init__(self, orientation="left", **kwargs):
         super().__init__(orientation=orientation, **kwargs)
         self.display_unit = "V/A"
+        self.offset = 0.0
+        self.unit = "V"
+        self.channel = "CH1"
 
     def tickStrings(self, values, scale, spacing):
+        # Offset traces are drawn in display coordinates. Label the active
+        # channel's true level so the left axis matches the right-hand scale.
+        if self.display_unit == "mV":
+            true_values = [float(v) - float(self.offset) for v in values]
+            return format_voltage_ticks(true_values, spacing, millivolts=True)
+        if self.offset or self.channel:
+            return format_axis_ticks(values, self.offset, self.unit, spacing)
         step = abs(float(spacing)) if spacing else 0.0
         # Millivolt windows are scaled in tickStrings. A finer-than-10 mV step
         # on a volt-scale offset (5 mV/div around 12 V) still needs the extra
@@ -296,12 +307,16 @@ class WaveformView(pg.PlotWidget):
         self.setBackground("#121417")
         self.showGrid(x=True, y=True, alpha=0.25)
         self.setLabel("bottom", "Time", units="s")
-        self.setLabel("left", "Scaled Level", units="V/A")
+        self.setLabel("left", "CH1", units="V")
         self.showAxis("right", True)
         # Top tick labels are centered on the axis end, so half the text sits
         # above the plot. Keep enough top margin that 1.0 is fully visible on
         # both the left and right Y-axes.
         self.getPlotItem().layout.setContentsMargins(6, 18, 8, 4)
+        for axis_name in ("left", "bottom", "right"):
+            axis = self.getAxis(axis_name)
+            if axis is not None:
+                axis.setStyle(maxTickLevel=1)
         self._y_spacing = None
         self.setMenuEnabled(False)
         self.time_viewport = TimeViewport.full(0.0, 0.01)
@@ -370,13 +385,25 @@ class WaveformView(pg.PlotWidget):
         # Keep the readout out of auto-range. Its anchor sits on the current
         # view edge, and including it makes the range grow on every frame.
         self.getViewBox().addItem(self.hud_text, ignoreBounds=True)
+        self.hud_text.setVisible(False)
+        from PyQt6.QtWidgets import QLabel
+        self.hud_overlay = QLabel(self)
+        self.hud_overlay.setObjectName("hudOverlay")
+        self.hud_overlay.setWordWrap(True)
+        self.hud_overlay.setTextFormat(Qt.TextFormat.RichText)
+        self.hud_overlay.setStyleSheet(
+            "QLabel#hudOverlay { background: rgba(13,17,23,215); color: #E6EDF3;"
+            " border: 1px solid #30363D; padding: 3px; font-family: monospace; font-size: 11px; }"
+        )
+        self.hud_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hud_overlay.hide()
 
         self.trig_line = pg.InfiniteLine(
             pos=1.0,
             angle=0,
             movable=True,
             pen=pg.mkPen("#FF6D00", width=1.5, style=Qt.PenStyle.DashLine),
-            label="TRIG {value:.2f}",
+            label="TRIG",
             labelOpts={"color": "#FF6D00", "position": 0.92},
         )
         # The true level. The line itself is only a handle and is pinned to
@@ -676,7 +703,8 @@ class WaveformView(pg.PlotWidget):
                 if value is not None:
                     payload[key] = str(value)
         np.savez_compressed(path, **payload)
-        self.curves["REF"].setData(payload["t"], payload["y"])
+        t_draw, y_draw = _downsample(payload["t"], payload["y"])
+        self.curves["REF"].setData(t_draw, y_draw)
         self._ref_data = (payload["t"], payload["y"])
         self._ref_meta = {k: str(v) for k, v in (meta or {}).items()}
         return True
@@ -686,7 +714,8 @@ class WaveformView(pg.PlotWidget):
         if not loaded:
             return None
         t, y, meta = loaded
-        self.curves["REF"].setData(t, y)
+        t_draw, y_draw = _downsample(t, y)
+        self.curves["REF"].setData(t_draw, y_draw)
         self._ref_data = (t, y)
         self._ref_meta = meta
         meta.setdefault("title", os.path.basename(path))
@@ -759,11 +788,11 @@ class WaveformView(pg.PlotWidget):
             axis.enableAutoSIPrefix(False)
             axis.autoSIPrefixScale = 1.0
             axis.setScale(1.0)
-            axis.setLabel("Scaled Level", units="mV", unitPrefix="")
+            axis.setLabel(getattr(axis, "channel", None) or "CH1", units="mV", unitPrefix="")
         else:
             axis.enableAutoSIPrefix(True)
             axis.setScale(1.0)
-            axis.setLabel("Scaled Level", units="V/A", unitPrefix="")
+            axis.setLabel(getattr(axis, "channel", None) or "CH1", units=getattr(axis, "unit", None) or "V", unitPrefix="")
 
     def _refresh_trigger_label(self, *_args):
         label = getattr(getattr(self, "trig_line", None), "label", None)
@@ -771,17 +800,22 @@ class WaveformView(pg.PlotWidget):
             return
         level = float(getattr(self, "_trig_level", self.trig_line.value()))
         unit = self.layout.unit(self.layout.active or "CH1")
-        if unit == "V":
-            text = format_voltage(level, getattr(self, "_y_spacing", None))
+        if not np.isfinite(level):
+            text = "---"
+        elif unit == "V":
+            text = format_voltage(level, getattr(self, "_y_spacing", None)) or "---"
         else:
             from channel_layout import format_axis_value
-            text = format_axis_value(level, unit, getattr(self, "_y_spacing", None))
+            text = format_axis_value(level, unit, getattr(self, "_y_spacing", None)) or "---"
         lo, hi = self._visible_y_range()
         if level > hi:
             text += " (above screen)"
         elif level < lo:
             text += " (below screen)"
-        label.setText("TRIG " + text)
+        shown = "TRIG " + text
+        if hasattr(label, "setFormat"):
+            label.setFormat(shown)
+        label.setText(shown)
 
     def _window(self, y, sample_rate, timebase_us, pan_pct):
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
@@ -802,18 +836,16 @@ class WaveformView(pg.PlotWidget):
         if count <= 0:
             return np.zeros(0)
         t = np.arange(count) * float(dt) * float(step)
-        data_span = float(t[-1] - t[0]) if count > 1 else 0.0
-        pad = max(0.0, (float(span) - data_span) / 2.0)
-        return t + pad
+        # A short or stale frame must not be centered on a wider timebase.
+        # Callers size the view to the captured duration instead.
+        return t
 
     def _times_for_indices(self, indices, n_window, dt, span):
         """Map raw window indices onto the centered display timebase."""
         indices = np.asarray(indices, dtype=np.float64).reshape(-1)
         if len(indices) == 0:
             return np.zeros(0)
-        data_span = float(max(0, int(n_window) - 1)) * float(dt)
-        pad = max(0.0, (float(span) - data_span) / 2.0)
-        return indices * float(dt) + pad
+        return indices * float(dt)
 
     def _display_bins(self):
         """One min/max pair per pixel, capped at the previous draw budget."""
@@ -917,8 +949,26 @@ class WaveformView(pg.PlotWidget):
         t_full = self._display_time(len(y_win), dt, 1, span)
         if not self.time_viewport.is_zoomed() or len(y_win) == 0:
             return y_win, t_full
+        self._clamp_zoom_to_samples(len(y_win), dt)
         start, stop = index_window_for_times(len(y_win), dt, span, self.time_viewport.t0, self.time_viewport.t1)
+        if stop - start < MIN_ZOOM_SAMPLES and len(y_win) >= MIN_ZOOM_SAMPLES:
+            mid = (start + stop) // 2
+            start = max(0, mid - MIN_ZOOM_SAMPLES // 2)
+            stop = min(len(y_win), start + MIN_ZOOM_SAMPLES)
+            start = max(0, stop - MIN_ZOOM_SAMPLES)
         return y_win[start:stop], t_full[start:stop]
+
+    def _clamp_zoom_to_samples(self, n_window, dt):
+        """Keep max zoom wide enough for a usable measurement window."""
+        n_window = int(n_window)
+        dt = float(dt)
+        if n_window <= 0 or dt <= 0:
+            return
+        min_span = min(self.time_viewport.full_span, max(MIN_ZOOM_SAMPLES, 1) * dt)
+        if self.time_viewport.span + 1e-15 >= min_span:
+            return
+        center = 0.5 * (self.time_viewport.t0 + self.time_viewport.t1)
+        self.time_viewport.set_window(center - 0.5 * min_span, center + 0.5 * min_span)
 
     def _display_series_times(self, y_win, t_win):
         """Peak-detect a (possibly zoomed) raw window and keep its true times."""
@@ -959,7 +1009,12 @@ class WaveformView(pg.PlotWidget):
         if marker is None:
             return
         marker.blockSignals(True)
-        marker.setPos(self._handle_x(), self.layout.offset(name))
+        # Stack handles a few pixels apart so CH1–CH4 labels stay readable
+        # when several zeros sit on the same level.
+        order = list(self._zero_markers).index(name) if name in self._zero_markers else 0
+        xr = self.viewRange()[0]
+        dx = 0.012 * abs(xr[1] - xr[0]) * order
+        marker.setPos(self._handle_x() + dx, self.layout.offset(name))
         marker.blockSignals(False)
 
     def _on_marker_dragged(self, name):
@@ -1010,6 +1065,17 @@ class WaveformView(pg.PlotWidget):
         self.side_axis.offset = self.layout.offset(name)
         self.side_axis.unit = self.layout.unit(name)
         self.side_axis.refresh_style()
+        left = self.getAxis("left")
+        left.channel = name
+        left.offset = self.layout.offset(name)
+        left.unit = self.layout.unit(name)
+        shown_unit = "mV" if getattr(left, "display_unit", "V") == "mV" else (left.unit or "V")
+        left.setLabel(name, units=shown_unit, color=color)
+        try:
+            left.picture = None
+            left.update()
+        except Exception:
+            pass
         try:
             self.side_axis.picture = None
             self.side_axis.update()
@@ -1216,6 +1282,18 @@ class WaveformView(pg.PlotWidget):
         export = {}
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
         span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
+        captured = 0.0
+        for idx, name in enumerate(_CHANNEL_NAMES):
+            if name not in (traces or {}) or not (idx < len(enabled_flags) and enabled_flags[idx]):
+                continue
+            y_win, _start, dt = self._window(traces[name], sample_rate, timebase_us, pan_pct)
+            if len(y_win) > 1:
+                captured = max(captured, float(len(y_win) - 1) * dt)
+        # A frame shorter than the selected timebase is drawn at its own
+        # duration. Stretching it across the new axis left a burst in the
+        # middle of an empty plot.
+        if captured > 0.0 and captured < 0.60 * span:
+            span = captured
         self._screen_span = span
         self._display_dt = dt
         self.time_viewport.set_full(0.0, span, keep_fractions=True)
@@ -1234,6 +1312,7 @@ class WaveformView(pg.PlotWidget):
         self._source_bank = {}
         view = self.getViewBox()
         view.enableAutoRange(x=False, y=False)
+        view.setFlag(view.GraphicsItemFlag.ItemClipsChildrenToShape, True)
         if compare:
             self._ref_visible["A"] = bool(compare.get("show_ref_a", self._ref_visible.get("A", True)))
             self._ref_visible["B"] = bool(compare.get("show_ref_b", self._ref_visible.get("B", True)))
@@ -1431,18 +1510,52 @@ class WaveformView(pg.PlotWidget):
         return t, y_vis, y
 
     def _estimate_freq(self, y, sample_rate):
+        """Rising-edge frequency with hysteresis and a median period.
+
+        A mean of raw mid-level crossings counted noise as edges and reported
+        megahertz on a 1 kHz square wave. Reject periods shorter than a few
+        samples and periods that disagree with the median.
+        """
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
         if len(y) < 32 or sample_rate <= 0:
             return None
-        mid = 0.5 * (float(np.max(y)) + float(np.min(y)))
-        span = float(np.max(y)) - float(np.min(y))
+        finite = y[np.isfinite(y)]
+        if len(finite) < 32:
+            return None
+        lo = float(np.min(finite))
+        hi = float(np.max(finite))
+        span = hi - lo
         if span < 0.05:
             return None
-        above = y > mid
-        crossings = np.where((~above[:-1]) & above[1:])[0]
-        if len(crossings) < 2:
+        mid = 0.5 * (hi + lo)
+        hyst = max(0.05 * span, 0.02)
+        low = finite < (mid - hyst)
+        high = finite > (mid + hyst)
+        # Walk the hysteresis state without a Python sample loop on 1M points:
+        # a rising crossing is a high sample whose previous decisive sample was low.
+        decisive = np.flatnonzero(low | high)
+        if len(decisive) < 4:
             return None
-        mean_period = float(np.mean(np.diff(crossings)))
-        return sample_rate / mean_period if mean_period > 0 else None
+        state_high = high[decisive]
+        crossings = decisive[1:][state_high[1:] & ~state_high[:-1]]
+        if len(crossings) < 3:
+            return None
+        periods = np.diff(np.asarray(crossings, dtype=np.float64))
+        periods = periods[periods >= 4.0]
+        if len(periods) < 2:
+            return None
+        median = float(np.median(periods))
+        if median <= 0:
+            return None
+        kept = periods[np.abs(periods - median) <= 0.35 * median]
+        if len(kept) < 2:
+            return None
+        period = float(np.median(kept))
+        freq = float(sample_rate) / period
+        # One cycle cannot be faster than the sample clock allows.
+        if freq <= 0 or freq > float(sample_rate) / 8.0:
+            return None
+        return freq
 
     def _verify_against_ref(self, t_live, y_live):
         if not self._ref_data or len(y_live) < 16:
@@ -1451,12 +1564,39 @@ class WaveformView(pg.PlotWidget):
         result = compare_waveforms(t_live, y_live, rt, ry)
         if result is None:
             return None
-        self.curves["REF"].setData(t_live, result["aligned_ref"])
+        t_draw, y_draw = _downsample(t_live, result["aligned_ref"])
+        self.curves["REF"].setData(t_draw, y_draw)
         return result["diff"], result["match_pct"], result["rms_err"], result["max_dev"]
 
     def _calc_metrics(self, y, sample_rate):
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
+        if len(y) == 0:
+            return {
+                "freq": None, "vpp": 0.0, "vmin": 0.0, "vmax": 0.0,
+                "vmean": 0.0, "vrms": 0.0, "duty": 0.0,
+                "PK-PK": format_voltage(0.0), "RMS": format_voltage(0.0),
+                "Mean": format_voltage(0.0), "High": "---", "Low": "---",
+                "Max": "---", "Min": "---", "Period": "---", "Freq.": "---",
+            }
         if len(y) < 4:
-            return {}
+            vmin = float(np.min(y))
+            vmax = float(np.max(y))
+            mean = float(np.mean(y))
+            rms = float(np.sqrt(np.mean(np.square(y))))
+            pk_pk = max(0.0, vmax - vmin)
+            return {
+                "freq": None, "vpp": pk_pk, "vmin": vmin, "vmax": vmax,
+                "vmean": mean, "vrms": rms, "duty": 0.0,
+                "Period": "---", "Freq.": "---", "RiseTime": "---", "FallTime": "---",
+                "Delay": "---", "+Duty": "0.0%", "-Duty": "0.0%",
+                "+Width": "---", "-Width": "---", "BurstW.": "---",
+                "ROV": "0.0%", "FOV": "0.0%", "Phase": "---",
+                "PK-PK": format_voltage(pk_pk), "Amp.": format_voltage(pk_pk),
+                "High": format_voltage(vmax), "Low": format_voltage(vmin),
+                "Max": format_voltage(vmax), "Min": format_voltage(vmin),
+                "RMS": format_voltage(rms), "CRMS": format_voltage(rms),
+                "Mean": format_voltage(mean), "CMean": format_voltage(mean),
+            }
         dt = (1.0 / sample_rate) if sample_rate > 0 else 0.0
         vmin = float(np.min(y))
         vmax = float(np.max(y))
@@ -1474,6 +1614,9 @@ class WaveformView(pg.PlotWidget):
         pos_duty = (100.0 * float(np.mean(above))) if amp > 0.08 else 0.0
         neg_duty = (100.0 - pos_duty) if amp > 0.08 else 0.0
         freq = self._estimate_freq(y, sample_rate)
+        # A flat or one-sided trace has no period, even if noise crosses mid.
+        if freq and (pk_pk < 0.08 or pos_duty < 5.0 or pos_duty > 95.0):
+            freq = None
         period_ms = (1000.0 / freq) if (freq and freq > 0) else None
         pos_w_ms = (period_ms * (pos_duty / 100.0)) if period_ms else None
         neg_w_ms = (period_ms * (neg_duty / 100.0)) if period_ms else None
@@ -1552,6 +1695,7 @@ class WaveformView(pg.PlotWidget):
         active = list(getattr(self, "enabled_metrics", []) or [])
         if (not stats or not active) and not getattr(self, "_compare_result", None):
             self.hud_text.setHtml("")
+            self._place_hud_overlay("")
             return
         vr = self.viewRange()
         self.hud_text.setPos(vr[0][0] + 0.015 * (vr[0][1] - vr[0][0]), vr[1][1] - 0.02 * (vr[1][1] - vr[1][0]))
@@ -1562,8 +1706,9 @@ class WaveformView(pg.PlotWidget):
             metrics = stats[ch]
             if not isinstance(metrics, dict) or not active:
                 continue
-            if metrics.get("summary"):
-                continue
+            if metrics.get("summary") or "vpp" not in metrics:
+                if "vpp" not in metrics and "verdict" not in metrics:
+                    continue
             if "verdict" in metrics:
                 color = "#00E676" if metrics["verdict"] == "PASS" else "#FF5252"
                 rows.append(
@@ -1591,9 +1736,27 @@ class WaveformView(pg.PlotWidget):
                 + format_compare_status(self._compare_result)
                 + "</span>"
             )
-        self.hud_text.setHtml(
-            "<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>"
-        )
+        html = "<div style='font-family:monospace;font-size:11px;padding:3px;'>" + "<br>".join(rows) + "</div>"
+        self.hud_text.setHtml(html)
+        self._place_hud_overlay(html)
+
+    def _place_hud_overlay(self, html=None):
+        overlay = getattr(self, "hud_overlay", None)
+        if overlay is None:
+            return
+        if html is None:
+            html = overlay.text()
+        if not html:
+            overlay.hide()
+            return
+        overlay.setText(html)
+        margin = 8
+        width = max(160, int(self.width()) - 2 * margin)
+        overlay.setFixedWidth(width)
+        overlay.adjustSize()
+        overlay.move(margin, margin)
+        overlay.show()
+        overlay.raise_()
 
     def decode_and_show_bus(self, traces, sample_rate, enabled_flags, probe_mults, timebase_us=200.0, pan_pct=0.0, proto="Off", baud=None):
         for label in self.can_labels:

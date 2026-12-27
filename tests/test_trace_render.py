@@ -255,7 +255,7 @@ class TraceRenderWindowTests(unittest.TestCase):
         self.assertTrue(pen.isCosmetic())
         self.assertAlmostEqual(pen.widthF(), CHANNEL_PEN_WIDTH)
         self.assertLess(CHANNEL_PEN_WIDTH, 1.6)
-        self.assertEqual(pen.capStyle(), Qt.PenCapStyle.RoundCap)
+        self.assertEqual(pen.capStyle(), Qt.PenCapStyle.FlatCap)
         self.assertEqual(pen.joinStyle(), Qt.PenJoinStyle.RoundJoin)
         self.assertFalse(view._hires_display)
 

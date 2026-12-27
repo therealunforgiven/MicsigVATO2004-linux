@@ -259,9 +259,12 @@ class OscilloscopeWindow(QMainWindow):
         self._last_rate = 0.0
         self._pending_live_frame = None
         self._live_flush_scheduled = False
+        self._capture_gen = 0
+        self._capture_vdiv = None
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_rate = 0.0
+        self._ring_vdiv = None
         self._ring_dir = None
         self._readout = "Ready — choose a test or press Run"
         self._bus = "Decoder off"
@@ -473,6 +476,7 @@ class OscilloscopeWindow(QMainWindow):
         self.brand_badge.setContentsMargins(0, 0, 0, 0)
         self.toolbar.addWidget(self.brand_badge)
         tag = QLabel(BRAND_TAGLINE)
+        self.brand_tagline = tag
         tag.setObjectName("brandTagline")
         tag.setStyleSheet("color: #67E8F9; font-weight: bold; font-size: 12px; padding: 0 2px;")
         self.toolbar.addWidget(tag)
@@ -1116,6 +1120,7 @@ class OscilloscopeWindow(QMainWindow):
 
     def _build_statusbar(self):
         self.status_lbl = QLabel()
+        self.status_lbl.setWordWrap(True)
         self.status_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.statusBar().addWidget(self.status_lbl, 1)
         self._refresh_status()
@@ -1186,6 +1191,26 @@ class OscilloscopeWindow(QMainWindow):
         if hasattr(self, "battery_gauge"):
             self.battery_gauge.setGeometry(0, 0, self.width(), GAUGE_HEIGHT)
             self.battery_gauge.raise_()
+        self._fit_toolbar()
+        if hasattr(self, "view"):
+            self.view._place_hud_overlay()
+
+    def _fit_toolbar(self):
+        """Keep Run through Compare on the bar instead of the overflow menu."""
+        if not hasattr(self, "toolbar"):
+            return
+        compact = self.width() < 1500
+        tag = getattr(self, "brand_tagline", None)
+        if tag is not None:
+            tag.setVisible(not compact)
+        if hasattr(self, "tb_cb"):
+            self.tb_cb.setMaximumWidth(78 if compact else 92)
+        if hasattr(self, "screen_vdiv_cb"):
+            self.screen_vdiv_cb.setMaximumWidth(72 if compact else 92)
+        if hasattr(self, "compare_preset_tb"):
+            self.compare_preset_tb.setMaximumWidth(96 if compact else 124)
+        if hasattr(self, "mode_cb"):
+            self.mode_cb.setMaximumWidth(78 if compact else 110)
 
     def _save_layout(self):
         self._qs.setValue("geometry", self.saveGeometry())
@@ -1253,6 +1278,30 @@ class OscilloscopeWindow(QMainWindow):
             "device_mode": self.mode_cb.currentText(),
             "timebase": self.tb_cb.currentText().replace("/div", "").replace(" ", ""),
         }
+        hardware = (
+            tuple(cfg["vdiv"]),
+            tuple(cfg["coupling"]),
+            tuple(cfg["enabled"]),
+            cfg["timebase"],
+            cfg["device_mode"],
+            cfg["triggersource"],
+            cfg["triggerslope"],
+            round(float(cfg["triggerlevel"]), 4),
+        )
+        if hardware != getattr(self, "_hardware_sig", None):
+            self._hardware_sig = hardware
+            self._capture_gen = int(getattr(self, "_capture_gen", 0)) + 1
+            self._capture_vdiv = list(cfg["vdiv"])
+            # A V/div, coupling, or timebase change must not stitch samples
+            # captured on the previous range onto the new one. Trigger-only
+            # changes keep the ring.
+            scale_changed = (
+                getattr(self, "_scale_sig", None) is None
+                or hardware[:4] != self._scale_sig
+            )
+            self._scale_sig = hardware[:4]
+            if scale_changed and self._acquisition_running():
+                self._reset_ring_buffer()
         for worker in self._all_workers():
             worker.update_settings(cfg)
 
@@ -1319,7 +1368,15 @@ class OscilloscopeWindow(QMainWindow):
 
     def _queue_live_frame(self, traces, rate):
         """Keep only the newest live frame so Stop and menus stay reachable."""
-        self._pending_live_frame = (traces, rate)
+        meta = None
+        worker = self.sender()
+        pop = getattr(worker, "pop_frame_meta", None)
+        if callable(pop):
+            meta = pop()
+        if meta and int(meta.get("gen", self._capture_gen)) != int(self._capture_gen):
+            # This frame was captured under a superseded V/div or timebase.
+            return
+        self._pending_live_frame = (traces, rate, meta)
         if self._live_flush_scheduled:
             return
         self._live_flush_scheduled = True
@@ -1368,6 +1425,7 @@ class OscilloscopeWindow(QMainWindow):
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_rate = 0.0
+        self._ring_vdiv = None
         self._ring_dir = tempfile.mkdtemp(prefix="scope_ring_")
         self._pan_follow = True
         self.pan_slider.blockSignals(True)
@@ -1446,6 +1504,11 @@ class OscilloscopeWindow(QMainWindow):
             if (not mode.startswith("100k") and self._ring_rate
                     and rate_f != float(self._ring_rate)):
                 self._reset_ring_buffer()
+            vdiv_now = tuple(box.currentText() for box in self.ch_vdiv)
+            if (not mode.startswith("100k") and self._ring_vdiv
+                    and vdiv_now != tuple(self._ring_vdiv)):
+                self._reset_ring_buffer()
+            self._ring_vdiv = vdiv_now
             traces = self._append_to_ring(traces)
             if not mode.startswith("100k"):
                 self._ring_rate = rate_f
@@ -1479,7 +1542,10 @@ class OscilloscopeWindow(QMainWindow):
         self._sync_zoom_overview()
         self._update_math_readout()
         self._paint_secondary_views()
-        self._readout = self._format_readout(stats)
+        # HUD and the status bar read this same snapshot. A later zoom or
+        # offset redraw must not leave one of them on the previous Vpp.
+        self._measure_snapshot = stats
+        self._readout = self._format_readout(self._measure_snapshot)
         frames = self.view.decode_and_show_bus(
             traces, rate, enabled, mults,
             timebase_us=tb_us, pan_pct=pan, proto=self._decoder, baud=self._decoder_baud,
@@ -1567,14 +1633,17 @@ class OscilloscopeWindow(QMainWindow):
                 continue
             if "verdict" in val:
                 parts.append(
-                    f"{ch}: Match {val['duty']:.1f}% | ErrRMS {format_voltage(val['vrms'])} | "
-                    f"MaxDev {format_voltage(val['vpp'])}"
+                    f"{ch}: Match {float(val.get('duty') or 0.0):.1f}% | "
+                    f"ErrRMS {format_voltage(val.get('vrms') or 0.0)} | "
+                    f"MaxDev {format_voltage(val.get('vpp') or 0.0)}"
                 )
+            elif "vpp" not in val:
+                parts.append(f"{ch}: ---")
             else:
                 freq = f"{val['freq']:.1f} Hz" if val.get("freq") else "--- Hz"
                 parts.append(
-                    f"{ch}: {format_voltage(val['vpp'])}pp | RMS {format_voltage(val['vrms'])} | "
-                    f"Duty {val['duty']:.1f}% | {freq}"
+                    f"{ch}: {format_voltage(val['vpp'])}pp | RMS {format_voltage(val.get('vrms') or 0.0)} | "
+                    f"Duty {float(val.get('duty') or 0.0):.1f}% | {freq}"
                 )
         return "   ||   ".join(parts) if parts else "No active channels"
 
@@ -1803,6 +1872,12 @@ class OscilloscopeWindow(QMainWindow):
         self.push_settings()
         self._reset_live_ring()
         self.view.reset_zoom()
+        # The samples on screen belong to the previous timebase. Leave that
+        # plot up until a frame captured at the new timebase arrives.
+        if self._acquisition_running():
+            self._status = f"Waiting for a capture at {self.tb_cb.currentText()}"
+            self._refresh_status()
+            return
         self._redisplay()
 
     def _set_timebase(self, label):

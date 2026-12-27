@@ -13,6 +13,9 @@ from dataclasses import dataclass
 
 MIN_SPAN_FRACTION = 1.0 / 500.0
 MIN_SPAN_S = 1e-12
+# Measurements need a handful of samples. Max zoom must not shrink the
+# window below this, even when the timebase is short and the rate is low.
+MIN_ZOOM_SAMPLES = 32
 
 
 @dataclass

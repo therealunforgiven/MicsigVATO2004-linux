@@ -1288,6 +1288,13 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			info.flags, info.wave_len);
 		return SR_OK;
 	}
+	/* A frame that arrives after want changed but before the front end
+	 * was reprogrammed still belongs to the previous range. Drop it
+	 * rather than scaling those counts with the new V/div. */
+	if (frontend_dirty(devc)) {
+		sr_info("Dropping a frame captured before the new settings were applied.");
+		return SR_OK;
+	}
 	/* Armed only by a setting write that happened while Run was active. */
 	if (devc->settle_drop > 0) {
 		devc->settle_drop--;
@@ -1425,14 +1432,17 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 		int wave_slot;
 		int ech;
 
-		if (!devc->want[ch].enabled)
+		if (!devc->prog[ch].enabled)
 			continue;
 		for (ech = 0; ech < VTO_CHANNELS; ech++)
-			enabled[ech] = devc->want[ech].enabled;
+			enabled[ech] = devc->prog[ech].enabled;
 		wave_slot = vto_wave_slot(enabled, info.n_ch, ch);
 		if (wave_slot < 0)
 			continue;
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
+		/* Scale with the range programmed for this capture. ``want`` can
+		 * already name the next V/div while these samples still belong
+		 * to the previous range. */
+		vdiv = vdiv_volts(devc->prog[ch].vdiv_idx);
 		{
 			for (i = 0; i < n; i++) {
 				int16_t s;
@@ -1444,11 +1454,11 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 					return SR_ERR_DATA;
 				}
 				devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
-						(double)devc->want[ch].probe);
+						(double)devc->prog[ch].probe);
 			}
 		}
 		send_analog(sdi, devc->ch[ch], devc->samples, n,
-				devc->want[ch].coupling);
+				devc->prog[ch].coupling);
 		slot++;
 	}
 	if (slot != info.n_ch)
@@ -1758,12 +1768,20 @@ static int frontend_dirty(const struct dev_context *devc)
 	div = step ? step->r7 : 1u;
 	if (div != devc->r7_div_prog)
 		return 1;
+	if (devc->src_want != devc->src_prog ||
+			devc->slope_want != devc->slope_prog ||
+			devc->mode_want != devc->mode_prog ||
+			devc->level_want != devc->level_prog ||
+			devc->level_set != devc->level_prog_set)
+		return 1;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
 			return 1;
 		if (devc->want[ch].coupling != devc->prog[ch].coupling)
 			return 1;
 		if (devc->want[ch].enabled != devc->prog[ch].enabled)
+			return 1;
+		if (devc->want[ch].probe != devc->prog[ch].probe)
 			return 1;
 	}
 	return 0;
@@ -1831,6 +1849,14 @@ static int receive_data(int fd, int revents, void *cb_data)
 
 	hdl = vto_hdl(sdi);
 	if (!hdl) {
+		devc->stop_requested = 1;
+		return TRUE;
+	}
+
+	/* Apply a live V/div, timebase, or trigger change between frames so
+	 * the streamer does not have to close USB and replay init. */
+	if (frontend_dirty(devc) && apply_settings(sdi) != SR_OK) {
+		sr_err("Could not apply a live setting change.");
 		devc->stop_requested = 1;
 		return TRUE;
 	}

@@ -21,7 +21,20 @@ ORIGIN_IMAGE = "image_derived"
 
 
 def freeze_array(values, dtype=np.float64):
-    """Return a private copy that cannot be written in place."""
+    """Return a private copy that cannot be written in place.
+
+    An array that is already a read-only 1-D buffer of ``dtype`` is reused.
+    Redisplay of a 1M-sample ring used to copy every channel again on the
+    GUI thread.
+    """
+    arr = np.asarray(values)
+    if (
+        isinstance(values, np.ndarray)
+        and arr.dtype == np.dtype(dtype)
+        and arr.ndim == 1
+        and not arr.flags.writeable
+    ):
+        return arr
     arr = np.array(values, dtype=dtype, copy=True).reshape(-1)
     arr.setflags(write=False)
     return arr
@@ -197,15 +210,15 @@ def slice_by_time(t, y, t0, t1):
 def index_window_for_times(n, dt, span, t0, t1):
     """Map a display-time window onto sample indices of a centered trace.
 
-    Display time is ``i * dt + pad`` with ``pad = max(0, (span - data_span) / 2)``,
-    matching ``WaveformView._display_time``.
+    Display time is ``i * dt``, matching ``WaveformView._display_time``.
+    A short capture is not centered on a wider timebase.
     """
     n = int(n)
     if n <= 0:
         return 0, 0
     dt = float(dt) if dt else 0.0
     data_span = float(max(0, n - 1)) * dt
-    pad = max(0.0, (float(span) - data_span) / 2.0)
+    pad = 0.0
     lo, hi = (float(t0), float(t1)) if float(t0) <= float(t1) else (float(t1), float(t0))
     if dt <= 0:
         return 0, n
