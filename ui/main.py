@@ -237,7 +237,7 @@ class OscilloscopeWindow(QMainWindow):
     def __init__(self, settings=None, user_test_dir=None):
         super().__init__()
         self.setAcceptDrops(True)
-        self.setWindowTitle("Car Computer Electric — Diagnostic Oscilloscope")
+        self.setWindowTitle("Car Computer Electric — Think Different — Diagnostic Oscilloscope")
         apply_window_icon(self)
         self.resize(1360, 820)
         self.setStyleSheet(_STYLE)
@@ -1202,7 +1202,11 @@ class OscilloscopeWindow(QMainWindow):
         compact = self.width() < 1500
         tag = getattr(self, "brand_tagline", None)
         if tag is not None:
+            # The tagline stays in the window title when the toolbar is tight.
             tag.setVisible(not compact)
+            self.setWindowTitle(
+                "Car Computer Electric — Think Different — Diagnostic Oscilloscope"
+            )
         if hasattr(self, "tb_cb"):
             self.tb_cb.setMaximumWidth(78 if compact else 92)
         if hasattr(self, "screen_vdiv_cb"):
@@ -1302,6 +1306,10 @@ class OscilloscopeWindow(QMainWindow):
             self._scale_sig = hardware[:4]
             if scale_changed and self._acquisition_running():
                 self._reset_ring_buffer()
+        # One generation for every worker. The worker must not invent its own,
+        # or init plus start_acq leaves applied_gen ahead of the window and
+        # every live frame is dropped.
+        cfg["capture_gen"] = int(getattr(self, "_capture_gen", 0))
         for worker in self._all_workers():
             worker.update_settings(cfg)
 

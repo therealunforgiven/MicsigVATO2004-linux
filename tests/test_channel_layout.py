@@ -108,7 +108,7 @@ class ChannelLayoutUiTests(unittest.TestCase):
 
     def test_window_title_and_brand_badge(self):
         win = self._window()
-        self.assertEqual(win.windowTitle(), "Car Computer Electric — Diagnostic Oscilloscope")
+        self.assertEqual(win.windowTitle(), "Car Computer Electric — Think Different — Diagnostic Oscilloscope")
         self.assertNotIn("&", win.windowTitle())
         self.assertTrue(hasattr(win, "brand_badge"))
         self.assertTrue(hasattr(win, "reset_zoom_btn"))

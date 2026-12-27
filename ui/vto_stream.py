@@ -637,7 +637,9 @@ def run_session(argv):
                 text = raw.strip()
                 cmd = text.lower()
                 if cmd.startswith("cfg "):
-                    apply_live_config(text[4:].strip())
+                    if apply_live_config(text[4:].strip()):
+                        sys.stderr.write("live config stored\n")
+                    sys.stderr.flush()
                     continue
                 if cmd == "pause":
                     control["paused"] = True

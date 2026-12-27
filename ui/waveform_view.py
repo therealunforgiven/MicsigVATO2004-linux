@@ -153,6 +153,20 @@ def _peak_indices(y, bins):
     return idx
 
 
+def _rank_pair(y, low_q, high_q):
+    """Low/high ranks without a full sort. Same order statistics as percentile."""
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = int(len(y))
+    if n == 0:
+        return 0.0, 0.0
+    i_lo = int(round(float(low_q) * (n - 1)))
+    i_hi = int(round(float(high_q) * (n - 1)))
+    i_lo = min(max(i_lo, 0), n - 1)
+    i_hi = min(max(i_hi, 0), n - 1)
+    part = np.partition(y, (i_lo, i_hi))
+    return float(part[i_lo]), float(part[i_hi])
+
+
 def _downsample(t, y, limit=DISPLAY_POINT_LIMIT):
     """Thin a trace for display without dropping a narrow spike or excursion."""
     t = np.asarray(t, dtype=np.float64).reshape(-1)
@@ -203,16 +217,15 @@ def hires_bin_average(y, bins):
         return idx, means
     starts, ends = _even_bin_bounds(n, bins)
     widths = ends - starts
-    max_w = int(np.max(widths)) if len(widths) else 0
-    cols = np.arange(max_w, dtype=np.int64)
-    idx_mat = starts[:, None] + cols[None, :]
-    valid = idx_mat < ends[:, None]
-    safe = np.minimum(idx_mat, n - 1)
-    block = y[safe]
-    finite = valid & np.isfinite(block)
-    counts = finite.sum(axis=1)
-    sums = np.where(finite, block, 0.0).sum(axis=1)
-    means = np.divide(sums, counts, out=np.full(bins, np.nan), where=counts > 0)
+    if np.isfinite(y).all():
+        sums = np.add.reduceat(y, starts)
+        counts = widths
+        means = sums / np.maximum(counts, 1)
+    else:
+        finite = np.isfinite(y)
+        sums = np.add.reduceat(np.where(finite, y, 0.0), starts)
+        counts = np.add.reduceat(finite.astype(np.int64), starts)
+        means = np.divide(sums, counts, out=np.full(bins, np.nan), where=counts > 0)
     idx = starts + (widths // 2)
     idx = np.minimum(idx, np.maximum(ends - 1, starts))
     return idx, means
@@ -577,7 +590,14 @@ class WaveformView(pg.PlotWidget):
             if not item:
                 return None
             return item[0], item[1]
-        return self._source_bank.get(name)
+        item = self._source_bank.get(name)
+        if not item:
+            return None
+        t_bank, y_bank = item
+        if t_bank is None:
+            dt = float(getattr(self, "_display_dt", 2e-8) or 2e-8)
+            t_bank = np.arange(len(y_bank), dtype=np.float64) * dt
+        return t_bank, y_bank
 
     def _scale_timing(self, edge_dt, reference):
         edge_dt = np.asarray(edge_dt if edge_dt is not None else [], dtype=np.float64).reshape(-1)
@@ -946,17 +966,18 @@ class WaveformView(pg.PlotWidget):
 
     def _zoom_slice_window(self, y_win, dt, span):
         y_win = np.asarray(y_win, dtype=np.float64).reshape(-1)
-        t_full = self._display_time(len(y_win), dt, 1, span)
-        if not self.time_viewport.is_zoomed() or len(y_win) == 0:
-            return y_win, t_full
-        self._clamp_zoom_to_samples(len(y_win), dt)
-        start, stop = index_window_for_times(len(y_win), dt, span, self.time_viewport.t0, self.time_viewport.t1)
-        if stop - start < MIN_ZOOM_SAMPLES and len(y_win) >= MIN_ZOOM_SAMPLES:
+        n = len(y_win)
+        if not self.time_viewport.is_zoomed() or n == 0:
+            return y_win, np.arange(n, dtype=np.float64) * float(dt)
+        self._clamp_zoom_to_samples(n, dt)
+        start, stop = index_window_for_times(n, dt, span, self.time_viewport.t0, self.time_viewport.t1)
+        if stop - start < MIN_ZOOM_SAMPLES and n >= MIN_ZOOM_SAMPLES:
             mid = (start + stop) // 2
             start = max(0, mid - MIN_ZOOM_SAMPLES // 2)
-            stop = min(len(y_win), start + MIN_ZOOM_SAMPLES)
+            stop = min(n, start + MIN_ZOOM_SAMPLES)
             start = max(0, stop - MIN_ZOOM_SAMPLES)
-        return y_win[start:stop], t_full[start:stop]
+        idx = np.arange(start, stop, dtype=np.float64)
+        return y_win[start:stop], idx * float(dt)
 
     def _clamp_zoom_to_samples(self, n_window, dt):
         """Keep max zoom wide enough for a usable measurement window."""
@@ -1093,7 +1114,7 @@ class WaveformView(pg.PlotWidget):
                 continue
             t_full = self._display_time(len(getattr(self, "_channel_windows", {}).get(name, y_win)), dt, 1, span)
             # Prefer the zoom-sliced times stored alongside the source bank.
-            bank = self._source_bank.get(name)
+            bank = self._resolve_source(name)
             if bank is not None:
                 t_bank, y_bank = bank
                 if self.time_viewport.is_zoomed():
@@ -1282,18 +1303,9 @@ class WaveformView(pg.PlotWidget):
         export = {}
         dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
         span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
-        captured = 0.0
-        for idx, name in enumerate(_CHANNEL_NAMES):
-            if name not in (traces or {}) or not (idx < len(enabled_flags) and enabled_flags[idx]):
-                continue
-            y_win, _start, dt = self._window(traces[name], sample_rate, timebase_us, pan_pct)
-            if len(y_win) > 1:
-                captured = max(captured, float(len(y_win) - 1) * dt)
-        # A frame shorter than the selected timebase is drawn at its own
-        # duration. Stretching it across the new axis left a burst in the
-        # middle of an empty plot.
-        if captured > 0.0 and captured < 0.60 * span:
-            span = captured
+        # Keep the axis on the selected timebase. A short or stale frame is
+        # drawn at its sample spacing on that axis; the axis itself does not
+        # shrink to match a partial capture.
         self._screen_span = span
         self._display_dt = dt
         self.time_viewport.set_full(0.0, span, keep_fractions=True)
@@ -1303,8 +1315,10 @@ class WaveformView(pg.PlotWidget):
             self._math_spec = math_spec
         if probe_labels is not None:
             self._probe_labels = list(probe_labels)
-        # Copy capture arrays so zoom, math, and offsets cannot mutate them.
-        traces = freeze_trace_map(traces)
+        # Keep the capture map as given. Copying a 1M-sample ring on every
+        # frame was a large part of the redisplay cost. Windowed samples are
+        # copied below before any display transform.
+        traces = traces or {}
         self._raw_traces = traces
         self._channel_windows = {}
         self._raw_windows = {}
@@ -1326,7 +1340,9 @@ class WaveformView(pg.PlotWidget):
                 self._set_marker_visible(name, False)
                 continue
             probe = probe_mults[idx] if idx < len(probe_mults) else 1.0
-            y = apply_probe(traces[name], probe)
+            # Probe and filters run on the visible window, not the whole ring.
+            y_src, _start, _dt = self._window(traces[name], sample_rate, timebase_us, pan_pct)
+            y = apply_probe(y_src, probe)
             if lowpass and len(y) > 9:
                 kernel = np.ones(9) / 9.0
                 y = np.convolve(y, kernel, mode="same")
@@ -1343,9 +1359,9 @@ class WaveformView(pg.PlotWidget):
                 self._set_marker_visible(name, False)
                 continue
 
-            y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
-            t_full = self._display_time(len(y_win), dt, 1, span)
-            self._source_bank[name] = (t_full, np.array(y_win, dtype=np.float64, copy=True))
+            y_win = y
+            dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
+            self._source_bank[name] = (None, np.array(y_win, dtype=np.float64, copy=True))
             y_meas, t_meas = self._zoom_slice_window(y_win, dt, span)
             self._full_windows[name] = np.array(y_win, dtype=np.float64, copy=True)
             self._raw_windows[name] = y_meas
@@ -1470,7 +1486,8 @@ class WaveformView(pg.PlotWidget):
             span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
             dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
             for name, samples in scaled.items():
-                y_win, _start, dt = self._window(samples, sample_rate, timebase_us, pan_pct)
+                # scaled already holds the timebase window from update_traces.
+                y_win = np.asarray(samples, dtype=np.float64).reshape(-1)
                 t_full = self._display_time(len(y_win), dt, 1, span)
                 windows[name] = (t_full, y_win)
                 enabled[name] = True
@@ -1489,15 +1506,14 @@ class WaveformView(pg.PlotWidget):
             if "CH1" not in scaled:
                 return None
             src = scaled["CH1"]
-            low = float(np.percentile(src, 5))
-            high = float(np.percentile(src, 95))
+            low, high = _rank_pair(src, 0.05, 0.95)
             mid = 0.5 * (high + low)
             y = np.where(src >= mid, 100.0, 0.0) if (high - low) > 0.05 else np.zeros_like(src)
             self._math_result = None
         else:
             return None
         if t_src is None:
-            y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
+            y_win = np.asarray(y, dtype=np.float64).reshape(-1)
             span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
             y_meas, t_meas = self._zoom_slice_window(y_win, dt, span)
             t, y_vis = self._display_series_times(y_meas, t_meas)
@@ -1568,7 +1584,7 @@ class WaveformView(pg.PlotWidget):
         self.curves["REF"].setData(t_draw, y_draw)
         return result["diff"], result["match_pct"], result["rms_err"], result["max_dev"]
 
-    def _calc_metrics(self, y, sample_rate):
+    def _calc_metrics(self, y, sample_rate, volts_per_div=None):
         y = np.asarray(y, dtype=np.float64).reshape(-1)
         if len(y) == 0:
             return {
@@ -1600,8 +1616,7 @@ class WaveformView(pg.PlotWidget):
         dt = (1.0 / sample_rate) if sample_rate > 0 else 0.0
         vmin = float(np.min(y))
         vmax = float(np.max(y))
-        low = float(np.percentile(y, 5))
-        high = float(np.percentile(y, 95))
+        low, high = _rank_pair(y, 0.05, 0.95)
         amp = max(0.0, high - low)
         pk_pk = max(0.0, vmax - vmin)
         mean = float(np.mean(y))
@@ -1614,8 +1629,17 @@ class WaveformView(pg.PlotWidget):
         pos_duty = (100.0 * float(np.mean(above))) if amp > 0.08 else 0.0
         neg_duty = (100.0 - pos_duty) if amp > 0.08 else 0.0
         freq = self._estimate_freq(y, sample_rate)
-        # A flat or one-sided trace has no period, even if noise crosses mid.
-        if freq and (pk_pk < 0.08 or pos_duty < 5.0 or pos_duty > 95.0):
+        # Noise of a few hundred millivolts is not a periodic signal. Require
+        # a swing that is meaningful for the channel range, and both plateaus.
+        # Display V/div can be much larger than the signal. Gate on a swing
+        # that noise on these 0-5 V inputs does not reach.
+        min_swing = 0.35
+        low_band = vmin + 0.25 * pk_pk
+        high_band = vmax - 0.25 * pk_pk
+        low_frac = float(np.mean(y <= low_band)) if pk_pk > 0 else 0.0
+        high_frac = float(np.mean(y >= high_band)) if pk_pk > 0 else 0.0
+        bimodal = low_frac >= 0.12 and high_frac >= 0.12
+        if freq and (pk_pk < min_swing or not bimodal or pos_duty < 5.0 or pos_duty > 95.0):
             freq = None
         period_ms = (1000.0 / freq) if (freq and freq > 0) else None
         pos_w_ms = (period_ms * (pos_duty / 100.0)) if period_ms else None
@@ -1749,6 +1773,9 @@ class WaveformView(pg.PlotWidget):
         if not html:
             overlay.hide()
             return
+        if html == getattr(self, "_hud_overlay_html", None) and overlay.isVisible():
+            return
+        self._hud_overlay_html = html
         overlay.setText(html)
         margin = 8
         width = max(160, int(self.width()) - 2 * margin)

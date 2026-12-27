@@ -144,7 +144,9 @@ class SoakRegressionTests(unittest.TestCase):
         self.assertLess(float(drawn_t[0]), 0.01)
         self.assertLess(float(drawn_t[-1]), 0.12)
         x0, x1 = win.view.viewRange()[0]
-        self.assertLess(x1 - x0, 0.15)
+        # The Timebase box still owns the axis. A short frame is not centered
+        # and does not shrink the 500 ms span.
+        self.assertAlmostEqual(x1 - x0, 0.5, delta=0.02)
 
     def test_flat_channel_reports_no_frequency(self):
         win = self._window()
@@ -170,6 +172,69 @@ class SoakRegressionTests(unittest.TestCase):
         overlay = win.view.hud_overlay
         self.assertTrue(overlay.isVisible())
         self.assertLessEqual(overlay.x() + overlay.width(), win.view.width() + 2)
+
+    def test_live_frames_survive_init_probe_and_off_trigger_level(self):
+        import textwrap
+        win = self._window()
+        payload_script = textwrap.dedent(
+            """
+            import sys, time
+            sys.path.insert(0, %r)
+            import numpy as np
+            from vto_stream import encode_vto_frame
+            frame = encode_vto_frame(
+                [("CH1", np.linspace(-1.0, 1.0, 64).astype("<f4"))],
+                1_000_000,
+            )
+            while True:
+                sys.stdout.buffer.write(frame)
+                sys.stdout.buffer.flush()
+                time.sleep(0.03)
+            """
+            % os.path.join(os.path.dirname(__file__), "..", "ui")
+        )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = os.path.join(tmp.name, "fake_cli.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\n")
+            fh.write(payload_script)
+        os.chmod(script, 0o755)
+        win.hw_cb.setCurrentText("Live USB VTO2004")
+        win.usb_worker._cli_bin = script
+        win.mode_cb.setCurrentText("Off")
+        win.start_acq()
+        self.addCleanup(win.usb_worker.stop)
+        self.addCleanup(lambda: win.usb_worker.wait(2000))
+
+        def wait_frame(previous, timeout=2.0):
+            deadline = time.perf_counter() + timeout
+            while time.perf_counter() < deadline:
+                self._app.processEvents()
+                traces = win._last_traces or {}
+                stamp = None if "CH1" not in traces else id(traces["CH1"])
+                if stamp is not None and stamp != previous:
+                    return stamp
+                time.sleep(0.02)
+            return None
+
+        first = wait_frame(None)
+        self.assertIsNotNone(first, "init and start_acq dropped every live frame")
+        self.assertEqual(win.usb_worker.applied_gen, win._capture_gen)
+
+        win.ch_probe[0].setCurrentText("x10 (10:1)")
+        after_probe = wait_frame(first)
+        self.assertIsNotNone(after_probe, "probe change dropped live frames")
+
+        win.lvl_spin.setValue(win.lvl_spin.value() + 0.2)
+        after_level = wait_frame(after_probe)
+        self.assertIsNotNone(after_level, "Off-mode trigger level change dropped live frames")
+        deadline = time.perf_counter() + 1.5
+        while time.perf_counter() < deadline and win.usb_worker.applied_gen != win._capture_gen:
+            self._app.processEvents()
+            time.sleep(0.02)
+        self.assertEqual(win.usb_worker.applied_gen, win._capture_gen)
+        win.stop_acq()
 
     def test_driver_scales_with_the_programmed_range(self):
         path = os.path.join(

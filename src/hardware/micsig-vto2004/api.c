@@ -457,6 +457,10 @@ static int config_set(uint32_t key, GVariant *data,
 		if (idx < 0)
 			return SR_ERR_ARG;
 		devc->mode_want = idx;
+		/* Leaving Normal drops the level that Normal programmed.
+		 * Auto uses the idle trigger pair until a new level is set. */
+		if (idx == 0)
+			devc->level_set = 0;
 		break;
 	default:
 		return SR_ERR_NA;

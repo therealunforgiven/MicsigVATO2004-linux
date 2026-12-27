@@ -32,5 +32,28 @@ if [[ "$NO_UPDATE" != "1" ]]; then
   fi
 fi
 
+# The UI can move ahead of the installed driver. Live V/div changes need the
+# rebuilt library; an older prefix keeps the previous restart path.
+driver_src="$ROOT/src/hardware/micsig-vto2004/protocol.c"
+driver_lib=""
+for candidate in "$PREFIX/lib/libsigrok.so" "$PREFIX/lib/"libsigrok.so.*; do
+  if [[ -f "$candidate" ]]; then
+    driver_lib="$candidate"
+    break
+  fi
+done
+if [[ -f "$driver_src" && -n "$driver_lib" && "$driver_src" -nt "$driver_lib" ]]; then
+  if [[ "${MICSIG_REBUILD_DRIVER:-}" == "1" && -x "$ROOT/scripts/build-libsigrok.sh" ]]; then
+    echo "Driver source is newer than $driver_lib. Rebuilding." >&2
+    PREFIX="$PREFIX" bash "$ROOT/scripts/build-libsigrok.sh" >&2 || \
+      echo "Driver rebuild failed. Live setting changes will restart capture." >&2
+  else
+    echo "Driver source is newer than $driver_lib." >&2
+    echo "Rebuild with: PREFIX=\"$PREFIX\" bash scripts/build-libsigrok.sh" >&2
+    echo "Until then, V/div and timebase changes restart capture instead of applying live." >&2
+    export MICSIG_UPDATE_NOTICE="Driver library is older than the UI. Rebuild the driver so live setting changes apply without a capture restart."
+  fi
+fi
+
 cd "$ROOT/ui" || exit 1
 exec python3 main.py "${ARGS[@]}"

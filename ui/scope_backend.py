@@ -92,6 +92,9 @@ class ScopeWorker(QThread):
         self._frame_meta = []
         self.settings_gen = 0
         self.applied_gen = 0
+        self._awaiting_apply = False
+        self._apply_deadline = 0.0
+        self._live_apply_ok = None
         self._user_stop = False
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
@@ -121,7 +124,14 @@ class ScopeWorker(QThread):
     def update_settings(self, s):
         with self._settings_lock:
             self.settings.update(s)
-            self.settings_gen += 1
+            if "capture_gen" in s:
+                self.settings_gen = int(s["capture_gen"])
+
+    def _sync_applied_gen(self):
+        """Advance the frame tag once the running capture matches current settings."""
+        if getattr(self, "_awaiting_apply", False):
+            return
+        self.applied_gen = int(self.settings_gen)
 
     def _capture_meta(self):
         settings = self._settings_view()
@@ -160,15 +170,60 @@ class ScopeWorker(QThread):
         enabled = tuple(bool(v) for v in settings.get("enabled", []))
         return (enabled, mode == "Single")
 
+    def _driver_supports_live_apply(self):
+        """Old prefix libraries store a live config and never reprogram the scope."""
+        if self._live_apply_ok is not None:
+            return self._live_apply_ok
+        roots = []
+        ld = self._env.get("LD_LIBRARY_PATH", "")
+        roots.extend(part for part in ld.split(os.pathsep) if part)
+        found = False
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            for dirpath, _dirs, files in os.walk(root):
+                for name in files:
+                    if "sigrok" not in name and "micsig" not in name:
+                        continue
+                    path = os.path.join(dirpath, name)
+                    try:
+                        with open(path, "rb") as fh:
+                            blob = fh.read()
+                    except OSError:
+                        continue
+                    if b"micsig-vto2004 live-apply" in blob:
+                        found = True
+                        break
+                if found:
+                    break
+            if found:
+                break
+        self._live_apply_ok = found
+        return found
+
     def _apply_live_settings(self, cap):
         if cap is None or not str(self._cli_bin).endswith("vto_stream.py"):
+            return False
+        if not self._driver_supports_live_apply():
             return False
         self._drop_buffered_frames(cap)
         for spec in self._live_config_specs():
             if not self._send_child(cap, "cfg " + spec):
                 return False
-        self.applied_gen = int(self.settings_gen)
+        # The child only stores the request. Frames stay on the previous
+        # generation until the driver reports that the hardware change landed.
+        self._awaiting_apply = True
+        self._apply_deadline = time.monotonic() + 2.5
         return True
+
+    def _note_live_apply(self, text):
+        if not text:
+            return None
+        if "live config failed" in text:
+            return "failed"
+        if "Live settings applied." in text:
+            return "applied"
+        return None
 
     def _settings_view(self):
         with self._settings_lock:
@@ -517,6 +572,7 @@ class ScopeWorker(QThread):
                     active = self._command_signature()
                     self._active_sig = active
                     self._active_restart = self._restart_signature()
+                    self._awaiting_apply = False
                     self.applied_gen = int(self.settings_gen)
                     try:
                         cap = self._open_capture(active)
@@ -543,6 +599,21 @@ class ScopeWorker(QThread):
                     self._note_battery(fresh)
                     if "Waiting" in fresh:
                         waiting = self._note_waiting(fresh, waiting)
+                    note = self._note_live_apply(fresh)
+                    if note == "failed":
+                        self._awaiting_apply = False
+                        self._close_capture(cap)
+                        cap = None
+                        continue
+                    if note == "applied":
+                        self._awaiting_apply = False
+                        self.applied_gen = int(self.settings_gen)
+                if self._awaiting_apply and time.monotonic() >= self._apply_deadline:
+                    # The loaded driver never applied the live change.
+                    self._awaiting_apply = False
+                    self._close_capture(cap)
+                    cap = None
+                    continue
 
                 signature = self._command_signature()
                 if signature != active:
@@ -569,6 +640,7 @@ class ScopeWorker(QThread):
                 else:
                     pending_sig = None
                     pending_since = None
+                    self._sync_applied_gen()
 
                 if cap.proc.poll() is not None:
                     for reader in cap.readers:

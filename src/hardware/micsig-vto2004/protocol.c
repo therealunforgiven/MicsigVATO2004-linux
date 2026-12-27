@@ -610,6 +610,21 @@ static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
 		factory = parsed;
 		got_factory = 1;
 		sr_info("Factory calibration EEPROM accepted.");
+		{
+			int log_ch, log_range;
+
+			for (log_ch = 0; log_ch < VTO_CHANNELS; log_ch++) {
+				for (log_range = 0; log_range < VTO_CAL_RANGES; log_range++) {
+					int ok = 0;
+					uint16_t code = vto_cal_r164(&parsed, log_ch,
+							log_range - VTO_CAL_DRIVER_BASE, &ok);
+
+					if (ok)
+						sr_info("Cal R164 CH%d range %d code 0x%04x.",
+							log_ch + 1, log_range, code);
+				}
+			}
+		}
 	} else {
 		sr_warn("Factory calibration EEPROM is absent or not a "
 			"valid block. Using verified defaults.");
@@ -781,6 +796,7 @@ init_regs:
 	if (stop_and_resync(sdi) != SR_OK)
 		goto err;
 	devc->ready = 1;
+	sr_info("micsig-vto2004 live-apply 1");
 	sr_info("Scope initialised and stopped. Acquisition sends Run.");
 	return SR_OK;
 
@@ -1305,6 +1321,19 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 		sr_dbg("Frame sync %u does not match last R240 counter %u.",
 			info.sync, devc->frame_sync);
 
+	/* A frame left over from the previous depth must not be labeled with
+	 * the new divider. depth/5 is the usual delivered length; 100000 is
+	 * the short-depth length seen on the 0x0105 unit. */
+	{
+		uint32_t expect = (uint32_t)devc->depth_prog / 5u;
+
+		if (expect && info.wave_len != expect &&
+				!(info.wave_len == 100000u && expect != 100000u)) {
+			sr_info("Dropping a %u-sample frame that does not match depth %u.",
+				info.wave_len, (unsigned)devc->depth_prog);
+			return SR_OK;
+		}
+	}
 	rate = vto_delivered_hz(VTO_ACQ_HZ / (devc->r7_div_prog ? devc->r7_div_prog : 1u), (uint32_t)devc->depth_prog,
 			info.wave_len);
 	if (rate == 0)
@@ -1361,7 +1390,16 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			if (s > raw_max)
 				raw_max = s;
 		}
-		if (!vto_adc_zero_estimate(info.adc_min[0], info.adc_max[0],
+		/* A clipped or railed CH1 frame cannot locate 0 V. Moving R164
+		 * from that estimate is what left CH1 shifted or pinned. */
+		if (info.adc_min_byte[0] == 0 || info.adc_max_byte[0] == 255 ||
+				raw_min <= -30000 || raw_max >= 30000) {
+			sr_info("CH1 offset check skipped: frame is clipped "
+				"(raw %d..%d, header ADC bytes %u/%u).",
+				raw_min, raw_max, info.adc_min_byte[0],
+				info.adc_max_byte[0]);
+			devc->offset_state = 4;
+		} else if (!vto_adc_zero_estimate(info.adc_min[0], info.adc_max[0],
 				raw_min, raw_max, &zero)) {
 			sr_warn("CH1 offset check skipped: raw %d..%d, header ADC %d..%d (bytes %u/%u).",
 				raw_min, raw_max, info.adc_min[0], info.adc_max[0],
@@ -1853,12 +1891,21 @@ static int receive_data(int fd, int revents, void *cb_data)
 		return TRUE;
 	}
 
-	/* Apply a live V/div, timebase, or trigger change between frames so
-	 * the streamer does not have to close USB and replay init. */
-	if (frontend_dirty(devc) && apply_settings(sdi) != SR_OK) {
-		sr_err("Could not apply a live setting change.");
-		devc->stop_requested = 1;
-		return TRUE;
+	/* Apply a live change only between frames. A partial EP6 read stays
+	 * in framebuf, and reprogramming mid-frame would mix two ranges. */
+	if (devc->piece == 0 && frontend_dirty(devc)) {
+		if (apply_settings(sdi) != SR_OK) {
+			sr_err("Could not apply a live setting change.");
+			devc->stop_requested = 1;
+			return TRUE;
+		}
+		/* Same latch acquisition_start uses after apply_settings. */
+		if (send_r240(sdi, 0x55, 0) != SR_OK) {
+			sr_err("Could not latch a live setting change.");
+			devc->stop_requested = 1;
+			return TRUE;
+		}
+		sr_info("Live settings applied.");
 	}
 
 	/* Parse EP4 instead of discarding it, then keep the endpoint empty. */
