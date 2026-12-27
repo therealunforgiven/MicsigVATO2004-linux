@@ -31,7 +31,7 @@ cat << DESK > "$HOME/Desktop/CarComputerScope.desktop"
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Car & Computer Scope
+Name=Car Computer Scope
 Comment=4-Channel Automotive & HVAC Diagnostic Oscilloscope (Micsig VTO2004 + Simulator)
 Exec=$REPO_DIR/launch_scope.sh
 Icon=$ICON_PNG
@@ -53,4 +53,4 @@ echo ""
 echo "=== Installation Complete! ==="
 echo "Note: Place your extracted FPGA bitstream at:"
 echo "  ~/.local/share/sigrok-firmware/micsig-vto2004-fpga-top.bin"
-echo "Then unplug/replug your scope and launch 'Car & Computer Scope' from your Desktop!"
+echo "Then unplug/replug your scope and launch 'Car Computer Scope' from your Desktop!"

@@ -62,27 +62,28 @@ def _ico_sizes(path):
 
 
 class AppIconAssetTests(unittest.TestCase):
-    def test_png_is_512_rgba_with_transparent_corners(self):
+    def test_png_is_512_rgba_with_cce_mark(self):
         self.assertTrue(os.path.isfile(PNG_PATH), PNG_PATH)
         self.assertGreater(os.path.getsize(PNG_PATH), 1024)
         image = QImage(PNG_PATH)
         self.assertFalse(image.isNull())
         self.assertEqual((image.width(), image.height()), (512, 512))
-        self.assertTrue(image.hasAlphaChannel())
         converted = image.convertToFormat(QImage.Format.Format_ARGB32)
-        for x, y in ((0, 0), (511, 0), (0, 511), (511, 511)):
-            self.assertEqual(converted.pixelColor(x, y).alpha(), 0, f"corner {x},{y} should be transparent")
-        center = converted.pixelColor(256, 256)
-        self.assertEqual(center.alpha(), 255)
-        self.assertGreater(center.blue() + center.green(), center.red())
-        # Gold bezel near the left edge, not a leftover dark square halo.
-        found_gold = False
-        for x in range(0, 80):
+        corner = converted.pixelColor(8, 8)
+        self.assertGreater(corner.alpha(), 200)
+        self.assertGreater(corner.blue() + corner.green(), corner.red() + 80)
+        # White car / lightning mark sits near the middle of the cyan field.
+        found_white = False
+        for x in range(180, 340, 4):
             color = converted.pixelColor(x, 256)
-            if color.alpha() > 200 and color.red() > 140 and color.green() > 90:
-                found_gold = True
+            if color.alpha() > 200 and color.red() > 220 and color.green() > 220 and color.blue() > 220:
+                found_white = True
                 break
-        self.assertTrue(found_gold, "expected an opaque gold bezel on the left edge")
+        self.assertTrue(found_white, "expected the white CCE car mark near the icon center")
+        logo = os.path.join(ROOT, "ui", "assets", "cce-logo-transparent.png")
+        mark = os.path.join(ROOT, "ui", "assets", "cce-icon-light.png")
+        self.assertTrue(os.path.isfile(logo), logo)
+        self.assertTrue(os.path.isfile(mark), mark)
 
     def test_ico_contains_expected_resolutions(self):
         self.assertTrue(os.path.isfile(ICO_PATH), ICO_PATH)

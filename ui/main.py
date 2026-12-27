@@ -10,7 +10,7 @@ import time
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
-from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
+from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -80,7 +80,17 @@ from reference_math import (
     write_waveform_json,
     write_waveform_npz,
 )
-from app_icon import apply_app_icon, apply_window_icon, apply_windows_app_id
+from app_icon import (
+    BRAND_NAME,
+    BRAND_TAGLINE,
+    apply_app_icon,
+    apply_window_icon,
+    apply_windows_app_id,
+    logo_png_path,
+    mark_png_path,
+)
+from math_channels import MATH_OPS, OP_LABELS, MathChannelSpec, spec_from_legacy_mode
+from zoom_overview import ZoomOverviewBar
 from battery_gauge import (
     CRITICAL_PCT,
     GAUGE_HEIGHT,
@@ -179,6 +189,10 @@ the decoder table, reference / auto-verify, the graphing meter, and the test gui
 Rulers, the grid, Hi-Res Display, and the timebase + pan strip remember with the window.
 The live trace uses peak-detect drawing so a narrow spike stays visible. <b>Hi-Res Display</b>
 is an optional display-only per-pixel average; measurements and saved captures stay on the raw samples.
+Mouse-wheel zooms time, Shift-drag or <b>Box Zoom</b> selects a window, drag pans when zoomed, and
+<b>Reset Zoom</b> restores the full timebase. Color-coded zero markers on the left gutter drag a
+channel up or down for display only; Alt-drag a trace to do the same. Measurements and math stay
+on the calibrated samples. <b>Reset Layout / Offsets</b> or a double-click on a marker snaps zeros back.
 The Trigger dropdown starts at <b>Off</b> (free-run) and the orange TRIG line stays hidden until
 Auto, Normal, or Single is selected.</p>
 <h3>Tests</h3>
@@ -219,7 +233,7 @@ class OscilloscopeWindow(QMainWindow):
     def __init__(self, settings=None, user_test_dir=None):
         super().__init__()
         self.setAcceptDrops(True)
-        self.setWindowTitle("Car & Computer Electric — Diagnostic Oscilloscope")
+        self.setWindowTitle("Car Computer Electric — Diagnostic Oscilloscope")
         apply_window_icon(self)
         self.resize(1360, 820)
         self.setStyleSheet(_STYLE)
@@ -229,6 +243,7 @@ class OscilloscopeWindow(QMainWindow):
         self._active_test = None
         self._sim_signal = "cal"
         self._math_mode = "Off"
+        self._math_spec = MathChannelSpec(enabled=False)
         self._compare_preset = "Off"
         self._in_compare_set = False
         self._decoder = "Off"
@@ -318,6 +333,9 @@ class OscilloscopeWindow(QMainWindow):
         self.view = WaveformView()
         self.view.trigger_dragged.connect(self._on_trigger_dragged)
         self.view.rulers_moved.connect(self._on_rulers_moved)
+        self.view.viewport_changed.connect(self._on_viewport_changed)
+        self.view.layout_changed.connect(self._on_layout_changed)
+        self.view.channel_activated.connect(self._on_channel_activated)
         lay.addWidget(self.view, stretch=1)
         self.stacked_view = StackedLaneView()
         self.split_view = SplitBankView()
@@ -325,6 +343,75 @@ class OscilloscopeWindow(QMainWindow):
         self.split_view.hide()
         lay.addWidget(self.stacked_view, stretch=1)
         lay.addWidget(self.split_view, stretch=1)
+
+        self.zoom_bar = QWidget()
+        zoom_row = QHBoxLayout(self.zoom_bar)
+        zoom_row.setContentsMargins(0, 0, 0, 0)
+        zoom_row.addWidget(QLabel("Zoom"))
+        self.zoom_overview = ZoomOverviewBar()
+        self.zoom_overview.window_changed.connect(self._on_overview_window)
+        zoom_row.addWidget(self.zoom_overview, stretch=1)
+        self.box_zoom_btn = QPushButton("Box Zoom")
+        self.box_zoom_btn.setCheckable(True)
+        self.box_zoom_btn.setToolTip("Drag a time window on the plot. Shift-drag also box-zooms.")
+        self.box_zoom_btn.toggled.connect(self.view.set_box_zoom)
+        zoom_row.addWidget(self.box_zoom_btn)
+        self.reset_zoom_btn = QPushButton("Reset Zoom")
+        self.reset_zoom_btn.setToolTip("Restore the full timebase window")
+        self.reset_zoom_btn.clicked.connect(self._reset_zoom)
+        zoom_row.addWidget(self.reset_zoom_btn)
+        self.reset_layout_btn = QPushButton("Reset Layout / Offsets")
+        self.reset_layout_btn.setToolTip("Snap every channel zero-marker back to 0. Double-click a marker to reset one channel.")
+        self.reset_layout_btn.clicked.connect(self._reset_layout_offsets)
+        zoom_row.addWidget(self.reset_layout_btn)
+        lay.addWidget(self.zoom_bar)
+
+        self.math_bar = QWidget()
+        math_row = QHBoxLayout(self.math_bar)
+        math_row.setContentsMargins(0, 0, 0, 0)
+        self.math_enable = QCheckBox("Math")
+        self.math_enable.setStyleSheet("color: #E040FB; font-weight: bold;")
+        self.math_enable.toggled.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_enable)
+        self.math_op_cb = QComboBox()
+        for op in MATH_OPS:
+            self.math_op_cb.addItem(OP_LABELS[op], op)
+        self.math_op_cb.currentIndexChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_op_cb)
+        self.math_src_a = QComboBox()
+        self.math_src_b = QComboBox()
+        for name in ("CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7", "CH8"):
+            self.math_src_a.addItem(name)
+            self.math_src_b.addItem(name)
+        self.math_src_a.setCurrentText("CH1")
+        self.math_src_b.setCurrentText("CH2")
+        self.math_src_a.currentTextChanged.connect(self._on_math_bar_changed)
+        self.math_src_b.currentTextChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_src_a)
+        math_row.addWidget(self.math_src_b)
+        math_row.addWidget(QLabel("a"))
+        self.math_scale = QDoubleSpinBox()
+        self.math_scale.setRange(-1e6, 1e6)
+        self.math_scale.setDecimals(4)
+        self.math_scale.setValue(1.0)
+        self.math_scale.valueChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_scale)
+        math_row.addWidget(QLabel("b"))
+        self.math_offset = QDoubleSpinBox()
+        self.math_offset.setRange(-1e6, 1e6)
+        self.math_offset.setDecimals(4)
+        self.math_offset.setValue(0.0)
+        self.math_offset.valueChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_offset)
+        self.math_unit = QLineEdit("V")
+        self.math_unit.setMaximumWidth(56)
+        self.math_unit.setToolTip("Unit label for a·CHx + b (A, PSI, V, …)")
+        self.math_unit.editingFinished.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_unit)
+        self.math_readout = QLabel("Math off")
+        self.math_readout.setStyleSheet("color: #E040FB;")
+        math_row.addWidget(self.math_readout, stretch=1)
+        lay.addWidget(self.math_bar)
 
         self.pan_bar = QWidget()
         row = QHBoxLayout(self.pan_bar)
@@ -357,6 +444,20 @@ class OscilloscopeWindow(QMainWindow):
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("stopBtn")
         self.stop_btn.clicked.connect(self.stop_acq)
+        self.brand_badge = QLabel()
+        self.brand_badge.setObjectName("brandBadge")
+        self.brand_badge.setToolTip(f"{BRAND_NAME} — {BRAND_TAGLINE}")
+        mark = mark_png_path()
+        if os.path.isfile(mark):
+            pix = QPixmap(mark)
+            if not pix.isNull():
+                self.brand_badge.setPixmap(pix.scaledToHeight(22, Qt.TransformationMode.SmoothTransformation))
+        self.toolbar.addWidget(self.brand_badge)
+        tag = QLabel(BRAND_TAGLINE)
+        tag.setObjectName("brandTagline")
+        tag.setStyleSheet("color: #67E8F9; font-weight: bold; padding: 0 6px;")
+        self.toolbar.addWidget(tag)
+        self.toolbar.addSeparator()
         self.toolbar.addWidget(self.run_btn)
         self.toolbar.addWidget(self.stop_btn)
         self.toolbar.addSeparator()
@@ -531,7 +632,7 @@ class OscilloscopeWindow(QMainWindow):
         lay = QVBoxLayout(inner)
         self.src_cb = QComboBox()
         self.src_cb.addItems(["CH1", "CH2", "CH3", "CH4"])
-        self.src_cb.currentTextChanged.connect(self.push_settings)
+        self.src_cb.currentTextChanged.connect(self._on_trigger_source_changed)
         self.edge_cb = QComboBox()
         self.edge_cb.addItems(["Rising (r)", "Falling (f)", "Either (e)"])
         self.edge_cb.currentTextChanged.connect(self.push_settings)
@@ -1327,6 +1428,7 @@ class OscilloscopeWindow(QMainWindow):
         pan = self.pan_slider.value() / 1000.0
         self._newest_traces = traces
         self._newest_rate = float(rate)
+        origin = "simulated" if self.hw_cb.currentText().startswith("Simulator") or "Sim" in self.hw_cb.currentText() else "hardware"
         stats = self.view.update_traces(
             traces, rate, enabled, mults,
             math_mode=self._math_mode,
@@ -1337,7 +1439,12 @@ class OscilloscopeWindow(QMainWindow):
             volts_per_div=self._display_volts_per_div(enabled, mults),
             lock_vertical=self._screen_vdiv is not None,
             compare=self._compare_config(),
+            math_spec=self._current_math_spec(),
+            probe_labels=[box.currentText() for box in self.ch_probe],
+            origin=origin,
         )
+        self._sync_zoom_overview()
+        self._update_math_readout()
         self._paint_secondary_views()
         self._readout = self._format_readout(stats)
         frames = self.view.decode_and_show_bus(
@@ -1662,6 +1769,7 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_slider.blockSignals(False)
         self.push_settings()
         self._reset_live_ring()
+        self.view.reset_zoom()
         self._redisplay()
 
     def _set_timebase(self, label):
@@ -1679,6 +1787,10 @@ class OscilloscopeWindow(QMainWindow):
         self._pan_follow = value >= 990
         self.pan_readout.setText("Live" if self._pan_follow else f"{value / 10:.1f}%")
         self._redisplay()
+
+    def _on_trigger_source_changed(self, name):
+        self.view.set_trigger_channel(name)
+        self.push_settings()
 
     def _on_level_spin(self, val):
         self.view.set_trigger_level(val)
@@ -1745,6 +1857,17 @@ class OscilloscopeWindow(QMainWindow):
 
     def _set_math(self, mode, redisplay=True):
         self._math_mode = mode if mode in MATH_MODES else "Off"
+        spec = spec_from_legacy_mode(self._math_mode)
+        if spec is not None:
+            spec.enabled = True
+            self._math_spec = spec
+            self._sync_math_bar_from_spec()
+        elif self._math_mode == "Off":
+            self._math_spec = MathChannelSpec(enabled=False)
+            if hasattr(self, "math_enable"):
+                self.math_enable.blockSignals(True)
+                self.math_enable.setChecked(False)
+                self.math_enable.blockSignals(False)
         for act in self._math_group.actions():
             act.blockSignals(True)
             act.setChecked(act.data() == self._math_mode)
@@ -1753,6 +1876,125 @@ class OscilloscopeWindow(QMainWindow):
             self._set_compare_preset("Off", redisplay=False)
         if redisplay:
             self._redisplay()
+
+    def _current_math_spec(self):
+        if self._compare_preset != "Off":
+            return MathChannelSpec(enabled=False)
+        if self._math_mode in ("CH1 Duty Cycle %", "CH1 vs REF (Auto-Verify)"):
+            return MathChannelSpec(enabled=False)
+        spec = getattr(self, "_math_spec", None)
+        if spec is not None and spec.enabled:
+            return spec
+        legacy = spec_from_legacy_mode(self._math_mode)
+        if legacy is not None:
+            legacy.enabled = True
+            return legacy
+        return MathChannelSpec(enabled=False)
+
+    def _sync_math_bar_from_spec(self):
+        spec = getattr(self, "_math_spec", None) or MathChannelSpec(enabled=False)
+        if not hasattr(self, "math_enable"):
+            return
+        widgets = (
+            self.math_enable, self.math_op_cb, self.math_src_a, self.math_src_b,
+            self.math_scale, self.math_offset,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.math_enable.setChecked(bool(spec.enabled))
+        idx = self.math_op_cb.findData(spec.op)
+        if idx >= 0:
+            self.math_op_cb.setCurrentIndex(idx)
+        if self.math_src_a.findText(spec.source_a) >= 0:
+            self.math_src_a.setCurrentText(spec.source_a)
+        if spec.source_b and self.math_src_b.findText(spec.source_b) >= 0:
+            self.math_src_b.setCurrentText(spec.source_b)
+        self.math_scale.setValue(float(spec.scale))
+        self.math_offset.setValue(float(spec.offset))
+        if spec.unit:
+            self.math_unit.setText(spec.unit)
+        for widget in widgets:
+            widget.blockSignals(False)
+
+    def _on_math_bar_changed(self, *_args):
+        if not hasattr(self, "math_enable"):
+            return
+        spec = MathChannelSpec(
+            op=str(self.math_op_cb.currentData() or "diff"),
+            source_a=self.math_src_a.currentText(),
+            source_b=self.math_src_b.currentText(),
+            scale=float(self.math_scale.value()),
+            offset=float(self.math_offset.value()),
+            unit=self.math_unit.text().strip(),
+            enabled=bool(self.math_enable.isChecked()),
+        )
+        self._math_spec = spec
+        if spec.enabled:
+            # Keep the legacy menu in a matching preset when the sources are CH1/CH2.
+            legacy = {
+                ("diff", "CH1", "CH2"): "CH1 - CH2 (Diff)",
+                ("sum", "CH1", "CH2"): "CH1 + CH2 (Sum)",
+                ("power", "CH1", "CH2"): "CH1 * CH2 (Power W)",
+                ("invert", "CH2", "CH2"): "Invert CH2 (-CH2)",
+            }.get((spec.op, spec.source_a, spec.source_b if spec.op != "invert" else "CH2"))
+            self._math_mode = legacy or "Off"
+            if self._compare_preset != "Off":
+                self._set_compare_preset("Off", redisplay=False)
+        else:
+            self._math_mode = "Off"
+        for act in self._math_group.actions():
+            act.blockSignals(True)
+            act.setChecked(act.data() == self._math_mode)
+            act.blockSignals(False)
+        self._redisplay()
+
+    def _update_math_readout(self):
+        if not hasattr(self, "math_readout"):
+            return
+        result = getattr(self.view, "_math_result", None)
+        spec = self._current_math_spec()
+        if not spec.enabled:
+            self.math_readout.setText("Math off")
+            return
+        if result is None or not result.ok:
+            err = getattr(result, "error", "") if result is not None else "Math unavailable"
+            self.math_readout.setText(err or "Math unavailable")
+            return
+        warn = f" ({'; '.join(result.warnings)})" if result.warnings else ""
+        self.math_readout.setText(f"{result.label}  [{result.confidence}]  {result.unit}{warn}")
+
+    def _sync_zoom_overview(self):
+        if not hasattr(self, "zoom_overview"):
+            return
+        frac0, frac1 = self.view.time_viewport.fractions()
+        self.zoom_overview.set_fractions(frac0, frac1)
+
+    def _on_overview_window(self, frac0, frac1):
+        self.view.set_zoom_fractions(frac0, frac1)
+        self._redisplay()
+
+    def _on_viewport_changed(self):
+        self._sync_zoom_overview()
+        self._redisplay()
+
+    def _reset_zoom(self):
+        self.view.reset_zoom()
+        self.box_zoom_btn.setChecked(False)
+        self._sync_zoom_overview()
+        self._redisplay()
+
+    def _reset_layout_offsets(self):
+        self.view.reset_channel_offsets()
+        self._status = "Channel offsets reset"
+        self._refresh_status()
+
+    def _on_layout_changed(self):
+        self._status = "Channel layout updated"
+        self._refresh_status()
+
+    def _on_channel_activated(self, name):
+        self._status = f"Active axis: {name}"
+        self._refresh_status()
 
     def _compare_config(self):
         absolute = bool(getattr(self, "tol_abs_cb", None) and self.tol_abs_cb.isChecked())
@@ -1890,6 +2132,7 @@ class OscilloscopeWindow(QMainWindow):
         self._sync_trigger_line()
         self._set_compare_preset("Off", redisplay=False)
         self._set_math(test.math, redisplay=False)
+        self.view.set_trigger_channel(self.src_cb.currentText())
         self._set_decoder(test.decoder, test.decoder_baud)
         self._set_metric_checks(test.measurements)
         self.guide.setHtml(guide_html(test))
@@ -2035,6 +2278,8 @@ class OscilloscopeWindow(QMainWindow):
         self.stop_acq()
         self._reset_ring_buffer()
         self.view.clear_reference()
+        self.view.reset_zoom()
+        self.view.reset_channel_offsets()
         self.meter.reset_history()
         self._active_test = None
         self._sim_signal = "cal"
@@ -2249,14 +2494,39 @@ class OscilloscopeWindow(QMainWindow):
         dlg.exec()
 
     def _show_about(self):
-        QMessageBox.about(
-            self,
-            "About",
-            "Car & Computer Electric — Diagnostic Oscilloscope\n\n"
+        dlg = QDialog(self)
+        dlg.setWindowTitle("About")
+        dlg.resize(460, 380)
+        lay = QVBoxLayout(dlg)
+        logo = QLabel()
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        path = logo_png_path()
+        if os.path.isfile(path):
+            pix = QPixmap(path)
+            if not pix.isNull():
+                logo.setPixmap(pix.scaledToWidth(280, Qt.TransformationMode.SmoothTransformation))
+        lay.addWidget(logo)
+        title = QLabel(BRAND_NAME)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        lay.addWidget(title)
+        tag = QLabel(BRAND_TAGLINE)
+        tag.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tag.setStyleSheet("color: #22D3EE; font-size: 14px; font-weight: bold;")
+        lay.addWidget(tag)
+        body = QLabel(
+            "Diagnostic Oscilloscope\n\n"
             "PyQt6 and PyQtGraph front end for a Micsig VTO2004, a custom STM32 USB CDC scope,\n"
             "and a built-in automotive / HVAC simulator.\n\n"
-            "Guided tests load from tests_catalog/ and ~/.config/micsig-scope/my_tests/.",
+            "Guided tests load from tests_catalog/ and ~/.config/micsig-scope/my_tests/."
         )
+        body.setWordWrap(True)
+        body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(body)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        dlg.exec()
 
     def _save_ref_dialog(self):
         path, _ = QFileDialog.getSaveFileName(

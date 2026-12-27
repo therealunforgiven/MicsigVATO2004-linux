@@ -9,6 +9,20 @@ import pyqtgraph as pg
 from PyQt6.QtCore import Qt, pyqtSignal
 
 from can_decoder import decode_can_trace
+from capture_buffer import (
+    default_confidence,
+    freeze_trace_map,
+    index_window_for_times,
+    slice_by_time,
+)
+from channel_layout import (
+    ChannelLayout,
+    apply_display_offset,
+    format_axis_ticks,
+    true_from_display,
+    unit_for_probe,
+)
+from math_channels import MathChannelSpec, evaluate_math, sources_from_windows, spec_from_legacy_mode
 from reference_math import (
     apply_probe,
     choose_display_vdiv,
@@ -22,6 +36,7 @@ from reference_math import (
     voltage_axis_unit,
 )
 from serial_decoders import decode_lin_trace, decode_uart_trace
+from viewport import TimeViewport
 
 CH_COLORS = {
     "CH1": "#FFD600",
@@ -226,18 +241,82 @@ class LevelAxis(pg.AxisItem):
         return super().tickStrings(values, scale, spacing)
 
 
+class ChannelSideAxis(pg.AxisItem):
+    """Right-hand axis that labels true V/A for the active channel."""
+
+    def __init__(self, orientation="right", **kwargs):
+        super().__init__(orientation=orientation, **kwargs)
+        self.offset = 0.0
+        self.unit = "V"
+        self.channel = "CH1"
+        self.channel_color = "#FFD600"
+
+    def tickStrings(self, values, scale, spacing):
+        return format_axis_ticks(values, self.offset, self.unit, spacing)
+
+    def refresh_style(self):
+        pen = pg.mkPen(self.channel_color, width=1.2)
+        self.setPen(pen)
+        self.setTextPen(pen)
+        unit = self.unit or "V"
+        self.setLabel(f"{self.channel}", units=unit, color=self.channel_color)
+
+
+class ChannelZeroHandle(pg.TargetItem):
+    """Color-coded zero handle parked on the left gutter.
+
+    The handle stays off the plot body so it cannot steal trigger-line drags.
+    """
+
+    def __init__(self, name, color):
+        super().__init__(
+            pos=(0.0, 0.0),
+            size=12,
+            symbol="t1",
+            pen=pg.mkPen(color, width=1.4),
+            brush=pg.mkBrush(color),
+            movable=True,
+            label=name,
+            labelOpts={"color": color, "offset": (8, 0)},
+        )
+        self.channel_name = name
+        self.setZValue(12)
+
+
 class WaveformView(pg.PlotWidget):
     trigger_dragged = pyqtSignal(float)
     rulers_moved = pyqtSignal(float, float, float)
+    viewport_changed = pyqtSignal()
+    layout_changed = pyqtSignal()
+    channel_activated = pyqtSignal(str)
 
     def __init__(self, parent=None):
-        super().__init__(parent=parent, axisItems={"left": LevelAxis("left")})
+        self.side_axis = ChannelSideAxis("right")
+        super().__init__(parent=parent, axisItems={"left": LevelAxis("left"), "right": self.side_axis})
         self.setBackground("#121417")
         self.showGrid(x=True, y=True, alpha=0.25)
         self.setLabel("bottom", "Time", units="s")
         self.setLabel("left", "Scaled Level", units="V/A")
+        self.showAxis("right", True)
         self._y_spacing = None
         self.setMenuEnabled(False)
+        self.time_viewport = TimeViewport.full(0.0, 0.01)
+        self.layout = ChannelLayout()
+        self._box_zoom = False
+        self._box_origin = None
+        self._offset_drag = None
+        self._pan_drag = None
+        self._math_spec = None
+        self._math_result = None
+        self._probe_labels = []
+        self._channel_units = {}
+        self._channel_confidence = {}
+        self._raw_traces = {}
+        self._raw_windows = {}
+        self._zero_markers = {}
+        view = self.getViewBox()
+        view.setMouseEnabled(x=False, y=False)
+        view.enableAutoRange(x=False, y=False)
 
         self.curves = {}
         self._hires_display = False
@@ -299,6 +378,7 @@ class WaveformView(pg.PlotWidget):
         # The true level. The line itself is only a handle and is pinned to
         # the visible range, so it can always be grabbed again.
         self._trig_level = 1.0
+        self._trig_channel = "CH1"
         self.trig_line.sigDragged.connect(self._on_trig_dragging)
         self.trig_line.sigPositionChangeFinished.connect(self._on_trig_moved)
         self.addItem(self.trig_line)
@@ -315,6 +395,17 @@ class WaveformView(pg.PlotWidget):
             ruler.sigPositionChanged.connect(self._emit_rulers)
             ruler.setVisible(False)
             self.addItem(ruler)
+
+        for name, color in CH_COLORS.items():
+            if name in ("REF", "REFA", "REFB", "ERR"):
+                continue
+            marker = ChannelZeroHandle(name, color)
+            marker.sigPositionChanged.connect(lambda *_args, n=name: self._on_marker_dragged(n))
+            marker.sigPositionChangeFinished.connect(lambda *_args, n=name: self._on_marker_released(n))
+            marker.setVisible(False)
+            self.addItem(marker)
+            self._zero_markers[name] = marker
+        self.side_axis.refresh_style()
 
     def set_rulers_visible(self, visible):
         for ruler in (self.t1_line, self.t2_line, self.v1_line, self.v2_line):
@@ -424,6 +515,8 @@ class WaveformView(pg.PlotWidget):
             return
         t, y, _meta = item
         t0 = t - float(t[0])
+        if self.time_viewport.is_zoomed():
+            t0, y = slice_by_time(t0, y, self.time_viewport.t0, self.time_viewport.t1)
         t_draw, y_draw = _downsample(t0, y)
         self.curves[curve_name].setData(t_draw, y_draw)
 
@@ -545,6 +638,9 @@ class WaveformView(pg.PlotWidget):
             x, _y = curve.getData()
             if x is not None and len(x):
                 xmax = max(xmax, float(np.nanmax(x)))
+        if time_span:
+            self.time_viewport.set_full(0.0, float(time_span), keep_fractions=True)
+            self._screen_span = float(time_span)
         if pieces:
             span = float(time_span) if time_span else max(xmax, 1e-6)
             joined = np.concatenate(pieces)
@@ -613,7 +709,8 @@ class WaveformView(pg.PlotWidget):
         edge instead of vanishing where the mouse cannot reach it.
         """
         lo, hi = self._visible_y_range()
-        pos = min(max(self._trig_level, lo), hi)
+        display_level = float(self._trig_level) + self.layout.offset(self._trig_channel or "CH1")
+        pos = min(max(display_level, lo), hi)
         self.trig_line.blockSignals(True)
         self.trig_line.setValue(pos)
         self.trig_line.blockSignals(False)
@@ -631,7 +728,7 @@ class WaveformView(pg.PlotWidget):
             self.trig_line.blockSignals(True)
             self.trig_line.setValue(clamped)
             self.trig_line.blockSignals(False)
-        self._trig_level = clamped
+        self._trig_level = true_from_display(clamped, self.layout.offset(self._trig_channel or "CH1"))
         self._refresh_trigger_label()
 
     def _on_trig_moved(self):
@@ -639,6 +736,10 @@ class WaveformView(pg.PlotWidget):
 
     def set_trigger_level(self, val):
         self._trig_level = float(val)
+        self._pin_trigger_line()
+
+    def set_trigger_channel(self, name):
+        self._trig_channel = str(name or "CH1")
         self._pin_trigger_line()
 
     def _configure_y_axis(self, y0, y1):
@@ -661,7 +762,12 @@ class WaveformView(pg.PlotWidget):
         if label is None:
             return
         level = float(getattr(self, "_trig_level", self.trig_line.value()))
-        text = format_voltage(level, getattr(self, "_y_spacing", None))
+        unit = self.layout.unit(self.layout.active or "CH1")
+        if unit == "V":
+            text = format_voltage(level, getattr(self, "_y_spacing", None))
+        else:
+            from channel_layout import format_axis_value
+            text = format_axis_value(level, unit, getattr(self, "_y_spacing", None))
         lo, hi = self._visible_y_range()
         if level > hi:
             text += " (above screen)"
@@ -742,16 +848,7 @@ class WaveformView(pg.PlotWidget):
         windows = getattr(self, "_channel_windows", None) or {}
         if not windows:
             return False
-        span = float(getattr(self, "_screen_span", 0.01) or 0.01)
-        dt = float(getattr(self, "_display_dt", 2e-8) or 2e-8)
-        export = dict(getattr(self, "_export", {}) or {})
-        for name, y_win in windows.items():
-            if name not in self.curves:
-                continue
-            t, y_draw = self._display_series(y_win, dt, span)
-            self.curves[name].setData(t, y_draw)
-            export[name] = (t, y_draw)
-        self._export = export
+        self._redraw_offsets_only()
         return True
 
     def apply_display_scale(self, time_span, volts_per_div, y_values=None, lock_vertical=False):
@@ -784,7 +881,11 @@ class WaveformView(pg.PlotWidget):
         dragging = bool(getattr(self.trig_line, "moving", False))
         if not dragging:
             self._configure_y_axis(y0, y1)
-        self.setXRange(0.0, span, padding=0)
+        self.time_viewport.set_full(0.0, span, keep_fractions=True)
+        if self.time_viewport.is_zoomed():
+            self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        else:
+            self.setXRange(0.0, span, padding=0)
         if dragging:
             # A live frame must not slide the screen under the mouse while the
             # trigger line is held; the new range applies after release.
@@ -800,8 +901,299 @@ class WaveformView(pg.PlotWidget):
             axis._updateLabel()
         self._y_spacing = abs(y1 - y0) / 8.0
         self._pin_trigger_line()
+        self._place_handles()
+        self._refresh_side_axis()
 
-    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None):
+    def _zoom_slice_window(self, y_win, dt, span):
+        y_win = np.asarray(y_win, dtype=np.float64).reshape(-1)
+        t_full = self._display_time(len(y_win), dt, 1, span)
+        if not self.time_viewport.is_zoomed() or len(y_win) == 0:
+            return y_win, t_full
+        start, stop = index_window_for_times(len(y_win), dt, span, self.time_viewport.t0, self.time_viewport.t1)
+        return y_win[start:stop], t_full[start:stop]
+
+    def _display_series_times(self, y_win, t_win):
+        """Peak-detect a (possibly zoomed) raw window and keep its true times."""
+        y_draw = np.asarray(y_win, dtype=np.float64).reshape(-1)
+        t_win = np.asarray(t_win, dtype=np.float64).reshape(-1)
+        n = min(len(y_draw), len(t_win))
+        y_draw, t_win = y_draw[:n], t_win[:n]
+        bins = self._display_bins()
+        if self._hires_display:
+            idx, y_out = hires_bin_average(y_draw, bins)
+        else:
+            idx = _peak_indices(y_draw, bins)
+            y_out = y_draw[idx]
+        limit = DISPLAY_POINT_LIMIT + 4
+        if len(idx) > limit:
+            idx = idx[:limit]
+            y_out = y_out[:limit]
+        if len(idx) == 0:
+            return t_win[:0], y_out
+        return t_win[idx], y_out
+
+    def _handle_x(self):
+        xr = self.viewRange()[0]
+        return float(min(xr[0], xr[1]))
+
+    def _place_handles(self):
+        for name in self._zero_markers:
+            if self._zero_markers[name].isVisible():
+                self._sync_marker(name)
+
+    def _set_marker_visible(self, name, visible):
+        marker = self._zero_markers.get(name)
+        if marker is not None:
+            marker.setVisible(bool(visible))
+
+    def _sync_marker(self, name):
+        marker = self._zero_markers.get(name)
+        if marker is None:
+            return
+        marker.blockSignals(True)
+        marker.setPos(self._handle_x(), self.layout.offset(name))
+        marker.blockSignals(False)
+
+    def _on_marker_dragged(self, name):
+        marker = self._zero_markers.get(name)
+        if marker is None:
+            return
+        y = float(marker.pos().y())
+        self.layout.set_offset(name, y)
+        if abs(float(marker.pos().x()) - self._handle_x()) > 1e-12:
+            marker.blockSignals(True)
+            marker.setPos(self._handle_x(), y)
+            marker.blockSignals(False)
+        self.layout.set_active(name)
+        self._refresh_side_axis()
+        self.channel_activated.emit(name)
+        self.layout_changed.emit()
+
+    def _on_marker_released(self, name):
+        self._on_marker_dragged(name)
+        self._redraw_offsets_only()
+
+    def set_channel_offset(self, name, value, redraw=True):
+        self.layout.set_offset(name, value)
+        self._sync_marker(name)
+        self._refresh_side_axis()
+        if redraw:
+            self._redraw_offsets_only()
+        self.layout_changed.emit()
+
+    def reset_channel_offsets(self, name=None):
+        self.layout.reset(name)
+        for key in self._zero_markers:
+            self._sync_marker(key)
+        self._refresh_side_axis()
+        self._redraw_offsets_only()
+        self.layout_changed.emit()
+
+    def set_active_channel(self, name):
+        self.layout.set_active(name)
+        self._refresh_side_axis()
+        self.channel_activated.emit(str(name))
+
+    def _refresh_side_axis(self):
+        name = self.layout.active or "CH1"
+        color = CH_COLORS.get(name, "#E6EDF3")
+        self.side_axis.channel = name
+        self.side_axis.channel_color = color
+        self.side_axis.offset = self.layout.offset(name)
+        self.side_axis.unit = self.layout.unit(name)
+        self.side_axis.refresh_style()
+        try:
+            self.side_axis.picture = None
+            self.side_axis.update()
+        except Exception:
+            pass
+
+    def _redraw_offsets_only(self):
+        """Repaint shifted traces from cached raw windows. Samples stay put."""
+        windows = getattr(self, "_raw_windows", None) or {}
+        span = float(getattr(self, "_screen_span", 0.01) or 0.01)
+        dt = float(getattr(self, "_display_dt", 2e-8) or 2e-8)
+        export = dict(getattr(self, "_export", {}) or {})
+        for name, y_win in windows.items():
+            if name not in self.curves:
+                continue
+            t_full = self._display_time(len(getattr(self, "_channel_windows", {}).get(name, y_win)), dt, 1, span)
+            # Prefer the zoom-sliced times stored alongside the source bank.
+            bank = self._source_bank.get(name)
+            if bank is not None:
+                t_bank, y_bank = bank
+                if self.time_viewport.is_zoomed():
+                    t_use, y_use = slice_by_time(t_bank, y_bank, self.time_viewport.t0, self.time_viewport.t1)
+                else:
+                    t_use, y_use = t_bank, y_bank
+            else:
+                t_use, y_use = t_full[:len(y_win)], y_win
+            t, y_draw = self._display_series_times(y_use, t_use)
+            y_draw = apply_display_offset(y_draw, self.layout.offset(name))
+            self.curves[name].setData(t, y_draw)
+            export[name] = (t, y_draw)
+        math_export = export.get("MATH")
+        if math_export is not None and self._math_result is not None and self._math_result.ok:
+            t_m = np.asarray(self._math_result.t, dtype=np.float64)
+            y_m = np.asarray(self._math_result.v, dtype=np.float64)
+            if self.time_viewport.is_zoomed():
+                t_m, y_m = slice_by_time(t_m, y_m, self.time_viewport.t0, self.time_viewport.t1)
+            t, y_draw = self._display_series_times(y_m, t_m)
+            y_draw = apply_display_offset(y_draw, self.layout.offset("MATH"))
+            self.curves["MATH"].setData(t, y_draw)
+            export["MATH"] = (t, y_draw)
+        self._export = export
+        self._pin_trigger_line()
+
+    def set_box_zoom(self, enabled):
+        self._box_zoom = bool(enabled)
+
+    def reset_zoom(self):
+        self.time_viewport.reset()
+        span = float(getattr(self, "_screen_span", self.time_viewport.full_span) or self.time_viewport.full_span)
+        self.setXRange(0.0, span, padding=0)
+        self.viewport_changed.emit()
+
+    def zoom_at_view(self, center, factor):
+        self.time_viewport.zoom_at(center, factor)
+        self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        self.viewport_changed.emit()
+
+    def pan_view(self, delta):
+        self.time_viewport.pan(delta)
+        self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        self.viewport_changed.emit()
+
+    def set_zoom_fractions(self, frac0, frac1):
+        span = self.time_viewport.full_span
+        self.time_viewport.set_window(
+            self.time_viewport.full_t0 + float(frac0) * span,
+            self.time_viewport.full_t0 + float(frac1) * span,
+        )
+        self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        self.viewport_changed.emit()
+
+    def _view_xy(self, event):
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        scene = self.mapToScene(pos.toPoint() if hasattr(pos, "toPoint") else pos)
+        point = self.getViewBox().mapSceneToView(scene)
+        return float(point.x()), float(point.y())
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() if hasattr(event, "angleDelta") else 0
+        if delta == 0:
+            return super().wheelEvent(event)
+        x, _y = self._view_xy(event)
+        factor = 0.8 if delta > 0 else 1.25
+        self.zoom_at_view(x, factor)
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            x, y = self._view_xy(event)
+            mods = event.modifiers()
+            if self._box_zoom or (mods & Qt.KeyboardModifier.ShiftModifier):
+                self._box_origin = (x, y)
+                event.accept()
+                return
+            if mods & Qt.KeyboardModifier.AltModifier:
+                nearest = self._nearest_channel(y)
+                if nearest:
+                    self._offset_drag = (nearest, y, self.layout.offset(nearest))
+                    self.layout.set_active(nearest)
+                    self._refresh_side_axis()
+                    event.accept()
+                    return
+            if self.time_viewport.is_zoomed():
+                self._pan_drag = (x, self.time_viewport.t0, self.time_viewport.t1)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        x, y = self._view_xy(event)
+        if self._offset_drag is not None:
+            name, y0, off0 = self._offset_drag
+            self.set_channel_offset(name, off0 + (y - y0), redraw=True)
+            event.accept()
+            return
+        if self._pan_drag is not None:
+            x0, t0, t1 = self._pan_drag
+            self.time_viewport.t0, self.time_viewport.t1 = t0, t1
+            self.time_viewport.pan(x0 - x)
+            self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._box_origin is not None:
+            x, _y = self._view_xy(event)
+            x0, _y0 = self._box_origin
+            self._box_origin = None
+            if abs(x - x0) > 1e-15:
+                self.time_viewport.box(x0, x)
+                self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+                self.viewport_changed.emit()
+            event.accept()
+            return
+        if self._offset_drag is not None:
+            self._offset_drag = None
+            self.layout_changed.emit()
+            event.accept()
+            return
+        if self._pan_drag is not None:
+            self._pan_drag = None
+            self.viewport_changed.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        _x, y = self._view_xy(event)
+        nearest = self._nearest_marker(y)
+        if nearest:
+            self.reset_channel_offsets(nearest)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def _nearest_channel(self, display_y):
+        best = None
+        best_dist = None
+        for name, window in (self._raw_windows or {}).items():
+            y = np.asarray(window, dtype=np.float64)
+            if len(y) == 0:
+                continue
+            mid = float(np.median(y)) + self.layout.offset(name)
+            dist = abs(mid - float(display_y))
+            if best_dist is None or dist < best_dist:
+                best, best_dist = name, dist
+        if self._math_result is not None and self._math_result.ok:
+            mid = float(np.median(self._math_result.v)) + self.layout.offset("MATH")
+            dist = abs(mid - float(display_y))
+            if best_dist is None or dist < best_dist:
+                best = "MATH"
+        return best
+
+    def _nearest_marker(self, display_y):
+        best = None
+        best_dist = None
+        yr = self.viewRange()[1]
+        tol = 0.04 * abs(yr[1] - yr[0])
+        for name, marker in self._zero_markers.items():
+            if not marker.isVisible():
+                continue
+            dist = abs(float(marker.pos().y()) - float(display_y))
+            if dist <= tol and (best_dist is None or dist < best_dist):
+                best, best_dist = name, dist
+        return best
+
+    def true_cursor_voltage(self, display_y, channel=None):
+        name = channel or self.layout.active
+        return true_from_display(display_y, self.layout.offset(name))
+
+    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None, math_spec=None, probe_labels=None, confidence=None, origin=None):
         stats = {}
         scaled = {}
         export = {}
@@ -809,9 +1201,19 @@ class WaveformView(pg.PlotWidget):
         span = max((float(timebase_us) * 1e-6) * 10.0, 1e-9)
         self._screen_span = span
         self._display_dt = dt
+        self.time_viewport.set_full(0.0, span, keep_fractions=True)
         if hires is not None:
             self._hires_display = bool(hires)
+        if math_spec is not None:
+            self._math_spec = math_spec
+        if probe_labels is not None:
+            self._probe_labels = list(probe_labels)
+        # Copy capture arrays so zoom, math, and offsets cannot mutate them.
+        traces = freeze_trace_map(traces)
+        self._raw_traces = traces
         self._channel_windows = {}
+        self._raw_windows = {}
+        self._full_windows = {}
         self._source_bank = {}
         view = self.getViewBox()
         view.enableAutoRange(x=False, y=False)
@@ -820,10 +1222,12 @@ class WaveformView(pg.PlotWidget):
             self._ref_visible["B"] = bool(compare.get("show_ref_b", self._ref_visible.get("B", True)))
             self.curves["REF"].setVisible(self._ref_visible["A"])
 
+        conf_default = confidence or default_confidence(origin or "hardware")
         for idx, name in enumerate(_CHANNEL_NAMES):
             if name not in traces or len(traces[name]) == 0:
                 if name in self.curves:
                     self.curves[name].setData([], [])
+                self._set_marker_visible(name, False)
                 continue
             probe = probe_mults[idx] if idx < len(probe_mults) else 1.0
             y = apply_probe(traces[name], probe)
@@ -831,25 +1235,38 @@ class WaveformView(pg.PlotWidget):
                 kernel = np.ones(9) / 9.0
                 y = np.convolve(y, kernel, mode="same")
             scaled[name] = y
+            label = None
+            if self._probe_labels and idx < len(self._probe_labels):
+                label = self._probe_labels[idx]
+            self._channel_units[name] = unit_for_probe(label) if label else "V"
+            self.layout.set_unit(name, self._channel_units[name])
+            self._channel_confidence[name] = conf_default
             enabled = enabled_flags[idx] if idx < len(enabled_flags) else False
             if not enabled:
                 self.curves[name].setData([], [])
+                self._set_marker_visible(name, False)
                 continue
 
             y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
-            self._channel_windows[name] = y_win
             t_full = self._display_time(len(y_win), dt, 1, span)
-            self._source_bank[name] = (t_full, np.asarray(y_win, dtype=np.float64))
-            t, y_draw = self._display_series(y_win, dt, span)
+            self._source_bank[name] = (t_full, np.array(y_win, dtype=np.float64, copy=True))
+            y_meas, t_meas = self._zoom_slice_window(y_win, dt, span)
+            self._full_windows[name] = np.array(y_win, dtype=np.float64, copy=True)
+            self._raw_windows[name] = y_meas
+            self._channel_windows[name] = y_meas
+            t, y_draw = self._display_series_times(y_meas, t_meas)
+            y_draw = apply_display_offset(y_draw, self.layout.offset(name))
             self.curves[name].setData(t, y_draw)
             export[name] = (t, y_draw)
+            self._set_marker_visible(name, True)
+            self._sync_marker(name)
             if name == "CH1":
                 # Auto-verify and Save Ref keep the previous every-Nth series so
                 # those scores and files do not change with the sharper draw path.
                 y_vis, step = _subsample_for_verify(y_win)
                 t_vis = self._display_time(len(y_vis), dt, step, span)
                 self._last_ch1 = (t_vis, y_vis)
-            stats[name] = self._calc_metrics(y_win, sample_rate)
+            stats[name] = self._calc_metrics(y_meas, sample_rate)
 
         self._paint_ref_slot("A")
         self._paint_ref_slot("B")
@@ -861,16 +1278,28 @@ class WaveformView(pg.PlotWidget):
             verdict = compare_verdict(self._compare_result)
             if verdict:
                 stats["COMPARE"] = verdict
+            self._set_marker_visible("MATH", False)
         else:
-            math_trace = self._math_trace(scaled, math_mode, sample_rate, timebase_us, pan_pct)
+            math_trace = self._math_trace(
+                scaled, math_mode, sample_rate, timebase_us, pan_pct, math_spec=self._math_spec,
+            )
             if math_trace is None:
                 if math_mode != "CH1 vs REF (Auto-Verify)":
                     self.curves["MATH"].setData([], [])
+                self._set_marker_visible("MATH", False)
             else:
                 t_m, y_m, y_full = math_trace
+                y_m = apply_display_offset(y_m, self.layout.offset("MATH"))
                 self.curves["MATH"].setData(t_m, y_m)
                 export["MATH"] = (t_m, y_m)
                 stats["MATH"] = self._calc_metrics(y_full, sample_rate)
+                if self._math_result is not None and self._math_result.ok:
+                    stats["MATH"]["confidence"] = self._math_result.confidence
+                    stats["MATH"]["unit"] = self._math_result.unit
+                    stats["MATH"]["label"] = self._math_result.label
+                    self.layout.set_unit("MATH", self._math_result.unit or "V")
+                self._set_marker_visible("MATH", True)
+                self._sync_marker("MATH")
 
             if math_mode == "CH1 vs REF (Auto-Verify)" and self._last_ch1[0] is not None and "CH1" in scaled:
                 t_vis, y_vis = self._last_ch1
@@ -895,8 +1324,10 @@ class WaveformView(pg.PlotWidget):
                 self.curves["MATH"].setData([], [])
 
         self._export = export
+        self._refresh_side_axis()
         y_lock = []
-        for window in self._channel_windows.values():
+        lock_src = getattr(self, "_full_windows", None) or self._channel_windows
+        for window in lock_src.values():
             y = np.asarray(window, dtype=np.float64).reshape(-1)
             if len(y) == 0:
                 continue
@@ -928,13 +1359,36 @@ class WaveformView(pg.PlotWidget):
         self._update_hud(stats)
         return stats
 
-    def _math_trace(self, scaled, math_mode, sample_rate, timebase_us, pan_pct):
-        if math_mode in ("Off", "CH1 vs REF (Auto-Verify)"):
+    def _math_trace(self, scaled, math_mode, sample_rate, timebase_us, pan_pct, math_spec=None):
+        if math_mode in ("Off", "CH1 vs REF (Auto-Verify)") and not (math_spec and math_spec.enabled):
+            self._math_result = None
             return None
-        if math_mode == "Invert CH2 (-CH2)":
-            if "CH2" not in scaled:
+        spec = math_spec if math_spec and math_spec.enabled else spec_from_legacy_mode(math_mode)
+        y = None
+        t_src = None
+        if spec is not None:
+            windows = {}
+            enabled = {}
+            units = {}
+            confidences = {}
+            span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
+            dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
+            for name, samples in scaled.items():
+                y_win, _start, dt = self._window(samples, sample_rate, timebase_us, pan_pct)
+                t_full = self._display_time(len(y_win), dt, 1, span)
+                windows[name] = (t_full, y_win)
+                enabled[name] = True
+                units[name] = self._channel_units.get(name, "V")
+                confidences[name] = self._channel_confidence.get(name, "B")
+            sources = sources_from_windows(
+                windows, units=units, confidences=confidences, enabled=enabled, sample_rate=sample_rate,
+            )
+            result = evaluate_math(spec, sources)
+            self._math_result = result
+            if not result.ok:
                 return None
-            y = -scaled["CH2"]
+            t_src = np.asarray(result.t, dtype=np.float64)
+            y = np.asarray(result.v, dtype=np.float64)
         elif math_mode == "CH1 Duty Cycle %":
             if "CH1" not in scaled:
                 return None
@@ -943,24 +1397,21 @@ class WaveformView(pg.PlotWidget):
             high = float(np.percentile(src, 95))
             mid = 0.5 * (high + low)
             y = np.where(src >= mid, 100.0, 0.0) if (high - low) > 0.05 else np.zeros_like(src)
+            self._math_result = None
         else:
-            if "CH1" not in scaled or "CH2" not in scaled:
-                return None
-            n = min(len(scaled["CH1"]), len(scaled["CH2"]))
-            a = scaled["CH1"][:n]
-            b = scaled["CH2"][:n]
-            if math_mode.startswith("CH1 - CH2"):
-                y = a - b
-            elif math_mode.startswith("CH1 + CH2"):
-                y = a + b
-            elif math_mode.startswith("CH1 * CH2"):
-                y = a * b
-            else:
-                return None
-        y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
+            return None
+        if t_src is None:
+            y_win, _start, dt = self._window(y, sample_rate, timebase_us, pan_pct)
+            span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
+            y_meas, t_meas = self._zoom_slice_window(y_win, dt, span)
+            t, y_vis = self._display_series_times(y_meas, t_meas)
+            return t, y_vis, y_meas
         span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
-        t, y_vis = self._display_series(y_win, dt, span)
-        return t, y_vis, y_win
+        dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
+        if self.time_viewport.is_zoomed():
+            t_src, y = slice_by_time(t_src, y, self.time_viewport.t0, self.time_viewport.t1)
+        t, y_vis = self._display_series_times(y, t_src)
+        return t, y_vis, y
 
     def _estimate_freq(self, y, sample_rate):
         if len(y) < 32 or sample_rate <= 0:
@@ -1108,8 +1559,13 @@ class WaveformView(pg.PlotWidget):
             color = CH_COLORS.get(key, "#E6EDF3")
             items = [f"{name}:{metrics[name]}" for name in active if name in metrics]
             if items:
+                extra = ""
+                if metrics.get("confidence"):
+                    extra = f" [{metrics['confidence']}]"
+                if metrics.get("label"):
+                    extra = f" {metrics['label']}{extra}"
                 rows.append(
-                    f"<span style='color:{color};font-weight:bold;'>{ch}</span> "
+                    f"<span style='color:{color};font-weight:bold;'>{ch}{extra}</span> "
                     f"<span style='color:#E6EDF3;'>{' | '.join(items)}</span>"
                 )
         if getattr(self, "_compare_result", None):
@@ -1142,10 +1598,11 @@ class WaveformView(pg.PlotWidget):
 
         dt = 1.0 / sample_rate
         y_win, _start, _dt = self._window(y, sample_rate, timebase_us, pan_pct)
+        span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
+        y_win, t_win = self._zoom_slice_window(y_win, dt, span)
         step = max(1, len(y_win) // 10000)
         y_sub = y_win[::step]
-        span = getattr(self, "_screen_span", (float(timebase_us) * 1e-6) * 10.0)
-        t_sub = self._display_time(len(y_sub), dt, step, span)
+        t_sub = t_win[::step] if len(t_win) else self._display_time(len(y_sub), dt, step, span)
         y_top = float(np.percentile(y_sub, 98)) + 0.35 if len(y_sub) else 4.0
 
         if str(proto).startswith("CAN"):
