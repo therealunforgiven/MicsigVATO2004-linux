@@ -1605,6 +1605,7 @@ class OscilloscopeWindow(QMainWindow):
             "trigger_mode": self.mode_cb.currentText(),
             "trigger_source": self.src_cb.currentText(),
             "trigger_level": float(self.lvl_spin.value()),
+            "trigger_slope": ["r", "f", "e"][min(2, max(0, self.edge_cb.currentIndex()))],
         }
 
     def _capture_is_pending(self):
@@ -2622,8 +2623,14 @@ class OscilloscopeWindow(QMainWindow):
         """Scope setup written into a capture so a later drop can restore it."""
         slope = ["r", "f", "e"][min(2, max(0, self.edge_cb.currentIndex()))]
         shown = getattr(self, "_shown_capture", None) or {}
-        pending = self._capture_is_pending()
-        vdivs = list(shown.get("vdiv") or []) if pending else []
+        # The samples keep the timebase, V/div and rate they were captured
+        # with, including after Stop or a later control change.
+        vdivs = list(shown.get("vdiv") or [])
+        trigger_matches = bool(shown) and (
+            shown.get("trigger_mode") == self.mode_cb.currentText()
+            and shown.get("trigger_source") == self.src_cb.currentText()
+            and abs(float(shown.get("trigger_level", self.lvl_spin.value())) - float(self.lvl_spin.value())) < 1e-6
+        )
         channels = []
         for index in range(4):
             probe = self.ch_probe[index].currentText()
@@ -2638,12 +2645,12 @@ class OscilloscopeWindow(QMainWindow):
                 "probe_factor": float(PROBE_SCALES.get(probe, 1.0)),
             })
         return {
-            "sample_rate": float((shown.get("rate") if pending else 0.0) or self._last_rate or 0.0),
-            "timebase": (shown.get("timebase") if pending else None) or self.tb_cb.currentText(),
-            "trigger_mode": (shown.get("trigger_mode") if pending else None) or self.mode_cb.currentText(),
-            "trigger_source": (shown.get("trigger_source") if pending else None) or self.src_cb.currentText(),
-            "trigger_level": float(shown.get("trigger_level") if pending and "trigger_level" in shown else self.lvl_spin.value()),
-            "trigger_slope": slope,
+            "sample_rate": float(shown.get("rate") or self._last_rate or 0.0),
+            "timebase": shown.get("timebase") or self.tb_cb.currentText(),
+            "trigger_mode": self.mode_cb.currentText() if trigger_matches or not shown else shown.get("trigger_mode"),
+            "trigger_source": self.src_cb.currentText() if trigger_matches or not shown else shown.get("trigger_source"),
+            "trigger_level": float(self.lvl_spin.value() if trigger_matches or not shown else shown.get("trigger_level")),
+            "trigger_slope": slope if trigger_matches or not shown else shown.get("trigger_slope", slope),
             "title": self._active_test.title if self._active_test else "capture",
             "notes": self.session_notes.get("notes", ""),
             "customer": self.session_notes.get("customer", ""),

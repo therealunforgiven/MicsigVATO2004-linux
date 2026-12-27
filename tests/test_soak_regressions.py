@@ -363,41 +363,76 @@ class SoakRegressionTests(unittest.TestCase):
 
     def test_slow_timebase_pulses_and_squares_keep_frequency(self):
         win = self._window()
-        cases = (
-            ("5% 1 kHz at 100 ms", 100_000.0, 1000.0, 0.05),
-            ("5% 2 kHz at 50 ms", 200_000.0, 2000.0, 0.05),
-            ("10% 2 kHz at 100 ms", 100_000.0, 2000.0, 0.10),
-            ("50% 20 kHz at 50 ms", 200_000.0, 20000.0, 0.50),
-            ("50% 10 kHz at 100 ms", 100_000.0, 10000.0, 0.50),
-        )
-        for name, rate, freq, duty in cases:
-            n = int(rate * 0.02)
-            t = np.arange(n) / rate
-            wave = np.where((t * freq) % 1.0 < duty, 4.0, 0.0)
-            metrics = win.view._calc_metrics(wave, rate, volts_per_div=1.0)
-            self.assertIsNotNone(metrics["freq"], name)
-            self.assertLess(abs(metrics["freq"] - freq), freq * 0.04, name)
+        rates = (100_000.0, 200_000.0, 500_000.0, 1_000_000.0)
+        freqs = (20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0)
+        duties = (0.02, 0.05, 0.10, 0.25, 0.50)
+        checked = 0
+        for rate in rates:
+            for freq in freqs:
+                for duty in duties:
+                    width = duty * rate / freq
+                    period = rate / freq
+                    if width < 2.0 or period < 8.0 or freq > rate / 8.0:
+                        continue
+                    n = int(max(rate * 0.02, period * 6.0))
+                    t = np.arange(n) / rate
+                    for amp in (0.10, 0.22, 0.50, 4.0):
+                        wave = np.where((t * freq) % 1.0 < duty, amp, 0.0)
+                        name = f"{duty:.0%} {freq:.0f} Hz {amp:.2f} V at {rate:.0f} Sa/s"
+                        metrics = win.view._calc_metrics(wave, rate, volts_per_div=1.0)
+                        self.assertIsNotNone(metrics["freq"], name)
+                        self.assertLess(abs(metrics["freq"] - freq), freq * 0.04, name)
+                        checked += 1
+        self.assertGreater(checked, 40)
 
-    def test_save_uses_the_current_trigger_when_no_capture_is_pending(self):
+    def test_injector_pulses_keep_frequency(self):
+        win = self._window()
+        for rate, freq, width_s in (
+            (100_000.0, 10.0, 0.002),
+            (100_000.0, 20.0, 0.0025),
+            (200_000.0, 50.0, 0.003),
+            (1_000_000.0, 20.0, 0.002),
+        ):
+            n = int(rate / freq * 6)
+            t = np.arange(n) / rate
+            wave = np.where((t * freq) % 1.0 < (width_s * freq), 12.0, 0.0)
+            metrics = win.view._calc_metrics(wave, rate, volts_per_div=5.0)
+            self.assertIsNotNone(metrics["freq"], f"injector {freq} Hz")
+            self.assertLess(abs(metrics["freq"] - freq), freq * 0.04)
+
+    def test_save_keeps_capture_scale_and_uses_trigger_only_when_controls_match(self):
         win = self._window()
         win.tb_cb.setCurrentText("2 ms/div")
+        win.ch_vdiv[0].setCurrentText("2V")
         rate = 5_000_000.0
         y = np.linspace(-1.0, 1.0, 200).astype(np.float32)
         win.on_frame({"CH1": y}, rate)
+        captured_mode = win.mode_cb.currentText()
+        captured_level = float(win.lvl_spin.value())
         win.mode_cb.setCurrentText("Normal")
         win.lvl_spin.setValue(1.25)
         saved = win._capture_settings()
-        self.assertEqual(saved["trigger_mode"], "Normal")
-        self.assertAlmostEqual(saved["trigger_level"], 1.25)
+        self.assertEqual(saved["trigger_mode"], captured_mode)
+        self.assertAlmostEqual(saved["trigger_level"], captured_level)
+        win._acquisition_running = lambda: False
+        win.tb_cb.setCurrentText("100 us/div")
+        win.ch_vdiv[0].setCurrentText("500mV")
+        saved = win._capture_settings()
         self.assertEqual(saved["timebase"], "2 ms/div")
+        self.assertEqual(saved["channels"][0]["vdiv"], "2V")
+        self.assertEqual(saved["sample_rate"], rate)
 
     def test_short_spikes_do_not_report_ch1_frequency(self):
         win = self._window()
         rate = 1_000_000.0
-        y = np.full(100_000, -0.07)
-        for i in range(100, len(y) - 100, 22):
-            y[i:i + 4] = 0.345
-        metrics = win.view._calc_metrics(y, rate, volts_per_div=1.0)
+        chatter = np.full(100_000, -0.07)
+        chatter[100::22] = 0.345
+        metrics = win.view._calc_metrics(chatter, rate, volts_per_div=1.0)
+        self.assertIsNone(metrics["freq"])
+        train = np.full(100_000, -0.07)
+        for i in range(100, len(train) - 100, 22):
+            train[i:i + 5] = 0.345
+        metrics = win.view._calc_metrics(train, rate, volts_per_div=1.0)
         self.assertIsNone(metrics["freq"])
         self.assertEqual(metrics["Freq."], "---")
 

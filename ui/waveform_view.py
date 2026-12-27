@@ -1602,20 +1602,51 @@ class WaveformView(pg.PlotWidget):
         high_frac = float(np.mean(y >= (vmax - 0.25 * pk_pk)))
         # A sine spends about a third of the record in each outer quarter.
         # Noise spreads through the middle, so the two rails together stay low.
-        if low_frac < 0.025 or high_frac < 0.025:
+        # A 2 ms injector pulse at 10 Hz is 2% duty. The old 2.5% floor
+        # dropped that pulse even though both rails are real.
+        if low_frac < 0.015 or high_frac < 0.015:
             return False
         if (low_frac + high_frac) < 0.55:
             return False
-        # CH1 soak readings of 45 kHz and 1.19 MHz were 4-sample spikes
-        # on a clipped cam edge. A 5% pulse at a slow timebase is only
-        # about 5 samples wide, so the floor stays below that.
-        return self._rail_runs_are_wide(y, vmin, vmax, pk_pk)
+        # A fixed rail width cannot separate a real 2-sample pulse from a
+        # short spike. The clipped CH1 capture steps to the rail for one
+        # sample and then falls back into the noise. A real pulse, even a
+        # narrow one, stays on the rail for the samples that follow.
+        if not self._rail_runs_are_not_chatter(y, vmin, vmax, pk_pk):
+            return False
+        return not self._short_spike_train(y, pk_pk, volts_per_div)
 
-    def _rail_runs_are_wide(self, y, vmin, vmax, pk_pk):
-        low = y <= (vmin + 0.25 * pk_pk)
-        high = y >= (vmax - 0.25 * pk_pk)
+    def _short_spike_train(self, y, pk_pk, volts_per_div):
+        """Reject the soak's 5-sample, ~0.4 V chatter without dropping real pulses.
+
+        A 2-3 ms injector pulse and a 4 V square are wider or taller than
+        this band. A 100 mV or 220 mV pulse stays measurable.
+        """
+        if pk_pk < 0.30 or pk_pk >= 0.50:
+            return False
+        if volts_per_div:
+            try:
+                if float(volts_per_div) < 0.5:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        vmin = float(np.min(y))
+        vmax = float(np.max(y))
         widths = []
-        for mask in (low, high):
+        for mask in (y <= (vmin + 0.25 * pk_pk), y >= (vmax - 0.25 * pk_pk)):
+            padded = np.concatenate(([False], mask, [False]))
+            edges = np.diff(padded.astype(np.int8))
+            starts = np.flatnonzero(edges == 1)
+            stops = np.flatnonzero(edges == -1)
+            if len(starts) == 0 or len(starts) != len(stops):
+                return False
+            widths.append(float(np.median(stops - starts)))
+        duty = float(np.mean(y > (0.5 * (vmin + vmax))))
+        return min(widths) <= 6.0 and 0.15 <= duty <= 0.40
+
+    def _rail_runs_are_not_chatter(self, y, vmin, vmax, pk_pk):
+        widths = []
+        for mask in (y <= (vmin + 0.25 * pk_pk), y >= (vmax - 0.25 * pk_pk)):
             if not np.any(mask):
                 return False
             padded = np.concatenate(([False], mask, [False]))
@@ -1625,7 +1656,7 @@ class WaveformView(pg.PlotWidget):
             if len(starts) == 0 or len(starts) != len(stops):
                 return False
             widths.append(float(np.median(stops - starts)))
-        return min(widths) >= 5.0
+        return min(widths) >= 2.0
 
     def _estimate_freq(self, y, sample_rate):
         """Rising-edge frequency with hysteresis and a median period.
