@@ -43,7 +43,7 @@ for candidate in "$PREFIX/lib/libsigrok.so" "$PREFIX/lib/"libsigrok.so.*; do
   fi
 done
 if [[ -f "$driver_src" && -n "$driver_lib" && "$driver_src" -nt "$driver_lib" ]]; then
-  if [[ "${MICSIG_REBUILD_DRIVER:-}" == "1" && -x "$ROOT/scripts/build-libsigrok.sh" ]]; then
+  if [[ "${MICSIG_REBUILD_DRIVER:-}" == "1" && -f "$ROOT/scripts/build-libsigrok.sh" ]]; then
     echo "Driver source is newer than $driver_lib. Rebuilding." >&2
     PREFIX="$PREFIX" bash "$ROOT/scripts/build-libsigrok.sh" >&2 || \
       echo "Driver rebuild failed. Live setting changes will restart capture." >&2

@@ -433,6 +433,35 @@ int main(void)
 	expect_int("settle pre-run vdiv", vto_settle_drop_count(1, 0), 0);
 	expect_int("settle mid-run idle", vto_settle_drop_count(0, 1), 0);
 	expect_int("settle mid-run dirty", vto_settle_drop_count(1, 1), 3);
+	{
+		int stale = 0;
+		int learned = 0;
+
+		expect_int("500k keeps 100000",
+			vto_keep_wave_len(100000, 500000, 0, 0, &stale, &learned), 1);
+		expect_int("50k keeps depth/5",
+			vto_keep_wave_len(10000, 50000, 100000, 0, &stale, &learned), 1);
+		stale = 0;
+		learned = 0;
+		expect_int("short depth drops first leftover 100000",
+			vto_keep_wave_len(100000, 50000, 100000, 0, &stale, &learned), 0);
+		expect_int("short depth drops second leftover 100000",
+			vto_keep_wave_len(100000, 50000, 100000, 0, &stale, &learned), 0);
+		expect_int("short depth then keeps a unit that returns 100000",
+			vto_keep_wave_len(100000, 50000, 100000, 0, &stale, &learned), 1);
+		expect_int("learned short 100000", learned, 1);
+		expect_int("learned unit keeps later 100000",
+			vto_keep_wave_len(100000, 2500, 100000, 1, &stale, &learned), 1);
+		expect_int("depth 20k keeps 1000",
+			vto_keep_wave_len(1000, 20000, 0, 0, &stale, &learned), 1);
+		expect_int("unknown length is kept",
+			vto_keep_wave_len(12345, 50000, 0, 0, &stale, &learned), 1);
+		learned = 0;
+		stale = 0;
+		expect_int("first short-depth 100000 is kept",
+			vto_keep_wave_len(100000, 50000, 0, 0, &stale, &learned), 1);
+		expect_int("first short-depth 100000 is learned", learned, 1);
+	}
 	/*
 	 * Stop ends the replay's free-running Run. The next Run arms one
 	 * frame; Auto and Normal have to send 0x11/1 again, Single 0x11/2.

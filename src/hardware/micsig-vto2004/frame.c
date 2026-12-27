@@ -788,6 +788,45 @@ SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 	return acq_hz * (uint64_t)wave_len / (uint64_t)depth;
 }
 
+SR_PRIV int vto_keep_wave_len(uint32_t wave_len, uint32_t depth,
+		uint32_t prev_len, int learned_100k, int *stale_drops,
+		int *learned_out)
+{
+	uint32_t expect;
+
+	if (learned_out)
+		*learned_out = learned_100k;
+	if (!wave_len || !depth)
+		return 1;
+	expect = depth / 5u;
+	if (!expect || wave_len == expect || wave_len == 1000u) {
+		if (stale_drops)
+			*stale_drops = 0;
+		return 1;
+	}
+	if (wave_len == 100000u) {
+		if (expect == 100000u || learned_100k) {
+			if (learned_out && expect != 100000u)
+				*learned_out = 1;
+			return 1;
+		}
+		/* One or two leftovers from the previous 500k depth. A third
+		 * 100000 frame means this unit delivers that length here. */
+		if (prev_len == 100000u && stale_drops && *stale_drops < 2) {
+			(*stale_drops)++;
+			return 0;
+		}
+		if (learned_out)
+			*learned_out = 1;
+		if (stale_drops)
+			*stale_drops = 0;
+		return 1;
+	}
+	/* An unfamiliar length is kept. Dropping it could silence a depth
+	 * whose delivered count is not depth/5. */
+	return 1;
+}
+
 SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 		unsigned param)
 {

@@ -151,9 +151,69 @@ class SoakRegressionTests(unittest.TestCase):
     def test_flat_channel_reports_no_frequency(self):
         win = self._window()
         y = np.full(4000, 1.02) + np.random.default_rng(2).normal(0.0, 0.01, 4000)
-        metrics = win.view._calc_metrics(y, 1_000_000.0)
+        metrics = win.view._calc_metrics(y, 1_000_000.0, volts_per_div=1.0)
         self.assertIsNone(metrics["freq"])
         self.assertEqual(metrics["Freq."], "---")
+
+    def test_small_signals_at_low_vdiv_keep_frequency(self):
+        win = self._window()
+        rate = 1_000_000.0
+        t = np.arange(20_000) / rate
+        rng = np.random.default_rng(4)
+        cal = np.where(((t * 1000.0) % 1.0) < 0.5, 0.220, 0.002)
+        cal = cal + rng.normal(0.0, 0.0015, len(t))
+        square_100 = np.where(np.sin(2 * np.pi * 1000.0 * t) >= 0.0, 0.10, 0.0)
+        sine_100 = 0.05 * np.sin(2 * np.pi * 1000.0 * t)
+        square_300 = np.where(np.sin(2 * np.pi * 1000.0 * t) >= 0.0, 0.30, 0.0)
+        cases = (
+            ("cal", cal, 1.0),
+            ("cal low range", cal, 0.2),
+            ("100 mV square", square_100, 0.1),
+            ("100 mV square at 1 V", square_100, 1.0),
+            ("100 mV sine", sine_100, 0.1),
+            ("100 mV sine at 1 V", sine_100, 1.0),
+            ("300 mV square", square_300, 0.2),
+            ("300 mV square at 1 V", square_300, 1.0),
+        )
+        for name, wave, vdiv in cases:
+            metrics = win.view._calc_metrics(wave, rate, volts_per_div=vdiv)
+            self.assertIsNotNone(metrics["freq"], name)
+            self.assertLess(abs(metrics["freq"] - 1000.0), 40.0, name)
+
+        win.ch_vdiv[0].setCurrentText("1V")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        win.tb_cb.setCurrentText("1 ms/div")
+        stats = win.on_frame({"CH1": cal}, rate)
+        self.assertIsNotNone(stats["CH1"]["freq"])
+        self.assertLess(abs(stats["CH1"]["freq"] - 1000.0), 40.0)
+
+    def test_low_duty_pulses_keep_frequency(self):
+        win = self._window()
+        rate = 1_000_000.0
+        n = 20_000
+        injector = np.where((np.arange(n) % 1000) < 100, 5.0, 0.0)
+        crank = np.where((np.arange(n) % 800) < 60, 4.0, 0.2)
+        for name, wave, hz, vdiv in (
+            ("injector 10%", injector, 1000.0, 1.0),
+            ("injector 10% at 5 V", injector, 1000.0, 5.0),
+            ("crank tooth", crank, 1250.0, 5.0),
+        ):
+            metrics = win.view._calc_metrics(wave, rate, volts_per_div=vdiv)
+            self.assertIsNotNone(metrics["freq"], name)
+            self.assertLess(abs(metrics["freq"] - hz), 40.0, name)
+
+    def test_soak_noise_still_reports_no_frequency(self):
+        win = self._window()
+        rng = np.random.default_rng(7)
+        for vdiv in (1.0, 2.0, 5.0):
+            for amp in (0.20, 0.40, 0.65):
+                noise = rng.normal(0.0, 1.0, 8000)
+                noise = noise - float(np.min(noise))
+                span = float(np.max(noise) - np.min(noise)) or 1.0
+                noise = noise / span * amp
+                metrics = win.view._calc_metrics(noise, 1_000_000.0, volts_per_div=vdiv)
+                self.assertIsNone(metrics["freq"], f"{amp:.2f} V noise at {vdiv:.0f} V/div")
+                self.assertEqual(metrics["Freq."], "---")
 
     def test_trigger_label_keeps_its_value(self):
         win = self._window()
@@ -244,7 +304,18 @@ class SoakRegressionTests(unittest.TestCase):
             src = fh.read()
         self.assertIn("vdiv_volts(devc->prog[ch].vdiv_idx)", src)
         self.assertIn("Dropping a frame captured before the new settings were applied.", src)
+        self.assertIn("Dropping an in-flight frame after a depth change.", src)
+        self.assertIn("vto_keep_wave_len", src)
+        self.assertNotIn("info.wave_len == 100000u && expect != 100000u", src)
         self.assertNotIn("vdiv = vdiv_volts(devc->want[ch].vdiv_idx);\n\t\t{\n\t\t\tfor (i = 0; i < n; i++)", src)
+
+    def test_launcher_rebuilds_with_bash(self):
+        path = os.path.join(os.path.dirname(__file__), "..", "launch_scope.sh")
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn('bash "$ROOT/scripts/build-libsigrok.sh"', src)
+        self.assertIn('-f "$ROOT/scripts/build-libsigrok.sh"', src)
+        self.assertNotIn('-x "$ROOT/scripts/build-libsigrok.sh"', src)
 
 
 if __name__ == "__main__":

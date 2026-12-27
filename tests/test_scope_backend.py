@@ -28,7 +28,9 @@ from scope_backend import (  # noqa: E402
     RESTART_DEBOUNCE_S,
     ScopeWorker,
     _parse_rate,
+    calibration_log_path,
     live_usb_exit_status,
+    save_calibration_lines,
 )
 from vto_stream import VtoFrameParser, encode_vto_frame, split_config  # noqa: E402
 
@@ -621,6 +623,111 @@ class LiveStreamBehaviorTests(unittest.TestCase):
         self._wait_thread(worker)
         self.assertLess(time.monotonic() - stopped, 2.0)
         self.assertEqual(statuses[-1], "Stopped")
+
+    def test_calibration_lines_are_saved(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "calibration.log")
+        text = (
+            "sr: Cal R164 CH1 range 4 code 0x7bb4.\n"
+            "sr: noise that should not be saved\n"
+            "sr: Cal merged CH1 range 4 code 0x7bb4.\n"
+            "sr: Calibration in use: factory.\n"
+        )
+        saved = save_calibration_lines(text, path)
+        self.assertEqual(saved, path)
+        with open(path, encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("Cal R164 CH1 range 4 code 0x7bb4.", body)
+        self.assertIn("Cal merged CH1 range 4 code 0x7bb4.", body)
+        self.assertIn("Calibration in use: factory.", body)
+        self.assertNotIn("noise that should not be saved", body)
+        self.assertTrue(calibration_log_path().endswith(os.path.join("micsig-scope", "calibration.log")))
+
+    def test_live_apply_keeps_the_child_and_advances_generation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log = os.path.join(tmp.name, "cfg.log")
+        script = os.path.join(tmp.name, "vto_stream.py")
+        payload = encode_vto_frame(
+            [("CH1", np.linspace(-0.2, 0.2, 64).astype("<f4"))],
+            1_000_000,
+        )
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(textwrap.dedent(
+                """
+                import sys, threading, time
+                frame = %r
+                log = %r
+                stop = False
+
+                def reader():
+                    global stop
+                    for raw in sys.stdin:
+                        line = raw.strip()
+                        if line.startswith("cfg "):
+                            with open(log, "a", encoding="utf-8") as out:
+                                out.write(line + "\\n")
+                            sys.stderr.write("Live settings applied.\\n")
+                            sys.stderr.flush()
+                        elif line in ("quit", "pause"):
+                            if line == "quit":
+                                stop = True
+                                break
+
+                threading.Thread(target=reader, daemon=True).start()
+                while not stop:
+                    sys.stdout.buffer.write(frame)
+                    sys.stdout.buffer.flush()
+                    time.sleep(0.03)
+                """
+                % (payload, log)
+            ))
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        worker._live_apply_ok = True
+        worker.calibration_log = os.path.join(tmp.name, "calibration.log")
+        worker.update_settings({
+            "device_mode": "Auto",
+            "timebase": "1ms",
+            "enabled": [True, False, False, False],
+            "capture_gen": 1,
+        })
+        frames = []
+        _connect(worker.frame_ready, lambda traces, rate: frames.append(rate))
+        worker.running = True
+        worker.start()
+        self.addCleanup(lambda: worker.isRunning() and (worker.stop(), worker.wait(2000)))
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not frames:
+            time.sleep(0.02)
+        self.assertTrue(frames, "live-apply child produced no frames")
+        with worker._lock:
+            proc = worker._proc
+        self.assertIsNotNone(proc)
+        pid = proc.pid
+
+        worker.update_settings({"timebase": "2ms", "capture_gen": 2})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and worker.applied_gen != 2:
+            time.sleep(0.02)
+        self.assertEqual(worker.applied_gen, 2)
+        with open(log, encoding="utf-8") as fh:
+            cfg_lines = [line.strip() for line in fh if line.strip()]
+        self.assertTrue(any(line.startswith("cfg ") for line in cfg_lines), cfg_lines)
+        with worker._lock:
+            proc = worker._proc
+        self.assertIsNotNone(proc)
+        self.assertEqual(proc.pid, pid)
+        self.assertIsNone(proc.poll())
+        before = len(frames)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and len(frames) <= before:
+            time.sleep(0.02)
+        self.assertGreater(len(frames), before)
+        worker.stop()
+        self._wait_thread(worker)
 
 
 if __name__ == "__main__":

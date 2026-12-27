@@ -1297,7 +1297,7 @@ class WaveformView(pg.PlotWidget):
         name = channel or self.layout.active
         return true_from_display(display_y, self.layout.offset(name))
 
-    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None, math_spec=None, probe_labels=None, confidence=None, origin=None):
+    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None, math_spec=None, probe_labels=None, confidence=None, origin=None, channel_vdivs=None):
         stats = {}
         scaled = {}
         export = {}
@@ -1378,7 +1378,10 @@ class WaveformView(pg.PlotWidget):
                 y_vis, step = _subsample_for_verify(y_win)
                 t_vis = self._display_time(len(y_vis), dt, step, span)
                 self._last_ch1 = (t_vis, y_vis)
-            stats[name] = self._calc_metrics(y_meas, sample_rate)
+            stats[name] = self._calc_metrics(
+                y_meas, sample_rate,
+                volts_per_div=self._channel_metric_vdiv(idx, channel_vdivs, volts_per_div),
+            )
 
         self._paint_ref_slot("A")
         self._paint_ref_slot("B")
@@ -1404,7 +1407,10 @@ class WaveformView(pg.PlotWidget):
                 y_m = apply_display_offset(y_m, self.layout.offset("MATH"))
                 self.curves["MATH"].setData(t_m, y_m)
                 export["MATH"] = (t_m, y_m)
-                stats["MATH"] = self._calc_metrics(y_full, sample_rate)
+                stats["MATH"] = self._calc_metrics(
+                    y_full, sample_rate,
+                    volts_per_div=self._math_metric_vdiv(channel_vdivs, volts_per_div),
+                )
                 if self._math_result is not None and self._math_result.ok:
                     stats["MATH"]["confidence"] = self._math_result.confidence
                     stats["MATH"]["unit"] = self._math_result.unit
@@ -1525,6 +1531,79 @@ class WaveformView(pg.PlotWidget):
         t, y_vis = self._display_series_times(y, t_src)
         return t, y_vis, y
 
+    def _channel_metric_vdiv(self, idx, channel_vdivs, fallback):
+        if channel_vdivs is not None and idx < len(channel_vdivs):
+            try:
+                value = float(channel_vdivs[idx])
+            except (TypeError, ValueError):
+                value = 0.0
+            if value > 0:
+                return value
+        try:
+            value = float(fallback)
+        except (TypeError, ValueError):
+            value = 1.0
+        return value if value > 0 else 1.0
+
+    def _math_metric_vdiv(self, channel_vdivs, fallback):
+        """Math frequency uses the larger source-channel V/div."""
+        spec = self._math_spec
+        scales = []
+        names = ()
+        if spec is not None and getattr(spec, "enabled", False) and hasattr(spec, "sources"):
+            names = spec.sources()
+        for name in names:
+            text = str(name or "")
+            if text.startswith("CH") and text[2:].isdigit():
+                idx = int(text[2:]) - 1
+                scales.append(self._channel_metric_vdiv(idx, channel_vdivs, fallback))
+        if scales:
+            return max(scales)
+        if channel_vdivs:
+            vals = []
+            for item in channel_vdivs:
+                try:
+                    value = float(item)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0:
+                    vals.append(value)
+            if vals:
+                return max(vals)
+        return self._channel_metric_vdiv(0, None, fallback)
+
+    def _frequency_is_periodic(self, y, pk_pk, volts_per_div=None):
+        """Keep a real periodic swing, including small signals and narrow pulses.
+
+        The swing has to clear a fraction of the channel V/div and the
+        sample-to-sample noise floor. Both rails must be present, but a
+        5-10% duty pulse only spends a few percent of the record on the
+        narrow rail, so the old 12% both-plateaus rule is not used.
+        """
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
+        if len(y) < 8 or pk_pk <= 0:
+            return False
+        noise = float(np.median(np.abs(np.diff(y))))
+        floor = max(0.012, 8.0 * noise)
+        if volts_per_div:
+            try:
+                vdiv = float(volts_per_div)
+            except (TypeError, ValueError):
+                vdiv = 0.0
+            if vdiv > 0:
+                floor = max(floor, 0.04 * vdiv)
+        if pk_pk < floor:
+            return False
+        vmin = float(np.min(y))
+        vmax = float(np.max(y))
+        low_frac = float(np.mean(y <= (vmin + 0.25 * pk_pk)))
+        high_frac = float(np.mean(y >= (vmax - 0.25 * pk_pk)))
+        # A sine spends about a third of the record in each outer quarter.
+        # Noise spreads through the middle, so the two rails together stay low.
+        if low_frac < 0.025 or high_frac < 0.025:
+            return False
+        return (low_frac + high_frac) >= 0.55
+
     def _estimate_freq(self, y, sample_rate):
         """Rising-edge frequency with hysteresis and a median period.
 
@@ -1626,20 +1705,15 @@ class WaveformView(pg.PlotWidget):
 
         mid = 0.5 * (high + low)
         above = y > mid
-        pos_duty = (100.0 * float(np.mean(above))) if amp > 0.08 else 0.0
-        neg_duty = (100.0 - pos_duty) if amp > 0.08 else 0.0
+        # Duty stays defined for a 100 mV square. The old 0.08 V floor
+        # zeroed duty and then the frequency gate treated that as a reject.
+        duty_floor = 0.02
+        if volts_per_div:
+            duty_floor = min(duty_floor, 0.04 * float(volts_per_div))
+        pos_duty = (100.0 * float(np.mean(above))) if pk_pk > duty_floor else 0.0
+        neg_duty = (100.0 - pos_duty) if pk_pk > duty_floor else 0.0
         freq = self._estimate_freq(y, sample_rate)
-        # Noise of a few hundred millivolts is not a periodic signal. Require
-        # a swing that is meaningful for the channel range, and both plateaus.
-        # Display V/div can be much larger than the signal. Gate on a swing
-        # that noise on these 0-5 V inputs does not reach.
-        min_swing = 0.35
-        low_band = vmin + 0.25 * pk_pk
-        high_band = vmax - 0.25 * pk_pk
-        low_frac = float(np.mean(y <= low_band)) if pk_pk > 0 else 0.0
-        high_frac = float(np.mean(y >= high_band)) if pk_pk > 0 else 0.0
-        bimodal = low_frac >= 0.12 and high_frac >= 0.12
-        if freq and (pk_pk < min_swing or not bimodal or pos_duty < 5.0 or pos_duty > 95.0):
+        if freq and not self._frequency_is_periodic(y, pk_pk, volts_per_div):
             freq = None
         period_ms = (1000.0 / freq) if (freq and freq > 0) else None
         pos_w_ms = (period_ms * (pos_duty / 100.0)) if period_ms else None

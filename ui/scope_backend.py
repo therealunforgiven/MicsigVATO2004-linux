@@ -27,6 +27,59 @@ from vto_stream import VtoFrameParser
 
 RESTART_DEBOUNCE_S = 0.20
 
+_CAL_LOG_MARKERS = (
+    "Cal R164 ",
+    "Cal merged ",
+    "Calibration in use:",
+    "Factory calibration",
+    "User calibration",
+)
+_CAL_LOG_LIMIT = 256 * 1024
+
+
+def calibration_log_path():
+    """File the UI writes driver calibration lines to after a hardware run."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "micsig-scope", "calibration.log")
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(state, "micsig-scope", "calibration.log")
+
+
+def save_calibration_lines(text, path=None):
+    """Append calibration stderr lines. Returns the path written, or None."""
+    if not text:
+        return None
+    kept = [
+        line.rstrip()
+        for line in str(text).splitlines()
+        if any(marker in line for marker in _CAL_LOG_MARKERS)
+    ]
+    if not kept:
+        return None
+    path = path or calibration_log_path()
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    block = "".join("%s %s\n" % (stamp, line) for line in kept)
+    try:
+        previous = ""
+        if os.path.isfile(path) and os.path.getsize(path) > _CAL_LOG_LIMIT:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                previous = fh.read()[-(_CAL_LOG_LIMIT // 2):]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(previous)
+                if previous and not previous.endswith("\n"):
+                    fh.write("\n")
+                fh.write(block)
+        else:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(block)
+    except OSError:
+        return None
+    return path
+
 
 NO_USB_SCOPE_STATUS = "No USB scope found. Connect the VTO2004 or switch to Simulator."
 OPEN_USB_SCOPE_STATUS = "Could not open the USB scope. Reconnect it or switch to Simulator."
@@ -86,6 +139,8 @@ class ScopeWorker(QThread):
         self._active_sig = None
         self._proc = None
         self._stderr_hold = ""
+        self._cal_hold = ""
+        self.calibration_log = calibration_log_path()
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._meta_lock = threading.Lock()
@@ -501,6 +556,16 @@ class ScopeWorker(QThread):
             return True
         return waiting
 
+    def _note_calibration(self, text):
+        if not text:
+            return
+        self._cal_hold += text
+        lines = self._cal_hold.split("\n")
+        self._cal_hold = lines[-1]
+        saved = save_calibration_lines("\n".join(lines[:-1]), self.calibration_log)
+        if saved:
+            self.calibration_log = saved
+
     def _note_battery(self, text):
         if not text:
             return
@@ -516,7 +581,11 @@ class ScopeWorker(QThread):
             self.battery_changed.emit(latest)
 
     def _report_exit(self, cap):
-        _fresh, tail = self._pull_stderr(cap)
+        fresh, tail = self._pull_stderr(cap)
+        if fresh:
+            self._note_calibration(fresh)
+        if self._cal_hold:
+            self._note_calibration("\n")
         lines = [
             line for line in tail.splitlines()
             if line.strip() and "VTO battery " not in line and "VTO charge byte=" not in line
@@ -597,6 +666,7 @@ class ScopeWorker(QThread):
                 fresh, _tail = self._pull_stderr(cap)
                 if fresh:
                     self._note_battery(fresh)
+                    self._note_calibration(fresh)
                     if "Waiting" in fresh:
                         waiting = self._note_waiting(fresh, waiting)
                     note = self._note_live_apply(fresh)

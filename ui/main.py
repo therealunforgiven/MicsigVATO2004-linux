@@ -1541,6 +1541,7 @@ class OscilloscopeWindow(QMainWindow):
             timebase_us=tb_us,
             pan_pct=pan,
             volts_per_div=self._display_volts_per_div(enabled, mults),
+            channel_vdivs=self._channel_metric_vdivs(mults),
             lock_vertical=self._screen_vdiv is not None,
             compare=self._compare_config(),
             math_spec=self._current_math_spec(),
@@ -1565,6 +1566,20 @@ class OscilloscopeWindow(QMainWindow):
         self._update_meter(stats)
         self._refresh_status()
         return stats
+
+    def _channel_metric_vdivs(self, probe_mults):
+        """Hardware V/div times the probe, in the same volts the metrics use."""
+        scales = []
+        for index, box in enumerate(self.ch_vdiv):
+            try:
+                hw = hardware_vdiv_volts(box.currentText())
+            except ValueError:
+                hw = 1.0
+            probe = 1.0
+            if index < len(probe_mults):
+                probe = float(probe_mults[index]) or 1.0
+            scales.append(max(hw, 1e-6) * probe)
+        return scales
 
     def _display_volts_per_div(self, enabled, probe_mults):
         """Screen volts per division.

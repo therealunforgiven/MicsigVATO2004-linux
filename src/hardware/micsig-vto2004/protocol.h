@@ -90,6 +90,10 @@ struct dev_context {
 	int timeouts;
 	int frames_got;
 	int settle_drop;
+	int depth_inflight;
+	uint32_t last_wave_len;
+	int learned_short_100k;
+	int stale_100k_drops;
 	int meta_sent;
 	int acq_state;
 	int stop_requested;

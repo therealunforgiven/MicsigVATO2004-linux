@@ -650,6 +650,21 @@ static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
 	else if (devc->cal.source == VTO_CAL_USER)
 		sr_info("Calibration in use: user cells that have their "
 			"own coef; filler cells keep factory.");
+	{
+		int log_ch, log_range;
+
+		for (log_ch = 0; log_ch < VTO_CHANNELS; log_ch++) {
+			for (log_range = 0; log_range < VTO_CAL_RANGES; log_range++) {
+				int ok = 0;
+				uint16_t code = vto_cal_r164(&devc->cal, log_ch,
+						log_range - VTO_CAL_DRIVER_BASE, &ok);
+
+				if (ok)
+					sr_info("Cal merged CH%d range %d code 0x%04x.",
+						log_ch + 1, log_range, code);
+			}
+		}
+	}
 }
 
 static void release_usb(struct sr_dev_inst *sdi, int claimed)
@@ -1122,7 +1137,7 @@ static int prog_r241(const struct sr_dev_inst *sdi)
 static int apply_settings(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	int ch, ret, live_dirty;
+	int ch, ret, live_dirty, depth_changed;
 
 	devc = sdi->priv;
 	/*
@@ -1133,6 +1148,7 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 	 */
 	live_dirty = devc->acq_state == VTO_ACQ_RUNNING &&
 			frontend_dirty(devc);
+	depth_changed = live_dirty && devc->depth_want != devc->depth_prog;
 	ret = prog_acquisition(sdi);
 	if (ret != SR_OK)
 		return ret;
@@ -1153,6 +1169,15 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 		return ret;
 	if (live_dirty)
 		devc->settle_drop = vto_settle_drop_count(1, 1);
+	if (depth_changed) {
+		/* settle_drop covers the usual in-flight frames. A depth
+		 * change also discards a few more so a leftover 500k frame
+		 * is not labeled with the new short depth. 100000 stays a
+		 * legal length afterwards: the 0x0105 unit returns it on
+		 * the short depths. */
+		devc->depth_inflight = 4;
+		devc->stale_100k_drops = 0;
+	}
 	if (devc->want[0].vdiv_idx != devc->prog[0].vdiv_idx)
 		devc->offset_state = 0;
 
@@ -1317,23 +1342,28 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 		sr_info("Dropping a frame taken while settings settle.");
 		return SR_OK;
 	}
+	if (devc->depth_inflight > 0) {
+		devc->depth_inflight--;
+		sr_info("Dropping an in-flight frame after a depth change.");
+		return SR_OK;
+	}
 	if (info.sync != devc->frame_sync)
 		sr_dbg("Frame sync %u does not match last R240 counter %u.",
 			info.sync, devc->frame_sync);
 
-	/* A frame left over from the previous depth must not be labeled with
-	 * the new divider. depth/5 is the usual delivered length; 100000 is
-	 * the short-depth length seen on the 0x0105 unit. */
-	{
-		uint32_t expect = (uint32_t)devc->depth_prog / 5u;
-
-		if (expect && info.wave_len != expect &&
-				!(info.wave_len == 100000u && expect != 100000u)) {
-			sr_info("Dropping a %u-sample frame that does not match depth %u.",
-				info.wave_len, (unsigned)devc->depth_prog);
-			return SR_OK;
-		}
+	/* 100000 is legitimate at 500k and on the 0x0105 short depths, so a
+	 * length mismatch alone is not enough to drop the frame. After a
+	 * live depth change the in-flight frames are already discarded.
+	 * A leftover 100000 frame is dropped only until this depth has
+	 * shown the length it actually delivers. */
+	if (!vto_keep_wave_len(info.wave_len, (uint32_t)devc->depth_prog,
+			devc->last_wave_len, devc->learned_short_100k,
+			&devc->stale_100k_drops, &devc->learned_short_100k)) {
+		sr_info("Dropping a leftover %u-sample frame after the depth change.",
+			info.wave_len);
+		return SR_OK;
 	}
+	devc->last_wave_len = info.wave_len;
 	rate = vto_delivered_hz(VTO_ACQ_HZ / (devc->r7_div_prog ? devc->r7_div_prog : 1u), (uint32_t)devc->depth_prog,
 			info.wave_len);
 	if (rate == 0)
