@@ -340,9 +340,10 @@ class ScopeWorker(QThread):
         elif "us" in label or label.endswith("us") or "u" in label:
             period = value * 10.0 / 1_000_000.0
         # Frame period is about one screen. Allow several frames plus USB open.
-        # Soak 3 reset-zoom timeouts missed this deadline by 17-30 ms,
-        # while the apply confirmation was still in flight.
-        return max(2.5, period * 8.0 + 1.5) + 0.25
+        # Soak 4 timebase changes stored the live config, then timed out
+        # before the driver could apply it on the next frame. A restarted
+        # capture needs several seconds before that frame arrives.
+        return max(8.0, period * 8.0 + 1.5) + 0.25
 
     def _note_live_apply(self, text):
         if not text:
@@ -714,7 +715,9 @@ class ScopeWorker(QThread):
                         self._paused = False
                     continue
                 if cap is None:
-                    self.status_changed.emit("Running (Live USB)")
+                    # Do not claim the scope is running before it opens.
+                    # A missing device reports "No USB scope found", and
+                    # that line has to stay until a frame actually arrives.
                     active = self._command_signature()
                     self._active_sig = active
                     self._active_restart = self._restart_signature()

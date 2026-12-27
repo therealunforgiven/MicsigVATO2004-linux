@@ -434,6 +434,8 @@ class WaveformView(pg.PlotWidget):
         ruler_pen = pg.mkPen("#40C4FF", width=1.2, style=Qt.PenStyle.DotLine)
         self.t1_line = pg.InfiniteLine(pos=0.0005, angle=90, movable=True, pen=ruler_pen, label="T1")
         self.t2_line = pg.InfiniteLine(pos=0.0015, angle=90, movable=True, pen=ruler_pen, label="T2")
+        self._ruler_mode = "time"
+        self._degree_items = []
         self.v1_line = pg.InfiniteLine(pos=0.0, angle=0, movable=True, pen=ruler_pen, label="V1")
         self.v2_line = pg.InfiniteLine(pos=2.0, angle=0, movable=True, pen=ruler_pen, label="V2")
         for ruler in (self.t1_line, self.t2_line, self.v1_line, self.v2_line):
@@ -457,6 +459,79 @@ class WaveformView(pg.PlotWidget):
             ruler.setVisible(visible)
         if visible:
             self._emit_rulers()
+        else:
+            self._clear_degree_ticks()
+
+    def set_ruler_mode(self, mode):
+        """Time rulers, or degree marks across the T1-T2 span."""
+        mode = str(mode or "time")
+        if mode not in ("time", "180", "720"):
+            mode = "time"
+        self._ruler_mode = mode
+        self._refresh_degree_ticks()
+        self._emit_rulers()
+
+    def place_rulers_on_edges(self, channel, count, rising=True):
+        """Put T1 on the first edge and T2 on the Nth edge of one channel."""
+        window = self._channel_windows.get(channel)
+        if window is None or len(window) < 8:
+            return False
+        y = np.asarray(window, dtype=np.float64).reshape(-1)
+        dt = float(self._display_dt or 0.0)
+        if dt <= 0:
+            return False
+        lo, hi = self._robust_rails(y)
+        span = hi - lo
+        if span < 0.05:
+            return False
+        mid = 0.5 * (hi + lo)
+        hyst = max(0.05 * span, 0.02)
+        low = y < (mid - hyst)
+        high = y > (mid + hyst)
+        decisive = np.flatnonzero(low | high)
+        if len(decisive) < 2:
+            return False
+        state_high = high[decisive]
+        if rising:
+            crossings = decisive[1:][state_high[1:] & ~state_high[:-1]]
+        else:
+            crossings = decisive[1:][~state_high[1:] & state_high[:-1]]
+        count = max(2, min(8, int(count)))
+        if len(crossings) < count:
+            return False
+        t0 = float(crossings[0]) * dt
+        t1 = float(crossings[count - 1]) * dt
+        self.t1_line.setValue(t0)
+        self.t2_line.setValue(t1)
+        self.set_rulers_visible(True)
+        return True
+
+    def _clear_degree_ticks(self):
+        for item in self._degree_items:
+            self.removeItem(item)
+        self._degree_items = []
+
+    def _refresh_degree_ticks(self):
+        self._clear_degree_ticks()
+        if self._ruler_mode not in ("180", "720") or not self.t1_line.isVisible():
+            return
+        t1 = float(self.t1_line.value())
+        t2 = float(self.t2_line.value())
+        if t2 < t1:
+            t1, t2 = t2, t1
+        span = t2 - t1
+        if span <= 0:
+            return
+        degrees = 180 if self._ruler_mode == "180" else 720
+        step = 30 if degrees == 180 else 90
+        pen = pg.mkPen("#80D8FF", width=1, style=Qt.PenStyle.DotLine)
+        for deg in range(0, degrees + 1, step):
+            pos = t1 + span * (deg / float(degrees))
+            line = pg.InfiniteLine(pos=pos, angle=90, movable=False, pen=pen,
+                                   label=f"{deg}°")
+            line.setVisible(True)
+            self.addItem(line)
+            self._degree_items.append(line)
 
     def clear_reference(self):
         self.curves["REF"].setData([], [])
@@ -746,6 +821,7 @@ class WaveformView(pg.PlotWidget):
         dv = abs(float(self.v2_line.value()) - float(self.v1_line.value()))
         dt = abs(float(self.t2_line.value()) - float(self.t1_line.value()))
         hz = (1.0 / dt) if dt > 1e-12 else 0.0
+        self._refresh_degree_ticks()
         self.rulers_moved.emit(dv, dt, hz)
 
     def _visible_y_range(self):
@@ -1383,6 +1459,7 @@ class WaveformView(pg.PlotWidget):
             stats[name] = self._calc_metrics(
                 y_meas, sample_rate,
                 volts_per_div=self._channel_metric_vdiv(idx, channel_vdivs, volts_per_div),
+                freq_source=y_win,
             )
 
         self._paint_ref_slot("A")
@@ -1596,8 +1673,12 @@ class WaveformView(pg.PlotWidget):
                 floor = max(floor, 0.04 * vdiv)
         if pk_pk < floor:
             return False
-        vmin = float(np.min(y))
-        vmax = float(np.max(y))
+        # Rank rails, not the single min and max. One CH1 spike pulled the
+        # rails off a clean crank and blanked the frequency for that frame.
+        vmin, vmax = self._robust_rails(y)
+        pk_pk = max(0.0, vmax - vmin)
+        if pk_pk < floor:
+            return False
         low_frac = float(np.mean(y <= (vmin + 0.25 * pk_pk)))
         high_frac = float(np.mean(y >= (vmax - 0.25 * pk_pk)))
         # A sine spends about a third of the record in each outer quarter.
@@ -1614,7 +1695,24 @@ class WaveformView(pg.PlotWidget):
         # narrow one, stays on the rail for the samples that follow.
         if not self._rail_runs_are_not_chatter(y, vmin, vmax, pk_pk):
             return False
-        return not self._short_spike_train(y, pk_pk, volts_per_div)
+        raw_pk = float(np.max(y) - np.min(y))
+        return not self._short_spike_train(y, raw_pk, volts_per_div)
+
+    def _robust_rails(self, y):
+        """Low and high levels that one spike cannot move."""
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
+        if len(y) < 16:
+            return float(np.min(y)), float(np.max(y))
+        # A full percentile on a 1M-sample ring made the hires toggle miss
+        # its paint budget. A stride still ignores a one-sample spike.
+        # 1% and 99% stay inside a 2% pulse rail. 2% and 98% sat on the
+        # edge of that pulse and collapsed the measured swing.
+        if len(y) > 8000:
+            y = y[:: max(1, len(y) // 8000)]
+        k_lo = max(0, int(0.01 * (len(y) - 1)))
+        k_hi = min(len(y) - 1, int(0.99 * (len(y) - 1)))
+        part = np.partition(y, (k_lo, k_hi))
+        return float(part[k_lo]), float(part[k_hi])
 
     def _short_spike_train(self, y, pk_pk, volts_per_div):
         """Reject the soak's 5-sample, ~0.4 V chatter without dropping real pulses.
@@ -1671,8 +1769,7 @@ class WaveformView(pg.PlotWidget):
         finite = y[np.isfinite(y)]
         if len(finite) < 32:
             return None
-        lo = float(np.min(finite))
-        hi = float(np.max(finite))
+        lo, hi = self._robust_rails(finite)
         span = hi - lo
         if span < 0.05:
             return None
@@ -1717,7 +1814,7 @@ class WaveformView(pg.PlotWidget):
         self.curves["REF"].setData(t_draw, y_draw)
         return result["diff"], result["match_pct"], result["rms_err"], result["max_dev"]
 
-    def _calc_metrics(self, y, sample_rate, volts_per_div=None):
+    def _calc_metrics(self, y, sample_rate, volts_per_div=None, freq_source=None):
         y = np.asarray(y, dtype=np.float64).reshape(-1)
         if len(y) == 0:
             return {
@@ -1764,11 +1861,31 @@ class WaveformView(pg.PlotWidget):
         duty_floor = 0.02
         if volts_per_div:
             duty_floor = min(duty_floor, 0.04 * float(volts_per_div))
-        pos_duty = (100.0 * float(np.mean(above))) if pk_pk > duty_floor else 0.0
-        neg_duty = (100.0 - pos_duty) if pk_pk > duty_floor else 0.0
+        periodic = self._frequency_is_periodic(y, pk_pk, volts_per_div)
+        # A flat rail still crosses its own noise midpoint. Duty is a pulse
+        # measurement, so leave it blank unless the capture has a real swing.
+        if periodic and pk_pk > duty_floor:
+            pos_duty = 100.0 * float(np.mean(above))
+            neg_duty = 100.0 - pos_duty
+            duty_txt = f"{pos_duty:.1f}%"
+            neg_txt = f"{neg_duty:.1f}%"
+        else:
+            pos_duty = 0.0
+            neg_duty = 0.0
+            duty_txt = "---"
+            neg_txt = "---"
         freq = self._estimate_freq(y, sample_rate)
-        if freq and not self._frequency_is_periodic(y, pk_pk, volts_per_div):
+        if freq and not periodic:
             freq = None
+        # A short screen can hold too few edges. The rest of the capture
+        # still has the period, so use it when the visible slice cannot.
+        if not freq and freq_source is not None:
+            source = np.asarray(freq_source, dtype=np.float64).reshape(-1)
+            if len(source) > len(y):
+                src_freq = self._estimate_freq(source, sample_rate)
+                src_pk = float(np.max(source) - np.min(source)) if len(source) else 0.0
+                if src_freq and self._frequency_is_periodic(source, src_pk, volts_per_div):
+                    freq = src_freq
         period_ms = (1000.0 / freq) if (freq and freq > 0) else None
         pos_w_ms = (period_ms * (pos_duty / 100.0)) if period_ms else None
         neg_w_ms = (period_ms * (neg_duty / 100.0)) if period_ms else None
@@ -1821,8 +1938,8 @@ class WaveformView(pg.PlotWidget):
             "RiseTime": f"{rise_us:.2f}us" if rise_us is not None else "---",
             "FallTime": f"{fall_us:.2f}us" if fall_us is not None else "---",
             "Delay": delay_txt,
-            "+Duty": f"{pos_duty:.1f}%",
-            "-Duty": f"{neg_duty:.1f}%",
+            "+Duty": duty_txt,
+            "-Duty": neg_txt,
             "+Width": f"{pos_w_ms:.2f}ms" if pos_w_ms else "---",
             "-Width": f"{neg_w_ms:.2f}ms" if neg_w_ms else "---",
             "BurstW.": f"{burst_ms:.2f}ms" if burst_ms else "---",

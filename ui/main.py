@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
@@ -455,6 +456,38 @@ class OscilloscopeWindow(QMainWindow):
         self.pan_readout.setMinimumWidth(64)
         row.addWidget(self.pan_readout)
         lay.addWidget(self.pan_bar)
+
+        self.ruler_bar = QWidget()
+        ruler_row = QHBoxLayout(self.ruler_bar)
+        ruler_row.setContentsMargins(0, 0, 0, 0)
+        ruler_row.addWidget(QLabel("Rulers"))
+        self.ruler_channel = QComboBox()
+        for name in ("CH1", "CH2", "CH3", "CH4"):
+            self.ruler_channel.addItem(name)
+        self.ruler_channel.setCurrentText("CH1")
+        ruler_row.addWidget(self.ruler_channel)
+        self.ruler_edge = QComboBox()
+        self.ruler_edge.addItems(["Rising", "Falling"])
+        ruler_row.addWidget(self.ruler_edge)
+        ruler_row.addWidget(QLabel("Edges"))
+        self.ruler_edges = QSpinBox()
+        self.ruler_edges.setRange(2, 8)
+        self.ruler_edges.setValue(4)
+        self.ruler_edges.setToolTip("Place T1 and T2 across this many edges. Type 2 to 8.")
+        ruler_row.addWidget(self.ruler_edges)
+        self.ruler_place_btn = QPushButton("Place T1–T2")
+        self.ruler_place_btn.clicked.connect(self._place_rulers)
+        ruler_row.addWidget(self.ruler_place_btn)
+        self.ruler_mode = QComboBox()
+        self.ruler_mode.addItem("Time", "time")
+        self.ruler_mode.addItem("180°", "180")
+        self.ruler_mode.addItem("720°", "720")
+        self.ruler_mode.setToolTip("Degree modes divide the T1–T2 span for cam and crank.")
+        self.ruler_mode.currentIndexChanged.connect(self._on_ruler_mode)
+        ruler_row.addWidget(self.ruler_mode)
+        ruler_row.addStretch(1)
+        self.ruler_bar.setVisible(False)
+        lay.addWidget(self.ruler_bar)
 
     def _build_toolbar(self):
         self.toolbar = QToolBar("Main")
@@ -2016,9 +2049,27 @@ class OscilloscopeWindow(QMainWindow):
 
     def _on_rulers_toggled(self, on):
         self.view.set_rulers_visible(bool(on))
-        if not on:
+        self.ruler_bar.setVisible(bool(on))
+        if on:
+            self.view.set_ruler_mode(self.ruler_mode.currentData())
+        else:
             self._rulers = "Rulers off"
             self._refresh_status()
+
+    def _on_ruler_mode(self, _index=0):
+        self.view.set_ruler_mode(self.ruler_mode.currentData())
+
+    def _place_rulers(self):
+        channel = self.ruler_channel.currentText()
+        rising = self.ruler_edge.currentText() == "Rising"
+        count = int(self.ruler_edges.value())
+        if not self.act_rulers.isChecked():
+            self.act_rulers.setChecked(True)
+        if self.view.place_rulers_on_edges(channel, count, rising=rising):
+            self._status = f"Rulers on {count} {self.ruler_edge.currentText().lower()} edges of {channel}"
+        else:
+            self._status = f"Need {count} edges on {channel} to place the rulers"
+        self._refresh_status()
 
     def _on_hires_toggled(self, on):
         if getattr(self, "_hires_toggle_busy", False):
@@ -2080,7 +2131,14 @@ class OscilloscopeWindow(QMainWindow):
         self._refresh_status()
 
     def _on_rulers_moved(self, dv, dt, hz):
-        self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
+        mode = self.ruler_mode.currentData() if hasattr(self, "ruler_mode") else "time"
+        if mode in ("180", "720") and dt > 1e-12:
+            self._rulers = (
+                f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    "
+                f"{mode}° over T1–T2    {hz:.1f} Hz"
+            )
+        else:
+            self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
         self._refresh_status()
 
     def _on_metrics_changed(self, _checked=False):

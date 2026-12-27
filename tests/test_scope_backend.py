@@ -272,9 +272,12 @@ class StopCaptureTests(unittest.TestCase):
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and NO_USB_SCOPE_STATUS not in statuses:
             time.sleep(0.02)
+        time.sleep(0.6)
         worker.stop()
         self.assertTrue(worker.wait(2000))
         self.assertIn(NO_USB_SCOPE_STATUS, statuses)
+        after = statuses[statuses.index(NO_USB_SCOPE_STATUS) + 1:]
+        self.assertNotIn("Running (Live USB)", after)
 
     def test_source_switch_does_not_wait_out_sigrok(self):
         log = tempfile.NamedTemporaryFile(prefix="sigrok-sleep-", delete=False)

@@ -1343,6 +1343,62 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 	}
 }
 
+/* Soak 4 logged CH2 high counts jumping inside one frame after a V/div
+ * change. That frame mixes two scales. Drop it instead of drawing the step.
+ * A stride keeps the scan off the per-frame CPU path of every sample. */
+static int frame_has_level_step(const struct sr_dev_inst *sdi,
+		const struct vto_frame_info *info, uint32_t n)
+{
+	struct dev_context *devc = sdi->priv;
+	int enabled[VTO_CHANNELS];
+	int ch, slot;
+	uint32_t i;
+
+	if (n < 64)
+		return 0;
+	for (ch = 0; ch < VTO_CHANNELS; ch++)
+		enabled[ch] = devc->want[ch].enabled;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		int64_t high_first = 0;
+		int64_t high_second = 0;
+		unsigned high_first_n = 0;
+		unsigned high_second_n = 0;
+		int first_high, second_high, delta;
+
+		if (!devc->want[ch].enabled)
+			continue;
+		slot = vto_wave_slot(enabled, info->n_ch, ch);
+		if (slot < 0)
+			continue;
+		for (i = 0; i < n; i += 8) {
+			int16_t s;
+
+			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+					slot, i, info->wave_len, &s) != 0)
+				break;
+			if (s <= 20)
+				continue;
+			if (i < n / 2) {
+				high_first += s;
+				high_first_n++;
+			} else {
+				high_second += s;
+				high_second_n++;
+			}
+		}
+		if (high_first_n < 8 || high_second_n < 8)
+			continue;
+		first_high = (int)(high_first / (int64_t)high_first_n);
+		second_high = (int)(high_second / (int64_t)high_second_n);
+		delta = first_high - second_high;
+		if (delta < 0)
+			delta = -delta;
+		if (delta > 25)
+			return 1;
+	}
+	return 0;
+}
+
 static int handle_frame(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
@@ -1424,6 +1480,11 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			return SR_OK;
 		if (lim - have < n)
 			n = (uint32_t)(lim - have);
+	}
+
+	if (frame_has_level_step(sdi, &info, n)) {
+		sr_info("Dropping a frame whose level changed inside the capture.");
+		return SR_OK;
 	}
 
 	if (!devc->first_frame_logged || devc->range_log_pending > 0) {

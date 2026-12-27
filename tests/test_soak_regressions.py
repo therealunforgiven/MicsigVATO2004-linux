@@ -453,6 +453,64 @@ class SoakRegressionTests(unittest.TestCase):
         self.assertEqual(saved["timebase"], "2 ms/div")
         self.assertEqual(saved["sample_rate"], rate)
 
+    def test_flat_rail_duty_is_blank_and_injector_duty_stays(self):
+        win = self._window()
+        rng = np.random.default_rng(2)
+        flat = np.full(20000, 5.0) + rng.normal(0.0, 0.08, 20000)
+        metrics = win.view._calc_metrics(flat, 2_000_000.0, volts_per_div=5.0)
+        self.assertEqual(metrics["+Duty"], "---")
+        self.assertIsNone(metrics["freq"])
+        rate = 100_000.0
+        freq = 10.0
+        width = 0.002
+        n = int(rate / freq * 6)
+        t = np.arange(n) / rate
+        injector = np.where((t * freq) % 1.0 < (width * freq), 12.0, 0.0)
+        pulse = win.view._calc_metrics(injector, rate, volts_per_div=5.0)
+        self.assertIsNotNone(pulse["freq"])
+        self.assertNotEqual(pulse["+Duty"], "---")
+        self.assertLess(abs(pulse["duty"] - 2.0), 0.4)
+
+    def test_crank_frequency_survives_one_spike(self):
+        win = self._window()
+        rate = 2_000_000.0
+        n = 100_000
+        t = np.arange(n) / rate
+        wave = np.where((t * 199.4) % 1.0 < 0.5, 0.69, -0.05)
+        clean = win.view._calc_metrics(wave, rate, volts_per_div=1.0)
+        self.assertIsNotNone(clean["freq"])
+        spiked = wave.copy()
+        spiked[12345] = -2.1
+        metrics = win.view._calc_metrics(spiked, rate, volts_per_div=1.0)
+        self.assertIsNotNone(metrics["freq"])
+        self.assertLess(abs(metrics["freq"] - 199.4), 4.0)
+
+    def test_ruler_panel_places_edges_and_degree_marks(self):
+        win = self._window()
+        rate = 2_000_000.0
+        n = 100_000
+        t = np.arange(n) / rate
+        wave = np.where((t * 200.0) % 1.0 < 0.5, 5.0, 0.0).astype(np.float32)
+        win.tb_cb.setCurrentText("5 ms/div")
+        win.on_frame({"CH1": wave, "CH2": wave, "CH3": wave, "CH4": wave}, rate)
+        win.act_rulers.setChecked(True)
+        self.assertTrue(win.ruler_bar.isVisible())
+        self.assertEqual(win.ruler_edges.value(), 4)
+        win.ruler_channel.setCurrentText("CH1")
+        win.ruler_edges.setValue(4)
+        win._place_rulers()
+        t1 = float(win.view.t1_line.value())
+        t2 = float(win.view.t2_line.value())
+        self.assertGreater(t2, t1)
+        # Four rising edges of a 200 Hz square are 15 ms apart.
+        self.assertLess(abs((t2 - t1) - 0.015), 0.001)
+        win.ruler_mode.setCurrentIndex(win.ruler_mode.findData("720"))
+        self.assertGreaterEqual(len(win.view._degree_items), 8)
+        labels = [item.label.format for item in win.view._degree_items]
+        self.assertTrue(any("720" in str(text) for text in labels))
+        win.view.t2_line.setValue(t2 + 0.001)
+        self.assertTrue(win.view.t2_line.movable)
+
     def test_launcher_rebuilds_with_bash(self):
         path = os.path.join(os.path.dirname(__file__), "..", "launch_scope.sh")
         with open(path, encoding="utf-8") as fh:
