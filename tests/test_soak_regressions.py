@@ -306,8 +306,39 @@ class SoakRegressionTests(unittest.TestCase):
         self.assertIn("Dropping a frame captured before the new settings were applied.", src)
         self.assertIn("Dropping an in-flight frame after a depth change.", src)
         self.assertIn("vto_keep_wave_len", src)
+        self.assertIn("do not touch R12", src)
+        self.assertNotIn("CH1 R12 centered", src)
         self.assertNotIn("info.wave_len == 100000u && expect != 100000u", src)
         self.assertNotIn("vdiv = vdiv_volts(devc->want[ch].vdiv_idx);\n\t\t{\n\t\t\tfor (i = 0; i < n; i++)", src)
+
+    def test_stale_timebase_rate_is_dropped(self):
+        win = self._window()
+        win.hw_cb.setCurrentText("Live USB VTO2004")
+        win.tb_cb.setCurrentText("1 ms/div")
+        win._capture_gen = 2
+        kept = np.linspace(-1.0, 1.0, 64).astype(np.float32)
+        win.on_frame({"CH1": kept}, 10_000_000.0)
+        before = np.array(win._last_traces["CH1"], copy=True)
+
+        class _Worker:
+            def pop_frame_meta(self):
+                return {"gen": 2, "rate": 50_000_000.0}
+
+        win.sender = lambda: _Worker()
+        win._queue_live_frame({"CH1": np.full(100000, 9.0, dtype=np.float32)}, 50_000_000.0)
+        self._app.processEvents()
+        np.testing.assert_array_equal(win._last_traces["CH1"], before)
+
+    def test_timebase_change_sets_the_axis_immediately(self):
+        win = self._window()
+        win.tb_cb.setCurrentText("2 ms/div")
+        self._app.processEvents()
+        x0, x1 = win.view.viewRange()[0]
+        self.assertAlmostEqual(x1 - x0, 0.02, delta=0.002)
+        win.tb_cb.setCurrentText("1 ms/div")
+        self._app.processEvents()
+        x0, x1 = win.view.viewRange()[0]
+        self.assertAlmostEqual(x1 - x0, 0.01, delta=0.002)
 
     def test_launcher_rebuilds_with_bash(self):
         path = os.path.join(os.path.dirname(__file__), "..", "launch_scope.sh")

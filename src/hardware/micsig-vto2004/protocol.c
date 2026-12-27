@@ -919,8 +919,6 @@ static int commit_ch1_r164(const struct sr_dev_inst *sdi, uint16_t code)
 	struct dev_context *devc = sdi->priv;
 	struct vto_io_step steps[12];
 	uint8_t shift[VTO_CHANNELS];
-	uint32_t r12[4];
-	uint32_t r12_ch1;
 	unsigned n, i;
 	int ch;
 
@@ -934,16 +932,11 @@ static int commit_ch1_r164(const struct sr_dev_inst *sdi, uint16_t code)
 		const struct vto_io_step *s = &steps[i];
 
 		if (s->kind == VTO_STEP_WAIT) {
+			/* The V/div handshake leaves R12 at the init value.
+			 * Rewriting it here after every CH1 range change made
+			 * the displayed CH1 amplitude follow V/div on the
+			 * soak unit. Keep the wait, and do not touch R12. */
 			g_usleep(s->aux);
-			r12_ch1 = vto_ch1_r12_centered(devc->want[0].vdiv_idx);
-			r12[0] = r12_ch1;
-			r12[1] = 0x09140940u;
-			r12[2] = 0x090c184du;
-			r12[3] = 0x091c486cu;
-			if (send_fpga(sdi, 12, r12, 4) != SR_OK)
-				return SR_ERR_IO;
-			sr_info("CH1 R12 centered at 0x%08x so ADC bytes 0..255 map near counts -288..+288.",
-				r12_ch1);
 			continue;
 		}
 		if (s->kind == VTO_STEP_BYTES) {
@@ -1175,8 +1168,10 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 		 * is not labeled with the new short depth. 100000 stays a
 		 * legal length afterwards: the 0x0105 unit returns it on
 		 * the short depths. */
-		devc->depth_inflight = 4;
+		devc->depth_inflight = 1;
 		devc->stale_100k_drops = 0;
+		devc->learned_short_100k = 0;
+		devc->last_wave_len = 0;
 	}
 	if (devc->want[0].vdiv_idx != devc->prog[0].vdiv_idx)
 		devc->offset_state = 0;

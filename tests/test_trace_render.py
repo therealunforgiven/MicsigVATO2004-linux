@@ -250,7 +250,7 @@ class TraceRenderWindowTests(unittest.TestCase):
         self.addCleanup(view.close)
         curve = view.curves["CH1"]
         pen = curve.opts["pen"]
-        self.assertTrue(curve.opts.get("antialias"))
+        self.assertFalse(curve.opts.get("antialias"))
         self.assertTrue(curve.opts.get("clipToView"))
         self.assertTrue(pen.isCosmetic())
         self.assertAlmostEqual(pen.widthF(), CHANNEL_PEN_WIDTH)

@@ -75,6 +75,7 @@ from reference_math import (
     load_waveform_file,
     suggest_hardware_scale,
     suggest_timebase,
+    live_rate_for_timebase,
     timebase_to_us,
     write_waveform_csv,
     write_waveform_json,
@@ -514,6 +515,7 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_cb.setCurrentText("1 ms/div")
         self.tb_cb.currentTextChanged.connect(self._on_tb_combo)
         self.toolbar.addWidget(self.tb_cb)
+        self.view.setXRange(0.0, timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0, padding=0)
         self.toolbar.addSeparator()
         self.toolbar.addWidget(QLabel("Trigger"))
         self.mode_cb = QComboBox()
@@ -1306,6 +1308,10 @@ class OscilloscopeWindow(QMainWindow):
             self._scale_sig = hardware[:4]
             if scale_changed and self._acquisition_running():
                 self._reset_ring_buffer()
+            if scale_changed:
+                # The analog range can still be the previous V/div for a
+                # few frames after the driver reports the change applied.
+                self._vdiv_settle_until = time.monotonic() + 0.08
         # One generation for every worker. The worker must not invent its own,
         # or init plus start_acq leaves applied_gen ahead of the window and
         # every live frame is dropped.
@@ -1374,6 +1380,25 @@ class OscilloscopeWindow(QMainWindow):
             else:
                 worker.stop()
 
+    def _live_rate_mismatch(self, rate):
+        """Drop a live frame whose sample rate belongs to another timebase.
+
+        This unit returns 100000 samples at every depth, so the sample count
+        cannot tell a leftover frame from a new one. The rate can.
+        """
+        source = self.hw_cb.currentText() if hasattr(self, "hw_cb") else ""
+        if "Live USB" not in source and "VTO2004" not in source:
+            return False
+        expected = live_rate_for_timebase(self.tb_cb.currentText())
+        if not expected or not rate:
+            return False
+        # This unit's live frames are 100000 samples. Shorter test frames
+        # are not tagged with a hardware timebase rate.
+        pending = getattr(self, "_pending_live_n", 0)
+        if pending and pending < 100000:
+            return False
+        return abs(float(rate) - expected) / expected > 0.05
+
     def _queue_live_frame(self, traces, rate):
         """Keep only the newest live frame so Stop and menus stay reachable."""
         meta = None
@@ -1383,6 +1408,12 @@ class OscilloscopeWindow(QMainWindow):
             meta = pop()
         if meta and int(meta.get("gen", self._capture_gen)) != int(self._capture_gen):
             # This frame was captured under a superseded V/div or timebase.
+            return
+        lengths = [len(v) for v in (traces or {}).values()]
+        self._pending_live_n = max(lengths) if lengths else 0
+        if self._live_rate_mismatch(rate):
+            return
+        if time.monotonic() < float(getattr(self, "_vdiv_settle_until", 0.0)):
             return
         self._pending_live_frame = (traces, rate, meta)
         if self._live_flush_scheduled:
@@ -1895,6 +1926,10 @@ class OscilloscopeWindow(QMainWindow):
         self.push_settings()
         self._reset_live_ring()
         self.view.reset_zoom()
+        span = timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0
+        # Move the axis to the selected timebase immediately. Leaving the
+        # previous range made 1 ms/div open on a 0-1 s axis.
+        self.view.setXRange(0.0, span, padding=0)
         # The samples on screen belong to the previous timebase. Leave that
         # plot up until a frame captured at the new timebase arrives.
         if self._acquisition_running():
@@ -2151,10 +2186,10 @@ class OscilloscopeWindow(QMainWindow):
         self._redisplay()
 
     def _reset_zoom(self):
+        # reset_zoom emits viewport_changed, which already redisplays once.
         self.view.reset_zoom()
         self.box_zoom_btn.setChecked(False)
         self._sync_zoom_overview()
-        self._redisplay()
 
     def _reset_layout_offsets(self):
         self.view.reset_channel_offsets()

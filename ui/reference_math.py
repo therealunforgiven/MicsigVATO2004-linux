@@ -217,6 +217,40 @@ def choose_display_vdiv(peak_to_peak, steps=None):
     return values[-1]
 
 
+def live_rate_for_timebase(label):
+    """Sample rate this VTO2004 reports when a frame holds 100000 samples.
+
+    The soak unit returned 100000 samples at every timebase, so the rate is
+    acquisition_clock * 100000 / depth, capped at the acquisition clock.
+    """
+    text = str(label or "")
+    table = {
+        "1 us/div": 250_000_000.0,
+        "2 us/div": 250_000_000.0,
+        "10 us/div": 250_000_000.0,
+        "20 us/div": 250_000_000.0,
+        "50 us/div": 50_000_000.0,
+        "100 us/div": 50_000_000.0,
+        "200 us/div": 50_000_000.0,
+        "1 ms/div": 10_000_000.0,
+        "2 ms/div": 5_000_000.0,
+        "5 ms/div": 2_000_000.0,
+        "10 ms/div": 1_000_000.0,
+        "20 ms/div": 500_000.0,
+        "50 ms/div": 200_000.0,
+        "100 ms/div": 100_000.0,
+    }
+    if text in table:
+        return table[text]
+    if not text.endswith("/div") and (text + "/div") in table:
+        return table[text + "/div"]
+    compact = text.replace(" ", "")
+    for key, rate in table.items():
+        if key.replace(" ", "") == compact or key.replace(" ", "").replace("/div", "") == compact:
+            return rate
+    return 0.0
+
+
 def timebase_to_us(label):
     text = str(label).strip()
     number = float(text.split()[0])

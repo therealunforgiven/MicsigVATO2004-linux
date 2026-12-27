@@ -362,10 +362,11 @@ class WaveformView(pg.PlotWidget):
             else:
                 pen = _trace_pen(color, CHANNEL_PEN_WIDTH)
             kwargs = {"connect": "finite"} if name == "ERR" else {}
-            # Antialias the stroke only. Grid and axes stay unfiltered so the
-            # graticule does not go soft. clipToView skips off-screen segments.
+            # A live frame is already peak-detected to a screen budget.
+            # Antialiasing that stroke on the GUI thread is what turned a
+            # reset-zoom or offset repaint into a multi-hundred-millisecond stall.
             self.curves[name] = self.plot(
-                [], [], pen=pen, name=name, antialias=True, **kwargs
+                [], [], pen=pen, name=name, antialias=False, **kwargs
             )
             self.curves[name].setClipToView(True)
             self.curves[name].setZValue({"REFA": 3, "REFB": 3, "REF": 3, "MATH": 5, "ERR": 6}.get(name, 1))
@@ -1361,9 +1362,10 @@ class WaveformView(pg.PlotWidget):
 
             y_win = y
             dt = 1.0 / sample_rate if sample_rate > 0 else 2e-8
-            self._source_bank[name] = (None, np.array(y_win, dtype=np.float64, copy=True))
+            y_win = np.asarray(y_win, dtype=np.float64)
+            self._source_bank[name] = (None, y_win)
             y_meas, t_meas = self._zoom_slice_window(y_win, dt, span)
-            self._full_windows[name] = np.array(y_win, dtype=np.float64, copy=True)
+            self._full_windows[name] = y_win
             self._raw_windows[name] = y_meas
             self._channel_windows[name] = y_meas
             t, y_draw = self._display_series_times(y_meas, t_meas)

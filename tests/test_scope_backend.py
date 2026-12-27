@@ -643,6 +643,7 @@ class LiveStreamBehaviorTests(unittest.TestCase):
         self.assertIn("Calibration in use: factory.", body)
         self.assertNotIn("noise that should not be saved", body)
         self.assertTrue(calibration_log_path().endswith(os.path.join("micsig-scope", "calibration.log")))
+        self.assertIsNone(save_calibration_lines(text, path))
 
     def test_live_apply_keeps_the_child_and_advances_generation(self):
         tmp = tempfile.TemporaryDirectory()

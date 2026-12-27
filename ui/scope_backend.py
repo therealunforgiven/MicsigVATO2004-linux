@@ -35,6 +35,7 @@ _CAL_LOG_MARKERS = (
     "User calibration",
 )
 _CAL_LOG_LIMIT = 256 * 1024
+_LAST_CAL_SIGNATURE = None
 
 
 def calibration_log_path():
@@ -57,6 +58,11 @@ def save_calibration_lines(text, path=None):
     ]
     if not kept:
         return None
+    global _LAST_CAL_SIGNATURE
+    signature = tuple(kept)
+    if signature == _LAST_CAL_SIGNATURE:
+        return None
+    _LAST_CAL_SIGNATURE = signature
     path = path or calibration_log_path()
     folder = os.path.dirname(path)
     if folder:
@@ -268,8 +274,30 @@ class ScopeWorker(QThread):
         # The child only stores the request. Frames stay on the previous
         # generation until the driver reports that the hardware change landed.
         self._awaiting_apply = True
-        self._apply_deadline = time.monotonic() + 2.5
+        self._apply_deadline = time.monotonic() + self._apply_timeout_s()
         return True
+
+    def _apply_timeout_s(self):
+        """Wait long enough for the next frame on a slow timebase.
+
+        A 50 ms/div frame is about 0.5 s, and a live change also drops the
+        settle frames. A fixed 2.5 s deadline restarted capture while the
+        scope was still applying the change.
+        """
+        settings = self._settings_view()
+        label = str(settings.get("timebase") or "")
+        period = 0.05
+        digits = "".join(ch for ch in label if ch.isdigit() or ch == ".")
+        try:
+            value = float(digits) if digits else 1.0
+        except ValueError:
+            value = 1.0
+        if "ms" in label:
+            period = value * 10.0 / 1000.0
+        elif "us" in label or label.endswith("us") or "u" in label:
+            period = value * 10.0 / 1_000_000.0
+        # Frame period is about one screen. Allow several frames plus USB open.
+        return max(2.5, period * 8.0 + 1.5)
 
     def _note_live_apply(self, text):
         if not text:
@@ -543,7 +571,9 @@ class ScopeWorker(QThread):
             if not self.running or self._paused:
                 return emitted
             with self._meta_lock:
-                self._frame_meta.append(self._capture_meta())
+                meta = self._capture_meta()
+                meta["rate"] = float(rate)
+                self._frame_meta.append(meta)
             self.frame_ready.emit(traces, float(rate))
             emitted = "data"
             if cap.single:
@@ -698,7 +728,8 @@ class ScopeWorker(QThread):
                         same_channels = (
                             self._restart_signature() == getattr(self, "_active_restart", None)
                         )
-                        if same_channels and self._apply_live_settings(cap):
+                        single = (self._settings_view().get("device_mode") == "Single")
+                        if same_channels and not single and self._apply_live_settings(cap):
                             active = signature
                             self._active_sig = active
                             pending_sig = None
