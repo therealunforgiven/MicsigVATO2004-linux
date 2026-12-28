@@ -610,6 +610,21 @@ static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
 		factory = parsed;
 		got_factory = 1;
 		sr_info("Factory calibration EEPROM accepted.");
+		{
+			int log_ch, log_range;
+
+			for (log_ch = 0; log_ch < VTO_CHANNELS; log_ch++) {
+				for (log_range = 0; log_range < VTO_CAL_RANGES; log_range++) {
+					int ok = 0;
+					uint16_t code = vto_cal_r164(&parsed, log_ch,
+							log_range - VTO_CAL_DRIVER_BASE, &ok);
+
+					if (ok)
+						sr_info("Cal R164 CH%d range %d code 0x%04x.",
+							log_ch + 1, log_range, code);
+				}
+			}
+		}
 	} else {
 		sr_warn("Factory calibration EEPROM is absent or not a "
 			"valid block. Using verified defaults.");
@@ -635,6 +650,21 @@ static void read_eeprom(struct dev_context *devc, libusb_device_handle *hdl)
 	else if (devc->cal.source == VTO_CAL_USER)
 		sr_info("Calibration in use: user cells that have their "
 			"own coef; filler cells keep factory.");
+	{
+		int log_ch, log_range;
+
+		for (log_ch = 0; log_ch < VTO_CHANNELS; log_ch++) {
+			for (log_range = 0; log_range < VTO_CAL_RANGES; log_range++) {
+				int ok = 0;
+				uint16_t code = vto_cal_r164(&devc->cal, log_ch,
+						log_range - VTO_CAL_DRIVER_BASE, &ok);
+
+				if (ok)
+					sr_info("Cal merged CH%d range %d code 0x%04x.",
+						log_ch + 1, log_range, code);
+			}
+		}
+	}
 }
 
 static void release_usb(struct sr_dev_inst *sdi, int claimed)
@@ -781,6 +811,7 @@ init_regs:
 	if (stop_and_resync(sdi) != SR_OK)
 		goto err;
 	devc->ready = 1;
+	sr_info("micsig-vto2004 live-apply 1");
 	sr_info("Scope initialised and stopped. Acquisition sends Run.");
 	return SR_OK;
 
@@ -888,8 +919,6 @@ static int commit_ch1_r164(const struct sr_dev_inst *sdi, uint16_t code)
 	struct dev_context *devc = sdi->priv;
 	struct vto_io_step steps[12];
 	uint8_t shift[VTO_CHANNELS];
-	uint32_t r12[4];
-	uint32_t r12_ch1;
 	unsigned n, i;
 	int ch;
 
@@ -903,16 +932,11 @@ static int commit_ch1_r164(const struct sr_dev_inst *sdi, uint16_t code)
 		const struct vto_io_step *s = &steps[i];
 
 		if (s->kind == VTO_STEP_WAIT) {
+			/* The V/div handshake leaves R12 at the init value.
+			 * Rewriting it here after every CH1 range change made
+			 * the displayed CH1 amplitude follow V/div on the
+			 * soak unit. Keep the wait, and do not touch R12. */
 			g_usleep(s->aux);
-			r12_ch1 = vto_ch1_r12_centered(devc->want[0].vdiv_idx);
-			r12[0] = r12_ch1;
-			r12[1] = 0x09140940u;
-			r12[2] = 0x090c184du;
-			r12[3] = 0x091c486cu;
-			if (send_fpga(sdi, 12, r12, 4) != SR_OK)
-				return SR_ERR_IO;
-			sr_info("CH1 R12 centered at 0x%08x so ADC bytes 0..255 map near counts -288..+288.",
-				r12_ch1);
 			continue;
 		}
 		if (s->kind == VTO_STEP_BYTES) {
@@ -1106,7 +1130,7 @@ static int prog_r241(const struct sr_dev_inst *sdi)
 static int apply_settings(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc;
-	int ch, ret, live_dirty;
+	int ch, ret, live_dirty, depth_changed;
 
 	devc = sdi->priv;
 	/*
@@ -1117,6 +1141,7 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 	 */
 	live_dirty = devc->acq_state == VTO_ACQ_RUNNING &&
 			frontend_dirty(devc);
+	depth_changed = live_dirty && devc->depth_want != devc->depth_prog;
 	ret = prog_acquisition(sdi);
 	if (ret != SR_OK)
 		return ret;
@@ -1137,6 +1162,21 @@ static int apply_settings(const struct sr_dev_inst *sdi)
 		return ret;
 	if (live_dirty)
 		devc->settle_drop = vto_settle_drop_count(1, 1);
+	if (depth_changed) {
+		/* settle_drop covers the usual in-flight frames. A depth
+		 * change also discards a few more so a leftover 500k frame
+		 * is not labeled with the new short depth. 100000 stays a
+		 * legal length afterwards: the 0x0105 unit returns it on
+		 * the short depths. */
+		devc->depth_inflight = 2;
+		devc->stale_100k_drops = 0;
+		devc->learned_short_100k = 0;
+		devc->last_wave_len = 0;
+	}
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
+			devc->range_log_pending = 4;
+	}
 	if (devc->want[0].vdiv_idx != devc->prog[0].vdiv_idx)
 		devc->offset_state = 0;
 
@@ -1237,6 +1277,10 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		int16_t raw_min = 32767;
 		int16_t raw_max = -32768;
+		int64_t high_first = 0;
+		int64_t high_second = 0;
+		unsigned high_first_n = 0;
+		unsigned high_second_n = 0;
 		uint32_t r241[3];
 		double vdiv;
 
@@ -1255,17 +1299,105 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 				raw_min = s;
 			if (s > raw_max)
 				raw_max = s;
+			if (s > 20) {
+				if (i < n / 2) {
+					high_first += s;
+					high_first_n++;
+				} else {
+					high_second += s;
+					high_second_n++;
+				}
+			}
 		}
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
-		if (!vto_r241_words(ch, devc->want[ch].vdiv_idx, r241))
+		/* Scaling uses prog. want can already name the next range. */
+		vdiv = vdiv_volts(devc->prog[ch].vdiv_idx);
+		if (!vto_r241_words(ch, devc->prog[ch].vdiv_idx, r241))
 			r241[0] = r241[1] = r241[2] = 0;
-		sr_info("CH%d slot %d vdiv %.4g V probe %lu raw counts min %d max %d, "
+		sr_info("CH%d slot %d scale range %.4g V want %.4g V depth %" PRIu64
+			" probe %lu raw counts min %d max %d, "
 			"header ADC min %d max %d (bytes %u/%u), R241 0x%08x 0x%08x 0x%08x.",
-			ch + 1, slot, vdiv, (unsigned long)devc->want[ch].probe,
+			ch + 1, slot, vdiv, vdiv_volts(devc->want[ch].vdiv_idx),
+			devc->depth_prog, (unsigned long)devc->prog[ch].probe,
 			raw_min, raw_max,
 			info->adc_min[ch], info->adc_max[ch],
 			info->adc_min_byte[ch], info->adc_max_byte[ch],
 			r241[0], r241[1], r241[2]);
+		/* A 5 V or 2 V square on this unit stays inside about +/-90
+		 * counts. Soak 3's 10x history jump matched counts near 309
+		 * scaled as 5 V. Log that mismatch, and a mid-frame level
+		 * change, so the next run can tell a bad frame from a join. */
+		if (vdiv >= 2.0 && (raw_max > 220 || raw_min < -220))
+			sr_info("CH%d raw counts %d..%d do not match the %.4g V range.",
+				ch + 1, raw_min, raw_max, vdiv);
+		if (high_first_n > 8 && high_second_n > 8) {
+			int first_high = (int)(high_first / (int64_t)high_first_n);
+			int second_high = (int)(high_second / (int64_t)high_second_n);
+			int delta = first_high - second_high;
+
+			if (delta < 0)
+				delta = -delta;
+			if (delta > 25)
+				sr_info("CH%d level step inside the frame: high count %d then %d.",
+					ch + 1, first_high, second_high);
+		}
+	}
+}
+
+/* A level change inside a capture can be a real automotive signal.
+ * Log a suspicious step. Do not drop the frame for the waveform alone.
+ * Stale and transitional frames are already dropped above while settings
+ * settle, while a depth change is in flight, and while the front end is
+ * still dirty. */
+static void log_level_step(const struct sr_dev_inst *sdi,
+		const struct vto_frame_info *info, uint32_t n)
+{
+	struct dev_context *devc = sdi->priv;
+	int enabled[VTO_CHANNELS];
+	int ch, slot;
+	uint32_t i;
+
+	if (n < 64)
+		return;
+	for (ch = 0; ch < VTO_CHANNELS; ch++)
+		enabled[ch] = devc->want[ch].enabled;
+	for (ch = 0; ch < VTO_CHANNELS; ch++) {
+		int64_t high_first = 0;
+		int64_t high_second = 0;
+		unsigned high_first_n = 0;
+		unsigned high_second_n = 0;
+		int first_high, second_high, delta;
+
+		if (!devc->want[ch].enabled)
+			continue;
+		slot = vto_wave_slot(enabled, info->n_ch, ch);
+		if (slot < 0)
+			continue;
+		for (i = 0; i < n; i += 8) {
+			int16_t s;
+
+			if (vto_frame_read_sample(devc->framebuf, VTO_FRAME_BYTES,
+					slot, i, info->wave_len, &s) != 0)
+				break;
+			if (s <= 20)
+				continue;
+			if (i < n / 2) {
+				high_first += s;
+				high_first_n++;
+			} else {
+				high_second += s;
+				high_second_n++;
+			}
+		}
+		if (high_first_n < 8 || high_second_n < 8)
+			continue;
+		first_high = (int)(high_first / (int64_t)high_first_n);
+		second_high = (int)(high_second / (int64_t)high_second_n);
+		delta = first_high - second_high;
+		if (delta < 0)
+			delta = -delta;
+		if (delta > 25)
+			sr_info("CH%d level step inside the frame: high count %d then %d.",
+				ch + 1, first_high, second_high);
 	}
 }
 
@@ -1288,16 +1420,41 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			info.flags, info.wave_len);
 		return SR_OK;
 	}
+	/* A frame that arrives after want changed but before the front end
+	 * was reprogrammed still belongs to the previous range. Drop it
+	 * rather than scaling those counts with the new V/div. */
+	if (frontend_dirty(devc)) {
+		sr_info("Dropping a frame captured before the new settings were applied.");
+		return SR_OK;
+	}
 	/* Armed only by a setting write that happened while Run was active. */
 	if (devc->settle_drop > 0) {
 		devc->settle_drop--;
 		sr_info("Dropping a frame taken while settings settle.");
 		return SR_OK;
 	}
+	if (devc->depth_inflight > 0) {
+		devc->depth_inflight--;
+		sr_info("Dropping an in-flight frame after a depth change.");
+		return SR_OK;
+	}
 	if (info.sync != devc->frame_sync)
 		sr_dbg("Frame sync %u does not match last R240 counter %u.",
 			info.sync, devc->frame_sync);
 
+	/* 100000 is legitimate at 500k and on the 0x0105 short depths, so a
+	 * length mismatch alone is not enough to drop the frame. After a
+	 * live depth change the in-flight frames are already discarded.
+	 * A leftover 100000 frame is dropped only until this depth has
+	 * shown the length it actually delivers. */
+	if (!vto_keep_wave_len(info.wave_len, (uint32_t)devc->depth_prog,
+			devc->last_wave_len, devc->learned_short_100k,
+			&devc->stale_100k_drops, &devc->learned_short_100k)) {
+		sr_info("Dropping a leftover %u-sample frame after the depth change.",
+			info.wave_len);
+		return SR_OK;
+	}
+	devc->last_wave_len = info.wave_len;
 	rate = vto_delivered_hz(VTO_ACQ_HZ / (devc->r7_div_prog ? devc->r7_div_prog : 1u), (uint32_t)devc->depth_prog,
 			info.wave_len);
 	if (rate == 0)
@@ -1327,9 +1484,13 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
-	if (!devc->first_frame_logged) {
+	log_level_step(sdi, &info, n);
+
+	if (!devc->first_frame_logged || devc->range_log_pending > 0) {
 		log_first_frame(sdi, &info, n);
 		devc->first_frame_logged = 1;
+		if (devc->range_log_pending > 0)
+			devc->range_log_pending--;
 	}
 
 	if (devc->want[0].enabled && devc->offset_state < 4) {
@@ -1354,7 +1515,16 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			if (s > raw_max)
 				raw_max = s;
 		}
-		if (!vto_adc_zero_estimate(info.adc_min[0], info.adc_max[0],
+		/* A clipped or railed CH1 frame cannot locate 0 V. Moving R164
+		 * from that estimate is what left CH1 shifted or pinned. */
+		if (info.adc_min_byte[0] == 0 || info.adc_max_byte[0] == 255 ||
+				raw_min <= -30000 || raw_max >= 30000) {
+			sr_info("CH1 offset check skipped: frame is clipped "
+				"(raw %d..%d, header ADC bytes %u/%u).",
+				raw_min, raw_max, info.adc_min_byte[0],
+				info.adc_max_byte[0]);
+			devc->offset_state = 4;
+		} else if (!vto_adc_zero_estimate(info.adc_min[0], info.adc_max[0],
 				raw_min, raw_max, &zero)) {
 			sr_warn("CH1 offset check skipped: raw %d..%d, header ADC %d..%d (bytes %u/%u).",
 				raw_min, raw_max, info.adc_min[0], info.adc_max[0],
@@ -1425,14 +1595,17 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 		int wave_slot;
 		int ech;
 
-		if (!devc->want[ch].enabled)
+		if (!devc->prog[ch].enabled)
 			continue;
 		for (ech = 0; ech < VTO_CHANNELS; ech++)
-			enabled[ech] = devc->want[ech].enabled;
+			enabled[ech] = devc->prog[ech].enabled;
 		wave_slot = vto_wave_slot(enabled, info.n_ch, ch);
 		if (wave_slot < 0)
 			continue;
-		vdiv = vdiv_volts(devc->want[ch].vdiv_idx);
+		/* Scale with the range programmed for this capture. ``want`` can
+		 * already name the next V/div while these samples still belong
+		 * to the previous range. */
+		vdiv = vdiv_volts(devc->prog[ch].vdiv_idx);
 		{
 			for (i = 0; i < n; i++) {
 				int16_t s;
@@ -1444,11 +1617,11 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 					return SR_ERR_DATA;
 				}
 				devc->samples[i] = (float)vto_sample_to_volts(s, vdiv,
-						(double)devc->want[ch].probe);
+						(double)devc->prog[ch].probe);
 			}
 		}
 		send_analog(sdi, devc->ch[ch], devc->samples, n,
-				devc->want[ch].coupling);
+				devc->prog[ch].coupling);
 		slot++;
 	}
 	if (slot != info.n_ch)
@@ -1758,12 +1931,20 @@ static int frontend_dirty(const struct dev_context *devc)
 	div = step ? step->r7 : 1u;
 	if (div != devc->r7_div_prog)
 		return 1;
+	if (devc->src_want != devc->src_prog ||
+			devc->slope_want != devc->slope_prog ||
+			devc->mode_want != devc->mode_prog ||
+			devc->level_want != devc->level_prog ||
+			devc->level_set != devc->level_prog_set)
+		return 1;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
 		if (devc->want[ch].vdiv_idx != devc->prog[ch].vdiv_idx)
 			return 1;
 		if (devc->want[ch].coupling != devc->prog[ch].coupling)
 			return 1;
 		if (devc->want[ch].enabled != devc->prog[ch].enabled)
+			return 1;
+		if (devc->want[ch].probe != devc->prog[ch].probe)
 			return 1;
 	}
 	return 0;
@@ -1833,6 +2014,31 @@ static int receive_data(int fd, int revents, void *cb_data)
 	if (!hdl) {
 		devc->stop_requested = 1;
 		return TRUE;
+	}
+
+	/* Apply a live change only between frames. A partial EP6 read stays
+	 * in framebuf, and reprogramming mid-frame would mix two ranges. */
+	if (devc->piece == 0 && frontend_dirty(devc)) {
+		if (apply_settings(sdi) != SR_OK) {
+			sr_err("Could not apply a live setting change.");
+			devc->stop_requested = 1;
+			return TRUE;
+		}
+		/* Same latch acquisition_start uses after apply_settings. */
+		if (send_r240(sdi, 0x55, 0) != SR_OK) {
+			sr_err("Could not latch a live setting change.");
+			devc->stop_requested = 1;
+			return TRUE;
+		}
+		sr_info("Live settings applied.");
+		/* A V/div write ends in R240 0x33. Soak 3 then sat about 9 s
+		 * with no frames. The frame armed before that write is gone,
+		 * and 0x55 alone does not arm the next one. */
+		if (arm_next_frame(sdi) != SR_OK) {
+			sr_err("Could not re-arm after a live setting change.");
+			devc->stop_requested = 1;
+			return TRUE;
+		}
 	}
 
 	/* Parse EP4 instead of discarding it, then keep the endpoint empty. */

@@ -20,7 +20,7 @@ function New-ScopeShortcut([string]$LinkPath) {
     $shortcut.TargetPath = $Target
     $shortcut.WorkingDirectory = $Root
     $shortcut.WindowStyle = 1
-    $shortcut.Description = "Car & Computer Electric Diagnostic Oscilloscope"
+    $shortcut.Description = "Car Computer Electric Diagnostic Oscilloscope"
     $shortcut.IconLocation = "$Icon,0"
     $shortcut.Save()
 }

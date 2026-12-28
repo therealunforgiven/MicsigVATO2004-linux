@@ -767,25 +767,63 @@ SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth)
 SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 		uint32_t wave_len)
 {
-	uint64_t rate;
 	uint32_t expect;
 
 	if (!acq_hz || !depth || !wave_len)
 		return 0;
 	/*
-	 * A committed depth decimates to depth/5 samples. The 0x0105 unit
-	 * kept wave_len at 100000 for the short depths, and
-	 * acq * 100000 / depth then reported 500 MHz, 1 GHz and 10 GHz.
-	 * Never report a rate above the acquisition clock in that case.
+	 * A committed depth decimates to depth/5 samples, so the sample
+	 * rate is the acquisition clock / 5. The soak unit kept wave_len
+	 * at 100000 on the short depths. acq * 100000 / depth then
+	 * reported 500 MHz and above, and capping that at the clock
+	 * reported 50 MHz at 100 us/div. Soak 3 drew a 1 kHz square as
+	 * 5 kHz on that label: the 100000 samples were still spaced at
+	 * clock/5. Extra samples lengthen the record. They do not raise
+	 * the rate above the decimated clock.
 	 */
 	expect = depth / 5u;
-	if (!expect || wave_len > expect) {
-		if (wave_len >= depth)
-			return acq_hz;
-		rate = acq_hz * (uint64_t)wave_len / (uint64_t)depth;
-		return rate > acq_hz ? acq_hz : rate;
-	}
+	if (!expect || wave_len > expect)
+		return acq_hz / 5u;
 	return acq_hz * (uint64_t)wave_len / (uint64_t)depth;
+}
+
+SR_PRIV int vto_keep_wave_len(uint32_t wave_len, uint32_t depth,
+		uint32_t prev_len, int learned_100k, int *stale_drops,
+		int *learned_out)
+{
+	uint32_t expect;
+
+	if (learned_out)
+		*learned_out = learned_100k;
+	if (!wave_len || !depth)
+		return 1;
+	expect = depth / 5u;
+	if (!expect || wave_len == expect || wave_len == 1000u) {
+		if (stale_drops)
+			*stale_drops = 0;
+		return 1;
+	}
+	if (wave_len == 100000u) {
+		if (expect == 100000u || learned_100k) {
+			if (learned_out && expect != 100000u)
+				*learned_out = 1;
+			return 1;
+		}
+		/* One or two leftovers from the previous 500k depth. A third
+		 * 100000 frame means this unit delivers that length here. */
+		if (prev_len == 100000u && stale_drops && *stale_drops < 2) {
+			(*stale_drops)++;
+			return 0;
+		}
+		if (learned_out)
+			*learned_out = 1;
+		if (stale_drops)
+			*stale_drops = 0;
+		return 1;
+	}
+	/* An unfamiliar length is kept. Dropping it could silence a depth
+	 * whose delivered count is not depth/5. */
+	return 1;
 }
 
 SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
@@ -838,7 +876,48 @@ SR_PRIV int vto_settle_drop_count(int frontend_changed,
 {
 	if (!frontend_changed || !acquisition_running)
 		return 0;
-	return 3;
+	/* Soak 3 kept a first frame whose raw counts still belonged to the
+	 * previous range. Three drops were not enough on that transition. */
+	return 5;
+}
+
+SR_PRIV int vto_drop_level_step(int settings_settling, int level_changed)
+{
+	return settings_settling && level_changed;
+}
+
+SR_PRIV int vto_samples_have_level_step(const int16_t *samples, uint32_t n)
+{
+	int64_t high_first = 0;
+	int64_t high_second = 0;
+	unsigned high_first_n = 0;
+	unsigned high_second_n = 0;
+	uint32_t i;
+	int first_high, second_high, delta;
+
+	if (!samples || n < 64)
+		return 0;
+	for (i = 0; i < n; i += 8) {
+		int16_t s = samples[i];
+
+		if (s <= 20)
+			continue;
+		if (i < n / 2) {
+			high_first += s;
+			high_first_n++;
+		} else {
+			high_second += s;
+			high_second_n++;
+		}
+	}
+	if (high_first_n < 8 || high_second_n < 8)
+		return 0;
+	first_high = (int)(high_first / (int64_t)high_first_n);
+	second_high = (int)(high_second / (int64_t)high_second_n);
+	delta = first_high - second_high;
+	if (delta < 0)
+		delta = -delta;
+	return delta > 25;
 }
 
 SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,

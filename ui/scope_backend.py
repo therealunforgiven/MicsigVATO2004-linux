@@ -27,6 +27,107 @@ from vto_stream import VtoFrameParser
 
 RESTART_DEBOUNCE_S = 0.20
 
+_CAL_LOG_MARKERS = (
+    "Cal R164 ",
+    "Cal merged ",
+    "Calibration in use:",
+    "Factory calibration",
+    "User calibration",
+)
+_CAL_LOG_LIMIT = 256 * 1024
+_LAST_CAL_SIGNATURE = None
+
+
+def range_log_path():
+    """Sibling of the calibration log, with raw counts after each V/div change."""
+    return os.path.join(os.path.dirname(calibration_log_path()), "range.log")
+
+
+def calibration_log_path():
+    """File the UI writes driver calibration lines to after a hardware run."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "micsig-scope", "calibration.log")
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(state, "micsig-scope", "calibration.log")
+
+
+def save_calibration_lines(text, path=None):
+    """Append calibration stderr lines. Returns the path written, or None."""
+    if not text:
+        return None
+    kept = [
+        line.rstrip()
+        for line in str(text).splitlines()
+        if any(marker in line for marker in _CAL_LOG_MARKERS)
+    ]
+    if not kept:
+        return None
+    global _LAST_CAL_SIGNATURE
+    signature = tuple(kept)
+    if signature == _LAST_CAL_SIGNATURE:
+        return None
+    _LAST_CAL_SIGNATURE = signature
+    path = path or calibration_log_path()
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    block = "".join("%s %s\n" % (stamp, line) for line in kept)
+    try:
+        previous = ""
+        if os.path.isfile(path) and os.path.getsize(path) > _CAL_LOG_LIMIT:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                previous = fh.read()[-(_CAL_LOG_LIMIT // 2):]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(previous)
+                if previous and not previous.endswith("\n"):
+                    fh.write("\n")
+                fh.write(block)
+        else:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(block)
+    except OSError:
+        return None
+    return path
+
+
+def save_range_lines(text, path=None):
+    """Append raw-count lines that name the scale range and the requested range."""
+    if not text:
+        return None
+    kept = [
+        line.rstrip()
+        for line in str(text).splitlines()
+        if ("raw counts" in line and "scale range" in line)
+        or "do not match the" in line
+        or "level step inside the frame" in line
+    ]
+    if not kept:
+        return None
+    path = path or range_log_path()
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    block = "".join("%s %s\n" % (stamp, line) for line in kept)
+    try:
+        previous = ""
+        if os.path.isfile(path) and os.path.getsize(path) > _CAL_LOG_LIMIT:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                previous = fh.read()[-(_CAL_LOG_LIMIT // 2):]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(previous)
+                if previous and not previous.endswith("\n"):
+                    fh.write("\n")
+                fh.write(block)
+        else:
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(block)
+    except OSError:
+        return None
+    return path
+
 
 NO_USB_SCOPE_STATUS = "No USB scope found. Connect the VTO2004 or switch to Simulator."
 OPEN_USB_SCOPE_STATUS = "Could not open the USB scope. Reconnect it or switch to Simulator."
@@ -86,8 +187,19 @@ class ScopeWorker(QThread):
         self._active_sig = None
         self._proc = None
         self._stderr_hold = ""
+        self._cal_hold = ""
+        self.calibration_log = calibration_log_path()
+        self.range_log = range_log_path()
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
+        self._frame_meta = []
+        self.settings_gen = 0
+        self.applied_gen = 0
+        self._awaiting_apply = False
+        self._live_running_shown = False
+        self._apply_deadline = 0.0
+        self._live_apply_ok = None
         self._user_stop = False
         self.settings = {
             "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
@@ -117,6 +229,131 @@ class ScopeWorker(QThread):
     def update_settings(self, s):
         with self._settings_lock:
             self.settings.update(s)
+            if "capture_gen" in s:
+                self.settings_gen = int(s["capture_gen"])
+
+    def _sync_applied_gen(self):
+        """Advance the frame tag once the running capture matches current settings."""
+        if getattr(self, "_awaiting_apply", False):
+            return
+        self.applied_gen = int(self.settings_gen)
+
+    def _capture_meta(self):
+        settings = self._settings_view()
+        return {
+            "gen": int(self.applied_gen),
+            "vdiv": list(settings.get("vdiv") or []),
+            "timebase": settings.get("timebase"),
+        }
+
+    def pop_frame_meta(self):
+        with self._meta_lock:
+            if not self._frame_meta:
+                return None
+            return self._frame_meta.pop(0)
+
+    def _live_config_specs(self, settings=None):
+        """Config lists that can be applied without closing the USB session."""
+        args = self._build_args(settings)
+        specs = []
+        i = 0
+        while i < len(args):
+            if args[i] == "--config" and i + 1 < len(args):
+                specs.append(args[i + 1])
+                i += 2
+                continue
+            i += 1
+        mode = (settings or self._settings_view()).get("device_mode", "Off")
+        if mode in ("Off", "Auto"):
+            specs.append("device_mode=Auto")
+        return specs
+
+    def _restart_signature(self, settings=None):
+        """Channel enable and Single vs continuous still need a new process."""
+        settings = self._settings_view() if settings is None else settings
+        mode = settings.get("device_mode", "Off")
+        enabled = tuple(bool(v) for v in settings.get("enabled", []))
+        return (enabled, mode == "Single")
+
+    def _driver_supports_live_apply(self):
+        """Old prefix libraries store a live config and never reprogram the scope."""
+        if self._live_apply_ok is not None:
+            return self._live_apply_ok
+        roots = []
+        ld = self._env.get("LD_LIBRARY_PATH", "")
+        roots.extend(part for part in ld.split(os.pathsep) if part)
+        found = False
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            for dirpath, _dirs, files in os.walk(root):
+                for name in files:
+                    if "sigrok" not in name and "micsig" not in name:
+                        continue
+                    path = os.path.join(dirpath, name)
+                    try:
+                        with open(path, "rb") as fh:
+                            blob = fh.read()
+                    except OSError:
+                        continue
+                    if b"micsig-vto2004 live-apply" in blob:
+                        found = True
+                        break
+                if found:
+                    break
+            if found:
+                break
+        self._live_apply_ok = found
+        return found
+
+    def _apply_live_settings(self, cap):
+        if cap is None or not str(self._cli_bin).endswith("vto_stream.py"):
+            return False
+        if not self._driver_supports_live_apply():
+            return False
+        self._drop_buffered_frames(cap)
+        for spec in self._live_config_specs():
+            if not self._send_child(cap, "cfg " + spec):
+                return False
+        # The child only stores the request. Frames stay on the previous
+        # generation until the driver reports that the hardware change landed.
+        self._awaiting_apply = True
+        self._apply_deadline = time.monotonic() + self._apply_timeout_s()
+        return True
+
+    def _apply_timeout_s(self):
+        """Wait long enough for the next frame on a slow timebase.
+
+        A 50 ms/div frame is about 0.5 s, and a live change also drops the
+        settle frames. A fixed 2.5 s deadline restarted capture while the
+        scope was still applying the change.
+        """
+        settings = self._settings_view()
+        label = str(settings.get("timebase") or "")
+        period = 0.05
+        digits = "".join(ch for ch in label if ch.isdigit() or ch == ".")
+        try:
+            value = float(digits) if digits else 1.0
+        except ValueError:
+            value = 1.0
+        if "ms" in label:
+            period = value * 10.0 / 1000.0
+        elif "us" in label or label.endswith("us") or "u" in label:
+            period = value * 10.0 / 1_000_000.0
+        # Frame period is about one screen. Allow several frames plus USB open.
+        # Soak 4 timebase changes stored the live config, then timed out
+        # before the driver could apply it on the next frame. A restarted
+        # capture needs several seconds before that frame arrives.
+        return max(8.0, period * 8.0 + 1.5) + 0.25
+
+    def _note_live_apply(self, text):
+        if not text:
+            return None
+        if "live config failed" in text:
+            return "failed"
+        if "Live settings applied." in text:
+            return "applied"
+        return None
 
     def _settings_view(self):
         with self._settings_lock:
@@ -295,10 +532,15 @@ class ScopeWorker(QThread):
     def _close_capture(self, cap):
         if cap is None:
             return
+        # Ask the streamer to leave sr_session_run before SIGTERM. Trigger Off
+        # after Normal/Single restarts this child; a blocking USB wait must not
+        # pin the worker, and the GUI thread never joins this close.
+        self._send_child(cap, "quit")
         self._finish_proc(cap.proc)
-        for reader in cap.readers:
-            reader.join(timeout=2)
+        # Close pipes before join so a reader blocked in read() can exit.
         self._close_pipes(cap.proc)
+        for reader in cap.readers:
+            reader.join(timeout=0.4)
         with self._lock:
             if self._proc is cap.proc:
                 self._proc = None
@@ -375,6 +617,10 @@ class ScopeWorker(QThread):
                 continue
             if not self.running or self._paused:
                 return emitted
+            with self._meta_lock:
+                meta = self._capture_meta()
+                meta["rate"] = float(rate)
+                self._frame_meta.append(meta)
             self.frame_ready.emit(traces, float(rate))
             emitted = "data"
             if cap.single:
@@ -386,6 +632,18 @@ class ScopeWorker(QThread):
             self.status_changed.emit("Armed (Waiting for trigger...)")
             return True
         return waiting
+
+    def _note_calibration(self, text):
+        if not text:
+            return
+        self._cal_hold += text
+        lines = self._cal_hold.split("\n")
+        self._cal_hold = lines[-1]
+        chunk = "\n".join(lines[:-1])
+        saved = save_calibration_lines(chunk, self.calibration_log)
+        if saved:
+            self.calibration_log = saved
+        save_range_lines(chunk, getattr(self, "range_log", None))
 
     def _note_battery(self, text):
         if not text:
@@ -402,7 +660,11 @@ class ScopeWorker(QThread):
             self.battery_changed.emit(latest)
 
     def _report_exit(self, cap):
-        _fresh, tail = self._pull_stderr(cap)
+        fresh, tail = self._pull_stderr(cap)
+        if fresh:
+            self._note_calibration(fresh)
+        if self._cal_hold:
+            self._note_calibration("\n")
         lines = [
             line for line in tail.splitlines()
             if line.strip() and "VTO battery " not in line and "VTO charge byte=" not in line
@@ -454,9 +716,15 @@ class ScopeWorker(QThread):
                         self._paused = False
                     continue
                 if cap is None:
-                    self.status_changed.emit("Running (Live USB)")
+                    # Do not claim the scope is running before it opens.
+                    # A missing device reports "No USB scope found", and
+                    # that line has to stay until a frame actually arrives.
                     active = self._command_signature()
                     self._active_sig = active
+                    self._active_restart = self._restart_signature()
+                    self._awaiting_apply = False
+                    self.applied_gen = int(self.settings_gen)
+                    self._live_running_shown = False
                     try:
                         cap = self._open_capture(active)
                     except Exception as exc:
@@ -474,14 +742,42 @@ class ScopeWorker(QThread):
                     single_triggered = True
                     self.running = False
                     break
-                if kind == "data" and waiting:
+                if kind == "data":
                     waiting = False
-                    self.status_changed.emit("Running (Live USB)")
+                    # The first real frame is what makes the capture live.
+                    # Do not announce Running before a frame arrives, and
+                    # do not leave an older status on screen after it does.
+                    if not self._live_running_shown:
+                        self._live_running_shown = True
+                        self.status_changed.emit("Running (Live USB)")
                 fresh, _tail = self._pull_stderr(cap)
                 if fresh:
                     self._note_battery(fresh)
+                    self._note_calibration(fresh)
                     if "Waiting" in fresh:
                         waiting = self._note_waiting(fresh, waiting)
+                    note = self._note_live_apply(fresh)
+                    if note == "failed":
+                        self._awaiting_apply = False
+                        self._close_capture(cap)
+                        cap = None
+                        continue
+                    if note == "applied":
+                        self._awaiting_apply = False
+                        self.applied_gen = int(self.settings_gen)
+                if self._awaiting_apply and time.monotonic() >= self._apply_deadline:
+                    # One more stderr read: the confirmation can arrive in
+                    # the same slice that crosses the deadline.
+                    late, _tail = self._pull_stderr(cap)
+                    if late and self._note_live_apply(late) == "applied":
+                        self._awaiting_apply = False
+                        self.applied_gen = int(self.settings_gen)
+                        continue
+                    # The loaded driver never applied the live change.
+                    self._awaiting_apply = False
+                    self._close_capture(cap)
+                    cap = None
+                    continue
 
                 signature = self._command_signature()
                 if signature != active:
@@ -489,12 +785,30 @@ class ScopeWorker(QThread):
                         pending_sig = signature
                         pending_since = time.monotonic()
                     elif time.monotonic() - pending_since >= RESTART_DEBOUNCE_S:
+                        # V/div, timebase, and trigger stay on the open USB
+                        # session. Closing it for every click left the old
+                        # frame on screen for 10 s while the next open lost
+                        # the race with the following click.
+                        same_channels = (
+                            self._restart_signature() == getattr(self, "_active_restart", None)
+                        )
+                        # Entering or leaving Single still restarts: the child
+                        # is opened with --frames 1 or --continuous. A V/div
+                        # change while Single is already armed can stay on
+                        # the open session.
+                        if same_channels and self._apply_live_settings(cap):
+                            active = signature
+                            self._active_sig = active
+                            pending_sig = None
+                            pending_since = None
+                            continue
                         self._close_capture(cap)
                         cap = None
                         continue
                 else:
                     pending_sig = None
                     pending_since = None
+                    self._sync_applied_gen()
 
                 if cap.proc.poll() is not None:
                     for reader in cap.readers:

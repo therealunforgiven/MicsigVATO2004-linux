@@ -340,9 +340,11 @@ had been writing R7 first and then skipping it whenever the divider was already
 1, so the new R3 never committed. The commit order is now R3, R10, R4, R16,
 R11, and R7 last, including when the divider value does not change. Register 11
 stays 50000 at 500k and depth/20 otherwise. If a frame is still longer than
-`depth/5`, `vto_delivered_hz()` caps the reported rate at the acquisition clock
-(`250 MHz / R7`). That is what stopped 20 µs / 10 µs / 1 µs from being reported
-as 500 MHz, 1 GHz and 10 GHz.
+`depth/5`, those extra samples stay at the decimated rate, acquisition clock / 5.
+Soak 3 confirmed that at 100 µs/div: labeling the 100000-sample frame at the
+50 MHz clock drew a 1 kHz square as 5 kHz. The repo has no sample-spacing
+measurement for 50 µs/div or faster, so those rates use the same clock/5 rule
+and still need a hardware check.
 
 ## 8. Data frame layout (EP6 IN)
 
@@ -613,9 +615,9 @@ only the follow-ups below. They do not write the EEPROM and do not send
   leaves the FPGA running. Stop ends that free-run. The Run that follows arms
   one frame; Auto and Normal send Run again after each frame, and the host
   reads all 31 EP6 pieces before returning to the poll. See section 21.
-- Stream sample rate reported to sigrok is `acquisition × wave_len / depth`,
-  capped at the acquisition clock when `wave_len` exceeds `depth/5`
-  (50 MHz at the default 500k / 100000-sample frame). Volts use section 16.
+- Stream sample rate reported to sigrok is `acquisition × wave_len / depth`.
+  When `wave_len` exceeds `depth/5`, the rate stays at acquisition clock / 5.
+  At 100 µs/div that is 10 MHz, not the 50 MHz clock. Volts use section 16.
   Time/div from 1 µs to 100 ms follows section 7: register 7 is written
   after the depth registers, including when the divider stays 1.
 
