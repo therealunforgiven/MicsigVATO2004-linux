@@ -1343,10 +1343,12 @@ static void log_first_frame(const struct sr_dev_inst *sdi,
 	}
 }
 
-/* Soak 4 logged CH2 high counts jumping inside one frame after a V/div
- * change. That frame mixes two scales. Drop it instead of drawing the step.
- * A stride keeps the scan off the per-frame CPU path of every sample. */
-static int frame_has_level_step(const struct sr_dev_inst *sdi,
+/* A level change inside a capture can be a real automotive signal.
+ * Log a suspicious step. Do not drop the frame for the waveform alone.
+ * Stale and transitional frames are already dropped above while settings
+ * settle, while a depth change is in flight, and while the front end is
+ * still dirty. */
+static void log_level_step(const struct sr_dev_inst *sdi,
 		const struct vto_frame_info *info, uint32_t n)
 {
 	struct dev_context *devc = sdi->priv;
@@ -1355,7 +1357,7 @@ static int frame_has_level_step(const struct sr_dev_inst *sdi,
 	uint32_t i;
 
 	if (n < 64)
-		return 0;
+		return;
 	for (ch = 0; ch < VTO_CHANNELS; ch++)
 		enabled[ch] = devc->want[ch].enabled;
 	for (ch = 0; ch < VTO_CHANNELS; ch++) {
@@ -1394,9 +1396,9 @@ static int frame_has_level_step(const struct sr_dev_inst *sdi,
 		if (delta < 0)
 			delta = -delta;
 		if (delta > 25)
-			return 1;
+			sr_info("CH%d level step inside the frame: high count %d then %d.",
+				ch + 1, first_high, second_high);
 	}
-	return 0;
 }
 
 static int handle_frame(const struct sr_dev_inst *sdi)
@@ -1482,10 +1484,7 @@ static int handle_frame(const struct sr_dev_inst *sdi)
 			n = (uint32_t)(lim - have);
 	}
 
-	if (frame_has_level_step(sdi, &info, n)) {
-		sr_info("Dropping a frame whose level changed inside the capture.");
-		return SR_OK;
-	}
+	log_level_step(sdi, &info, n);
 
 	if (!devc->first_frame_logged || devc->range_log_pending > 0) {
 		log_first_frame(sdi, &info, n);

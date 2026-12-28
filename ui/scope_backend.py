@@ -197,6 +197,7 @@ class ScopeWorker(QThread):
         self.settings_gen = 0
         self.applied_gen = 0
         self._awaiting_apply = False
+        self._live_running_shown = False
         self._apply_deadline = 0.0
         self._live_apply_ok = None
         self._user_stop = False
@@ -723,6 +724,7 @@ class ScopeWorker(QThread):
                     self._active_restart = self._restart_signature()
                     self._awaiting_apply = False
                     self.applied_gen = int(self.settings_gen)
+                    self._live_running_shown = False
                     try:
                         cap = self._open_capture(active)
                     except Exception as exc:
@@ -740,9 +742,14 @@ class ScopeWorker(QThread):
                     single_triggered = True
                     self.running = False
                     break
-                if kind == "data" and waiting:
+                if kind == "data":
                     waiting = False
-                    self.status_changed.emit("Running (Live USB)")
+                    # The first real frame is what makes the capture live.
+                    # Do not announce Running before a frame arrives, and
+                    # do not leave an older status on screen after it does.
+                    if not self._live_running_shown:
+                        self._live_running_shown = True
+                        self.status_changed.emit("Running (Live USB)")
                 fresh, _tail = self._pull_stderr(cap)
                 if fresh:
                     self._note_battery(fresh)

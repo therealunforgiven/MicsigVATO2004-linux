@@ -511,6 +511,37 @@ class SoakRegressionTests(unittest.TestCase):
         win.view.t2_line.setValue(t2 + 0.001)
         self.assertTrue(win.view.t2_line.movable)
 
+    def test_ruler_placement_uses_zoomed_and_panned_edge_times(self):
+        win = self._window()
+        rate = 2_000_000.0
+        n = 100_000
+        t = np.arange(n) / rate
+        wave = np.where((t * 200.0) % 1.0 < 0.5, 5.0, 0.0).astype(np.float32)
+        win.tb_cb.setCurrentText("5 ms/div")
+        win.on_frame({"CH1": wave}, rate)
+        win.zoom_slider.setValue(400)
+        win.view.set_zoom_fractions(0.20, 0.70)
+        win._redisplay()
+        self.assertTrue(win.view.time_viewport.is_zoomed())
+        times = np.asarray(win.view._channel_times["CH1"], dtype=np.float64)
+        y = np.asarray(win.view._channel_windows["CH1"], dtype=np.float64)
+        self.assertGreater(float(times[0]), 0.0)
+        win.act_rulers.setChecked(True)
+        self.assertTrue(win.view.place_rulers_on_edges("CH1", 4, rising=True))
+        lo, hi = win.view._robust_rails(y)
+        mid = 0.5 * (lo + hi)
+        hyst = max(0.05 * (hi - lo), 0.02)
+        low = y < (mid - hyst)
+        high = y > (mid + hyst)
+        decisive = np.flatnonzero(low | high)
+        state_high = high[decisive]
+        crossings = decisive[1:][state_high[1:] & ~state_high[:-1]]
+        self.assertGreaterEqual(len(crossings), 4)
+        self.assertAlmostEqual(float(win.view.t1_line.value()), float(times[int(crossings[0])]), places=6)
+        self.assertAlmostEqual(float(win.view.t2_line.value()), float(times[int(crossings[3])]), places=6)
+        # Index times would start at zero and miss the zoomed window.
+        self.assertGreater(float(win.view.t1_line.value()), float(crossings[0]) / rate + 0.001)
+
     def test_launcher_rebuilds_with_bash(self):
         path = os.path.join(os.path.dirname(__file__), "..", "launch_scope.sh")
         with open(path, encoding="utf-8") as fh:

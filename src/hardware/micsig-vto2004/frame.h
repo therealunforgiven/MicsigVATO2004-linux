@@ -379,6 +379,13 @@ SR_PRIV int vto_next_arm_param(int mode);
 SR_PRIV int vto_settle_drop_count(int frontend_changed,
 		int acquisition_running);
 /*
+ * A level change inside a capture can be a real signal: a ramp, a load
+ * step, or a PWM burst starting. Drop that frame only while settings are
+ * still settling. Otherwise keep it and let the caller log the step.
+ */
+SR_PRIV int vto_drop_level_step(int settings_settling, int level_changed);
+SR_PRIV int vto_samples_have_level_step(const int16_t *samples, uint32_t n);
+/*
  * Register 48, four words. Word 0 stays 0x0000f000. slope_mode is word 1
  * bits 20-21: 0 rising, 1 falling, 2 either. source is 0..3 (CH1..CH4)
  * in word 1 bits 12-14. normal sets word 1 bit 15 (1 = Normal, 0 = Auto).

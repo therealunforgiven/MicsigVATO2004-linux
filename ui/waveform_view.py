@@ -345,6 +345,7 @@ class WaveformView(pg.PlotWidget):
         self._channel_confidence = {}
         self._raw_traces = {}
         self._raw_windows = {}
+        self._channel_times = {}
         self._zero_markers = {}
         view = self.getViewBox()
         view.setMouseEnabled(x=False, y=False)
@@ -474,12 +475,11 @@ class WaveformView(pg.PlotWidget):
     def place_rulers_on_edges(self, channel, count, rising=True):
         """Put T1 on the first edge and T2 on the Nth edge of one channel."""
         window = self._channel_windows.get(channel)
-        if window is None or len(window) < 8:
+        times = self._channel_times.get(channel)
+        if window is None or times is None or len(window) < 8 or len(times) != len(window):
             return False
         y = np.asarray(window, dtype=np.float64).reshape(-1)
-        dt = float(self._display_dt or 0.0)
-        if dt <= 0:
-            return False
+        times = np.asarray(times, dtype=np.float64).reshape(-1)
         lo, hi = self._robust_rails(y)
         span = hi - lo
         if span < 0.05:
@@ -499,8 +499,10 @@ class WaveformView(pg.PlotWidget):
         count = max(2, min(8, int(count)))
         if len(crossings) < count:
             return False
-        t0 = float(crossings[0]) * dt
-        t1 = float(crossings[count - 1]) * dt
+        # The window is the zoomed, panned slice. Its times are the display
+        # times, which do not start at zero once the view is zoomed.
+        t0 = float(times[int(crossings[0])])
+        t1 = float(times[int(crossings[count - 1])])
         self.t1_line.setValue(t0)
         self.t2_line.setValue(t1)
         self.set_rulers_visible(True)
@@ -1398,6 +1400,7 @@ class WaveformView(pg.PlotWidget):
         traces = traces or {}
         self._raw_traces = traces
         self._channel_windows = {}
+        self._channel_times = {}
         self._raw_windows = {}
         self._full_windows = {}
         self._source_bank = {}
@@ -1444,6 +1447,7 @@ class WaveformView(pg.PlotWidget):
             self._full_windows[name] = y_win
             self._raw_windows[name] = y_meas
             self._channel_windows[name] = y_meas
+            self._channel_times[name] = t_meas
             t, y_draw = self._display_series_times(y_meas, t_meas)
             y_draw = apply_display_offset(y_draw, self.layout.offset(name))
             self.curves[name].setData(t, y_draw)

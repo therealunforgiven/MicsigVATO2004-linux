@@ -1223,6 +1223,28 @@ int main(void)
 			vto_sample_to_volts(67, 5.0, 1.0), 67.0 * 5.0 / 55.0);
 	}
 
+	{
+		int16_t samples[128];
+		uint32_t i;
+
+		/* A load step: low plateau, then a higher plateau. That is a
+		 * real waveform, not a reason to drop the frame. */
+		for (i = 0; i < 128; i++)
+			samples[i] = (i < 64) ? 40 : 80;
+		expect_int("legitimate level change detected",
+			vto_samples_have_level_step(samples, 128), 1);
+		expect_int("legitimate level change is kept",
+			vto_drop_level_step(0, 1), 0);
+		expect_int("settling frame with a level step may drop",
+			vto_drop_level_step(1, 1), 1);
+		expect_int("steady frame is not a level step",
+			vto_samples_have_level_step(samples, 0), 0);
+		for (i = 0; i < 128; i++)
+			samples[i] = 55;
+		expect_int("steady high level is not a step",
+			vto_samples_have_level_step(samples, 128), 0);
+	}
+
 	test_battery();
 
 	if (g_failed) {

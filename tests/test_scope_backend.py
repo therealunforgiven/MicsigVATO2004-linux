@@ -279,6 +279,40 @@ class StopCaptureTests(unittest.TestCase):
         after = statuses[statuses.index(NO_USB_SCOPE_STATUS) + 1:]
         self.assertNotIn("Running (Live USB)", after)
 
+    def test_running_status_waits_for_the_first_live_frame(self):
+        payload = encode_vto_frame(
+            [("CH1", np.array([0.0, 1.0, 0.0, 1.0], dtype="<f4"))],
+            1_000_000,
+        )
+        script = self._script(
+            """
+            import sys, time
+            time.sleep(0.3)
+            sys.stdout.buffer.write(%r)
+            sys.stdout.buffer.flush()
+            time.sleep(2)
+            """
+            % payload
+        )
+        worker = ScopeWorker()
+        worker._cli_bin = script
+        worker.update_settings({"device_mode": "Auto", "timebase": "1ms"})
+        statuses = []
+        frames = []
+        _connect(worker.status_changed, statuses.append)
+        _connect(worker.frame_ready, lambda traces, rate: frames.append(rate))
+        worker.running = True
+        worker.start()
+        self.addCleanup(lambda: worker.isRunning() and (worker.stop(), worker.wait(2000)))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and "Running (Live USB)" not in statuses:
+            time.sleep(0.02)
+        worker.stop()
+        self.assertTrue(worker.wait(2000))
+        self.assertTrue(frames)
+        self.assertIn("Running (Live USB)", statuses)
+        self.assertNotIn(NO_USB_SCOPE_STATUS, statuses)
+
     def test_source_switch_does_not_wait_out_sigrok(self):
         log = tempfile.NamedTemporaryFile(prefix="sigrok-sleep-", delete=False)
         log.close()

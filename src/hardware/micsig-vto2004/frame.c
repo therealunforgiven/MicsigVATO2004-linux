@@ -881,6 +881,45 @@ SR_PRIV int vto_settle_drop_count(int frontend_changed,
 	return 5;
 }
 
+SR_PRIV int vto_drop_level_step(int settings_settling, int level_changed)
+{
+	return settings_settling && level_changed;
+}
+
+SR_PRIV int vto_samples_have_level_step(const int16_t *samples, uint32_t n)
+{
+	int64_t high_first = 0;
+	int64_t high_second = 0;
+	unsigned high_first_n = 0;
+	unsigned high_second_n = 0;
+	uint32_t i;
+	int first_high, second_high, delta;
+
+	if (!samples || n < 64)
+		return 0;
+	for (i = 0; i < n; i += 8) {
+		int16_t s = samples[i];
+
+		if (s <= 20)
+			continue;
+		if (i < n / 2) {
+			high_first += s;
+			high_first_n++;
+		} else {
+			high_second += s;
+			high_second_n++;
+		}
+	}
+	if (high_first_n < 8 || high_second_n < 8)
+		return 0;
+	first_high = (int)(high_first / (int64_t)high_first_n);
+	second_high = (int)(high_second / (int64_t)high_second_n);
+	delta = first_high - second_high;
+	if (delta < 0)
+		delta = -delta;
+	return delta > 25;
+}
+
 SR_PRIV void vto_trigger_regs(uint32_t out[4], int source, int slope_mode,
 		int normal)
 {
