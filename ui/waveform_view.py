@@ -437,6 +437,9 @@ class WaveformView(pg.PlotWidget):
         self.t2_line = pg.InfiniteLine(pos=0.0015, angle=90, movable=True, pen=ruler_pen, label="T2")
         self._ruler_mode = "time"
         self._degree_items = []
+        self._stay_with_zoom = False
+        self._ruler_frac = None
+        self._applying_ruler_follow = False
         self.v1_line = pg.InfiniteLine(pos=0.0, angle=0, movable=True, pen=ruler_pen, label="V1")
         self.v2_line = pg.InfiniteLine(pos=2.0, angle=0, movable=True, pen=ruler_pen, label="V2")
         for ruler in (self.t1_line, self.t2_line, self.v1_line, self.v2_line):
@@ -506,7 +509,88 @@ class WaveformView(pg.PlotWidget):
         self.t1_line.setValue(t0)
         self.t2_line.setValue(t1)
         self.set_rulers_visible(True)
+        if self._stay_with_zoom:
+            self._capture_ruler_fractions()
         return True
+
+    def set_stay_with_zoom(self, enabled):
+        """Keep T1 and T2 on their times, or move them with the zoom window."""
+        enabled = bool(enabled)
+        if enabled:
+            self._bring_rulers_into_view()
+            self._stay_with_zoom = True
+            self._capture_ruler_fractions()
+            self._emit_rulers()
+            return
+        self._stay_with_zoom = False
+        self._ruler_frac = None
+
+    def follow_zoom_viewport(self):
+        """Move T1 and T2 with the visible window while Stay with zoom is on."""
+        if not self._stay_with_zoom or self._ruler_frac is None:
+            return
+        if not self.t1_line.isVisible():
+            return
+        t0 = float(self.time_viewport.t0)
+        span = float(self.time_viewport.span)
+        f1, f2 = self._ruler_frac
+        self._applying_ruler_follow = True
+        try:
+            self.t1_line.setValue(t0 + f1 * span)
+            self.t2_line.setValue(t0 + f2 * span)
+        finally:
+            self._applying_ruler_follow = False
+
+    def _capture_ruler_fractions(self):
+        t0 = float(self.time_viewport.t0)
+        span = float(self.time_viewport.span)
+        if span <= 0:
+            self._ruler_frac = (0.25, 0.75)
+            return
+        self._ruler_frac = (
+            (float(self.t1_line.value()) - t0) / span,
+            (float(self.t2_line.value()) - t0) / span,
+        )
+
+    def _bring_rulers_into_view(self):
+        """If either time ruler is outside the visible window, bring both in."""
+        t0 = float(self.time_viewport.t0)
+        t1 = float(self.time_viewport.t1)
+        span = t1 - t0
+        if span <= 0:
+            return
+        a = float(self.t1_line.value())
+        b = float(self.t2_line.value())
+        if t0 <= a <= t1 and t0 <= b <= t1:
+            return
+        lo, hi = (a, b) if a <= b else (b, a)
+        inset = 0.02 * span
+        usable0 = t0 + inset
+        usable1 = t1 - inset
+        usable = max(usable1 - usable0, span * 0.5)
+        width = hi - lo
+        if 0 < width <= usable:
+            if lo < usable0:
+                shift = usable0 - lo
+                lo += shift
+                hi += shift
+            elif hi > usable1:
+                shift = hi - usable1
+                lo -= shift
+                hi -= shift
+        else:
+            lo = usable0 + 0.20 * usable
+            hi = usable0 + 0.80 * usable
+        self._applying_ruler_follow = True
+        try:
+            if a <= b:
+                self.t1_line.setValue(lo)
+                self.t2_line.setValue(hi)
+            else:
+                self.t1_line.setValue(hi)
+                self.t2_line.setValue(lo)
+        finally:
+            self._applying_ruler_follow = False
 
     def _clear_degree_ticks(self):
         for item in self._degree_items:
@@ -824,6 +908,8 @@ class WaveformView(pg.PlotWidget):
         dt = abs(float(self.t2_line.value()) - float(self.t1_line.value()))
         hz = (1.0 / dt) if dt > 1e-12 else 0.0
         self._refresh_degree_ticks()
+        if self._stay_with_zoom and not self._applying_ruler_follow:
+            self._capture_ruler_fractions()
         self.rulers_moved.emit(dv, dt, hz)
 
     def _visible_y_range(self):
@@ -1025,6 +1111,7 @@ class WaveformView(pg.PlotWidget):
             self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
         else:
             self.setXRange(0.0, span, padding=0)
+        self.follow_zoom_viewport()
         if dragging:
             # A live frame must not slide the screen under the mouse while the
             # trigger line is held; the new range applies after release.
@@ -1226,16 +1313,19 @@ class WaveformView(pg.PlotWidget):
         self.time_viewport.reset()
         span = float(getattr(self, "_screen_span", self.time_viewport.full_span) or self.time_viewport.full_span)
         self.setXRange(0.0, span, padding=0)
+        self.follow_zoom_viewport()
         self.viewport_changed.emit()
 
     def zoom_at_view(self, center, factor):
         self.time_viewport.zoom_at(center, factor)
         self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        self.follow_zoom_viewport()
         self.viewport_changed.emit()
 
     def pan_view(self, delta):
         self.time_viewport.pan(delta)
         self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        self.follow_zoom_viewport()
         self.viewport_changed.emit()
 
     def set_zoom_factor(self, factor):
@@ -1245,6 +1335,7 @@ class WaveformView(pg.PlotWidget):
             self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
         else:
             self.setXRange(self.time_viewport.full_t0, self.time_viewport.full_t1, padding=0)
+        self.follow_zoom_viewport()
         self.viewport_changed.emit()
 
     def set_zoom_fractions(self, frac0, frac1):
@@ -1254,6 +1345,7 @@ class WaveformView(pg.PlotWidget):
             self.time_viewport.full_t0 + float(frac1) * span,
         )
         self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+        self.follow_zoom_viewport()
         self.viewport_changed.emit()
 
     def _view_xy(self, event):
@@ -1305,6 +1397,7 @@ class WaveformView(pg.PlotWidget):
             self.time_viewport.t0, self.time_viewport.t1 = t0, t1
             self.time_viewport.pan(x0 - x)
             self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+            self.follow_zoom_viewport()
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -1317,6 +1410,7 @@ class WaveformView(pg.PlotWidget):
             if abs(x - x0) > 1e-15:
                 self.time_viewport.box(x0, x)
                 self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)
+                self.follow_zoom_viewport()
                 self.viewport_changed.emit()
             event.accept()
             return

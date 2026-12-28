@@ -485,6 +485,14 @@ class OscilloscopeWindow(QMainWindow):
         self.ruler_mode.setToolTip("Degree modes divide the T1–T2 span for cam and crank.")
         self.ruler_mode.currentIndexChanged.connect(self._on_ruler_mode)
         ruler_row.addWidget(self.ruler_mode)
+        self.ruler_stay_zoom = QCheckBox("Stay with zoom")
+        self.ruler_stay_zoom.setChecked(False)
+        self.ruler_stay_zoom.setToolTip(
+            "Off: T1 and T2 stay on the waveform times. "
+            "On: T1 and T2 move with the zoomed time window."
+        )
+        self.ruler_stay_zoom.toggled.connect(self._on_ruler_stay_zoom)
+        ruler_row.addWidget(self.ruler_stay_zoom)
         ruler_row.addStretch(1)
         self.ruler_bar.setVisible(False)
         lay.addWidget(self.ruler_bar)
@@ -2059,6 +2067,9 @@ class OscilloscopeWindow(QMainWindow):
     def _on_ruler_mode(self, _index=0):
         self.view.set_ruler_mode(self.ruler_mode.currentData())
 
+    def _on_ruler_stay_zoom(self, on):
+        self.view.set_stay_with_zoom(bool(on))
+
     def _place_rulers(self):
         channel = self.ruler_channel.currentText()
         rising = self.ruler_edge.currentText() == "Rising"
@@ -2288,6 +2299,9 @@ class OscilloscopeWindow(QMainWindow):
     def _on_viewport_changed(self):
         self._sync_zoom_overview()
         self._redisplay()
+        # Redisplay can rescale the time window. Follow after that so T1
+        # and T2 land on the window the user is actually looking at.
+        self.view.follow_zoom_viewport()
 
     def _reset_zoom(self):
         # reset_zoom emits viewport_changed, which already redisplays once.

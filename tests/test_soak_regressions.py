@@ -542,6 +542,103 @@ class SoakRegressionTests(unittest.TestCase):
         # Index times would start at zero and miss the zoomed window.
         self.assertGreater(float(win.view.t1_line.value()), float(crossings[0]) / rate + 0.001)
 
+    def _ruler_window(self):
+        win = self._window()
+        rate = 2_000_000.0
+        n = 100_000
+        t = np.arange(n) / rate
+        wave = np.where((t * 200.0) % 1.0 < 0.5, 5.0, 0.0).astype(np.float32)
+        win.tb_cb.setCurrentText("5 ms/div")
+        win.on_frame({"CH1": wave}, rate)
+        win.act_rulers.setChecked(True)
+        win.view.t1_line.setValue(0.010)
+        win.view.t2_line.setValue(0.025)
+        return win
+
+    def test_rulers_stay_pinned_when_stay_with_zoom_is_off(self):
+        win = self._ruler_window()
+        self.assertFalse(win.ruler_stay_zoom.isChecked())
+        win.view.set_zoom_fractions(0.40, 0.70)
+        win._redisplay()
+        self.assertAlmostEqual(float(win.view.t1_line.value()), 0.010, places=6)
+        self.assertAlmostEqual(float(win.view.t2_line.value()), 0.025, places=6)
+
+    def test_stay_with_zoom_moves_rulers_and_updates_readouts(self):
+        win = self._ruler_window()
+        win.ruler_mode.setCurrentIndex(win.ruler_mode.findData("720"))
+        win.ruler_stay_zoom.setChecked(True)
+        t0 = float(win.view.time_viewport.t0)
+        span = float(win.view.time_viewport.span)
+        f1 = (float(win.view.t1_line.value()) - t0) / span
+        f2 = (float(win.view.t2_line.value()) - t0) / span
+        win.view.set_zoom_fractions(0.20, 0.50)
+        win._redisplay()
+        new_t0 = float(win.view.time_viewport.t0)
+        new_span = float(win.view.time_viewport.span)
+        self.assertAlmostEqual(float(win.view.t1_line.value()), new_t0 + f1 * new_span, places=6)
+        self.assertAlmostEqual(float(win.view.t2_line.value()), new_t0 + f2 * new_span, places=6)
+        dt = abs(float(win.view.t2_line.value()) - float(win.view.t1_line.value()))
+        self.assertIn(f"{dt * 1000:.3f} ms", win._rulers)
+        self.assertIn("720°", win._rulers)
+        marks = [float(item.value()) for item in win.view._degree_items]
+        self.assertTrue(marks)
+        self.assertGreaterEqual(min(marks), min(win.view.t1_line.value(), win.view.t2_line.value()) - 1e-9)
+        self.assertLessEqual(max(marks), max(win.view.t1_line.value(), win.view.t2_line.value()) + 1e-9)
+        win.view.set_zoom_fractions(0.45, 0.75)
+        win._redisplay()
+        moved_t0 = float(win.view.time_viewport.t0)
+        moved_span = float(win.view.time_viewport.span)
+        self.assertAlmostEqual(float(win.view.t1_line.value()), moved_t0 + f1 * moved_span, places=6)
+        self.assertAlmostEqual(float(win.view.t2_line.value()), moved_t0 + f2 * moved_span, places=6)
+
+    def test_stay_with_zoom_brings_offscreen_rulers_into_view(self):
+        win = self._ruler_window()
+        win.view.set_zoom_fractions(0.60, 0.90)
+        win._redisplay()
+        t0 = float(win.view.time_viewport.t0)
+        t1 = float(win.view.time_viewport.t1)
+        self.assertLess(float(win.view.t2_line.value()), t0)
+        win.ruler_stay_zoom.setChecked(True)
+        self.assertGreaterEqual(float(win.view.t1_line.value()), t0)
+        self.assertLessEqual(float(win.view.t1_line.value()), t1)
+        self.assertGreaterEqual(float(win.view.t2_line.value()), t0)
+        self.assertLessEqual(float(win.view.t2_line.value()), t1)
+
+    def test_stay_with_zoom_keeps_drag_and_place_then_pins_when_turned_off(self):
+        win = self._ruler_window()
+        win.ruler_stay_zoom.setChecked(True)
+        win.view.set_zoom_fractions(0.10, 0.60)
+        win._redisplay()
+        win.view.t1_line.setValue(float(win.view.time_viewport.t0) + 0.004)
+        win.view.t2_line.setValue(float(win.view.time_viewport.t0) + 0.012)
+        t0 = float(win.view.time_viewport.t0)
+        span = float(win.view.time_viewport.span)
+        f1 = (float(win.view.t1_line.value()) - t0) / span
+        f2 = (float(win.view.t2_line.value()) - t0) / span
+        win.view.set_zoom_fractions(0.30, 0.80)
+        win._redisplay()
+        new_t0 = float(win.view.time_viewport.t0)
+        new_span = float(win.view.time_viewport.span)
+        self.assertAlmostEqual(float(win.view.t1_line.value()), new_t0 + f1 * new_span, places=6)
+        self.assertAlmostEqual(float(win.view.t2_line.value()), new_t0 + f2 * new_span, places=6)
+        win.ruler_channel.setCurrentText("CH1")
+        win.ruler_edges.setValue(4)
+        win._place_rulers()
+        placed_t1 = float(win.view.t1_line.value())
+        placed_t2 = float(win.view.t2_line.value())
+        self.assertGreaterEqual(placed_t1, float(win.view.time_viewport.t0) - 1e-9)
+        self.assertLessEqual(placed_t2, float(win.view.time_viewport.t1) + 1e-9)
+        win.view.set_zoom_fractions(0.15, 0.65)
+        win._redisplay()
+        self.assertNotAlmostEqual(float(win.view.t1_line.value()), placed_t1, places=5)
+        win.ruler_stay_zoom.setChecked(False)
+        pinned_t1 = float(win.view.t1_line.value())
+        pinned_t2 = float(win.view.t2_line.value())
+        win.view.set_zoom_fractions(0.50, 0.90)
+        win._redisplay()
+        self.assertAlmostEqual(float(win.view.t1_line.value()), pinned_t1, places=6)
+        self.assertAlmostEqual(float(win.view.t2_line.value()), pinned_t2, places=6)
+
     def test_launcher_rebuilds_with_bash(self):
         path = os.path.join(os.path.dirname(__file__), "..", "launch_scope.sh")
         with open(path, encoding="utf-8") as fh:
