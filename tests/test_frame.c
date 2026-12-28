@@ -432,7 +432,36 @@ int main(void)
 	expect_int("settle clean", vto_settle_drop_count(0, 0), 0);
 	expect_int("settle pre-run vdiv", vto_settle_drop_count(1, 0), 0);
 	expect_int("settle mid-run idle", vto_settle_drop_count(0, 1), 0);
-	expect_int("settle mid-run dirty", vto_settle_drop_count(1, 1), 3);
+	expect_int("settle mid-run dirty", vto_settle_drop_count(1, 1), 5);
+	{
+		int stale = 0;
+		int learned = 0;
+
+		expect_int("500k keeps 100000",
+			vto_keep_wave_len(100000, 500000, 0, 0, &stale, &learned), 1);
+		expect_int("50k keeps depth/5",
+			vto_keep_wave_len(10000, 50000, 100000, 0, &stale, &learned), 1);
+		stale = 0;
+		learned = 0;
+		expect_int("short depth drops first leftover 100000",
+			vto_keep_wave_len(100000, 50000, 100000, 0, &stale, &learned), 0);
+		expect_int("short depth drops second leftover 100000",
+			vto_keep_wave_len(100000, 50000, 100000, 0, &stale, &learned), 0);
+		expect_int("short depth then keeps a unit that returns 100000",
+			vto_keep_wave_len(100000, 50000, 100000, 0, &stale, &learned), 1);
+		expect_int("learned short 100000", learned, 1);
+		expect_int("learned unit keeps later 100000",
+			vto_keep_wave_len(100000, 2500, 100000, 1, &stale, &learned), 1);
+		expect_int("depth 20k keeps 1000",
+			vto_keep_wave_len(1000, 20000, 0, 0, &stale, &learned), 1);
+		expect_int("unknown length is kept",
+			vto_keep_wave_len(12345, 50000, 0, 0, &stale, &learned), 1);
+		learned = 0;
+		stale = 0;
+		expect_int("first short-depth 100000 is kept",
+			vto_keep_wave_len(100000, 50000, 0, 0, &stale, &learned), 1);
+		expect_int("first short-depth 100000 is learned", learned, 1);
+	}
 	/*
 	 * Stop ends the replay's free-running Run. The next Run arms one
 	 * frame; Auto and Normal have to send 0x11/1 again, Single 0x11/2.
@@ -674,25 +703,25 @@ int main(void)
 		expect_int("delivered 100ms",
 			vto_delivered_hz(250000000ull / 500u, 500000, 100000),
 			100000ull);
-		/* FPGA kept wave_len 100000. Do not report 500 MHz..10 GHz. */
-		expect_int("cap 20us",
+		/* FPGA kept wave_len 100000. Samples stay at clock/5. */
+		expect_int("short 20us",
 			vto_delivered_hz(250000000ull, 50000, 100000),
-			250000000ull);
-		expect_int("cap 10us",
+			50000000ull);
+		expect_int("short 10us",
 			vto_delivered_hz(250000000ull, 25000, 100000),
-			250000000ull);
-		expect_int("cap 2us",
+			50000000ull);
+		expect_int("short 2us",
 			vto_delivered_hz(250000000ull, 5000, 100000),
-			250000000ull);
-		expect_int("cap 1us",
+			50000000ull);
+		expect_int("short 1us",
 			vto_delivered_hz(250000000ull, 2500, 100000),
-			250000000ull);
-		expect_int("cap 50us",
+			50000000ull);
+		expect_int("short 50us",
 			vto_delivered_hz(250000000ull / 5u, 25000, 100000),
-			250000000ull / 5u);
-		expect_int("cap 100us",
+			10000000ull);
+		expect_int("short 100us",
 			vto_delivered_hz(250000000ull / 5u, 50000, 100000),
-			250000000ull / 5u);
+			10000000ull);
 		expect_int("20us when depth stuck",
 			vto_delivered_hz(250000000ull, 50000, 10000),
 			50000000ull);
@@ -1192,6 +1221,28 @@ int main(void)
 			vto_sample_to_volts(670, 5.0, 1.0), 670.0 * 5.0 / 55.0);
 		expect_near("ch3 5V if probe 10",
 			vto_sample_to_volts(67, 5.0, 1.0), 67.0 * 5.0 / 55.0);
+	}
+
+	{
+		int16_t samples[128];
+		uint32_t i;
+
+		/* A load step: low plateau, then a higher plateau. That is a
+		 * real waveform, not a reason to drop the frame. */
+		for (i = 0; i < 128; i++)
+			samples[i] = (i < 64) ? 40 : 80;
+		expect_int("legitimate level change detected",
+			vto_samples_have_level_step(samples, 128), 1);
+		expect_int("legitimate level change is kept",
+			vto_drop_level_step(0, 1), 0);
+		expect_int("settling frame with a level step may drop",
+			vto_drop_level_step(1, 1), 1);
+		expect_int("steady frame is not a level step",
+			vto_samples_have_level_step(samples, 0), 0);
+		for (i = 0; i < 128; i++)
+			samples[i] = 55;
+		expect_int("steady high level is not a step",
+			vto_samples_have_level_step(samples, 128), 0);
 	}
 
 	test_battery();

@@ -1,4 +1,4 @@
-# Micsig VTO2004 / VATO2004 Driver & Car & Computer Diagnostic Oscilloscope Suite
+# Micsig VTO2004 / VATO2004 Driver & Car Computer Electric Diagnostic Oscilloscope Suite
 
 Open-source `libsigrok` driver (`micsig-vto2004`) paired with a **PyQt6 + PyQtGraph** 4-channel automotive and HVAC diagnostic oscilloscope interface for Linux.
 

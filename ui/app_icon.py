@@ -13,6 +13,10 @@ _UI_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSET_DIR = os.path.join(_UI_DIR, "assets")
 ICON_PNG_NAME = "car-computer-scope.png"
 ICON_ICO_NAME = "car-computer-scope.ico"
+LOGO_PNG_NAME = "cce-logo-transparent.png"
+MARK_PNG_NAME = "cce-icon-light.png"
+BRAND_NAME = "Car Computer Electric"
+BRAND_TAGLINE = "Think Different"
 
 
 def icon_png_path():
@@ -21,6 +25,14 @@ def icon_png_path():
 
 def icon_ico_path():
     return os.path.join(ASSET_DIR, ICON_ICO_NAME)
+
+
+def logo_png_path():
+    return os.path.join(ASSET_DIR, LOGO_PNG_NAME)
+
+
+def mark_png_path():
+    return os.path.join(ASSET_DIR, MARK_PNG_NAME)
 
 
 def apply_windows_app_id():

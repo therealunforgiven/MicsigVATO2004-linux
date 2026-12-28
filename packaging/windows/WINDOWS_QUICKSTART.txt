@@ -1,4 +1,4 @@
-Car & Computer Electric - Diagnostic Oscilloscope (Windows x64)
+Car Computer Electric - Diagnostic Oscilloscope (Windows x64)
 ===============================================================
 
 This zip is a portable Windows package. The built-in Simulator and

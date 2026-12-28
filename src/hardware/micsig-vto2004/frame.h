@@ -321,6 +321,19 @@ SR_PRIV void vto_cal_merge(struct vto_cal *dst, const struct vto_cal *factory,
 SR_PRIV uint32_t vto_r11_for_depth(uint32_t depth);
 SR_PRIV uint64_t vto_delivered_hz(uint64_t acq_hz, uint32_t depth,
 		uint32_t wave_len);
+/*
+ * 1 if this wave_len can belong to the programmed depth.
+ * depth/5 is the usual length, 1000 was seen at depth 1k and 20k, and
+ * 100000 is both the 500k length and the short-depth length on the
+ * 0x0105 unit. A leftover 100000 frame after a switch away from 500k
+ * is dropped only while learned_100k is clear and fewer than two such
+ * frames have already been dropped. A unit that keeps returning 100000
+ * is then accepted, so a valid depth cannot drop every frame.
+ * *stale_drops and *learned_100k are updated when those pointers are set.
+ */
+SR_PRIV int vto_keep_wave_len(uint32_t wave_len, uint32_t depth,
+		uint32_t prev_len, int learned_100k, int *stale_drops,
+		int *learned_out);
 SR_PRIV uint32_t vto_r240_pack(unsigned counter, unsigned command,
 		unsigned param);
 /*
@@ -365,6 +378,13 @@ SR_PRIV int vto_next_arm_param(int mode);
  */
 SR_PRIV int vto_settle_drop_count(int frontend_changed,
 		int acquisition_running);
+/*
+ * A level change inside a capture can be a real signal: a ramp, a load
+ * step, or a PWM burst starting. Drop that frame only while settings are
+ * still settling. Otherwise keep it and let the caller log the step.
+ */
+SR_PRIV int vto_drop_level_step(int settings_settling, int level_changed);
+SR_PRIV int vto_samples_have_level_step(const int16_t *samples, uint32_t n);
 /*
  * Register 48, four words. Word 0 stays 0x0000f000. slope_mode is word 1
  * bits 20-21: 0 rising, 1 falling, 2 either. source is 0..3 (CH1..CH4)

@@ -211,7 +211,8 @@ class SimulatorWorker(QThread):
         return {"CH1": sq, "CH2": z, "CH3": z, "CH4": z}, rate
 
     def run(self):
-        self._quit = False
+        # A shutdown that arrives before this thread enters run() must stick.
+        # Clearing _quit here used to drop that request and leave the thread alive.
         while not self._quit:
             if not self.running:
                 self.msleep(15)

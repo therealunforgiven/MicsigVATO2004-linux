@@ -10,7 +10,7 @@ import time
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
-from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
+from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
@@ -75,17 +76,36 @@ from reference_math import (
     load_waveform_file,
     suggest_hardware_scale,
     suggest_timebase,
+    live_rate_for_timebase,
     timebase_to_us,
     write_waveform_csv,
     write_waveform_json,
     write_waveform_npz,
 )
-from app_icon import apply_app_icon, apply_window_icon, apply_windows_app_id
+from app_icon import (
+    BRAND_NAME,
+    BRAND_TAGLINE,
+    apply_app_icon,
+    apply_window_icon,
+    apply_windows_app_id,
+    logo_png_path,
+    mark_png_path,
+)
+from math_channels import MATH_OPS, OP_LABELS, MathChannelSpec, spec_from_legacy_mode
+from viewport import slider_to_zoom_factor, zoom_factor_to_slider
+from zoom_overview import ZoomOverviewBar
 from battery_gauge import (
+    CRITICAL_PCT,
     GAUGE_HEIGHT,
+    LOCKED_NOTICE_LIMIT,
+    WARNING_PCT,
     BatteryBorderGauge,
     BatteryWarningState,
+    battery_blocks_run,
     critical_warning_text,
+    run_locked_notice_text,
+    run_locked_status_text,
+    warning_text,
 )
 from driver_api import (
     SOURCE_HANTEK,
@@ -141,7 +161,10 @@ QMenuBar { background: #161B22; color: #E6EDF3; }
 QMenuBar::item:selected { background: #1F6FEB; }
 QMenu { background: #161B22; color: #E6EDF3; border: 1px solid #30363D; }
 QMenu::item:selected { background: #1F6FEB; }
-QToolBar { background: #161B22; border-bottom: 1px solid #30363D; spacing: 6px; padding: 2px; }
+QToolBar { background: #161B22; border-bottom: 1px solid #30363D; spacing: 2px; padding: 1px; }
+QToolBar QPushButton { padding: 4px 7px; }
+QToolBar QComboBox, QToolBar QLineEdit { padding: 2px 4px; }
+QToolBar QLabel { padding: 0 1px; }
 QDockWidget { color: #E6EDF3; font-weight: bold; }
 QDockWidget::title { background: #21262D; padding: 6px; border: 1px solid #30363D; }
 QStatusBar { background: #0D1117; color: #C9D1D9; }
@@ -172,6 +195,10 @@ the decoder table, reference / auto-verify, the graphing meter, and the test gui
 Rulers, the grid, Hi-Res Display, and the timebase + pan strip remember with the window.
 The live trace uses peak-detect drawing so a narrow spike stays visible. <b>Hi-Res Display</b>
 is an optional display-only per-pixel average; measurements and saved captures stay on the raw samples.
+Mouse-wheel zooms time, Shift-drag or <b>Box Zoom</b> selects a window, drag pans when zoomed, and
+<b>Reset Zoom</b> restores the full timebase. Color-coded zero markers on the left gutter drag a
+channel up or down for display only; Alt-drag a trace to do the same. Measurements and math stay
+on the calibrated samples. <b>Reset Layout / Offsets</b> or a double-click on a marker snaps zeros back.
 The Trigger dropdown starts at <b>Off</b> (free-run) and the orange TRIG line stays hidden until
 Auto, Normal, or Single is selected.</p>
 <h3>Tests</h3>
@@ -212,7 +239,7 @@ class OscilloscopeWindow(QMainWindow):
     def __init__(self, settings=None, user_test_dir=None):
         super().__init__()
         self.setAcceptDrops(True)
-        self.setWindowTitle("Car & Computer Electric — Diagnostic Oscilloscope")
+        self.setWindowTitle("Car Computer Electric — Think Different — Diagnostic Oscilloscope")
         apply_window_icon(self)
         self.resize(1360, 820)
         self.setStyleSheet(_STYLE)
@@ -222,19 +249,25 @@ class OscilloscopeWindow(QMainWindow):
         self._active_test = None
         self._sim_signal = "cal"
         self._math_mode = "Off"
+        self._math_spec = MathChannelSpec(enabled=False)
         self._compare_preset = "Off"
         self._in_compare_set = False
         self._decoder = "Off"
         self._decoder_baud = None
+        self._trigger_mode_busy = False
+        self._trigger_settings_pending = False
         self._pan_follow = True
         self._last_traces = None
         self._last_rate = 0.0
-        self._usb_hw_sig = None
+        self._shown_capture = None
         self._pending_live_frame = None
         self._live_flush_scheduled = False
+        self._capture_gen = 0
+        self._capture_vdiv = None
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_rate = 0.0
+        self._ring_vdiv = None
         self._ring_dir = None
         self._readout = "Ready — choose a test or press Run"
         self._bus = "Decoder off"
@@ -272,8 +305,13 @@ class OscilloscopeWindow(QMainWindow):
         self._secondary_timer.setInterval(33)
         self._secondary_timer.timeout.connect(self._paint_secondary_views)
         self._secondary_timer.start()
-        self._battery_warn = BatteryWarningState()
+        self._battery_warn = BatteryWarningState(WARNING_PCT)
+        self._battery_crit = BatteryWarningState(CRITICAL_PCT)
         self._battery_dlg = None
+        self._battery_dlg_stage = None
+        self._last_battery = None
+        self._battery_recheck = False
+        self._battery_lock_notices = 0
 
         self._docks = {}
         self._build_central()
@@ -307,6 +345,9 @@ class OscilloscopeWindow(QMainWindow):
         self.view = WaveformView()
         self.view.trigger_dragged.connect(self._on_trigger_dragged)
         self.view.rulers_moved.connect(self._on_rulers_moved)
+        self.view.viewport_changed.connect(self._on_viewport_changed)
+        self.view.layout_changed.connect(self._on_layout_changed)
+        self.view.channel_activated.connect(self._on_channel_activated)
         lay.addWidget(self.view, stretch=1)
         self.stacked_view = StackedLaneView()
         self.split_view = SplitBankView()
@@ -314,6 +355,87 @@ class OscilloscopeWindow(QMainWindow):
         self.split_view.hide()
         lay.addWidget(self.stacked_view, stretch=1)
         lay.addWidget(self.split_view, stretch=1)
+
+        self.zoom_bar = QWidget()
+        zoom_row = QHBoxLayout(self.zoom_bar)
+        zoom_row.setContentsMargins(0, 0, 0, 0)
+        zoom_row.addWidget(QLabel("Zoom"))
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setObjectName("zoomSlider")
+        self.zoom_slider.setRange(0, 1000)
+        self.zoom_slider.setValue(0)
+        self.zoom_slider.setToolTip("Left is 1.0x (full capture). Slide right to zoom in.")
+        self.zoom_slider.valueChanged.connect(self._on_zoom_slider)
+        zoom_row.addWidget(self.zoom_slider, stretch=1)
+        self.zoom_readout = QLabel("1.0x")
+        self.zoom_readout.setMinimumWidth(52)
+        self.zoom_readout.setToolTip("Current time zoom. 1.0x is the full capture.")
+        zoom_row.addWidget(self.zoom_readout)
+        zoom_row.addWidget(QLabel("Pan"))
+        self.zoom_overview = ZoomOverviewBar()
+        self.zoom_overview.window_changed.connect(self._on_overview_window)
+        zoom_row.addWidget(self.zoom_overview, stretch=1)
+        self.box_zoom_btn = QPushButton("Box Zoom")
+        self.box_zoom_btn.setCheckable(True)
+        self.box_zoom_btn.setToolTip("Drag a time window on the plot. Shift-drag also box-zooms.")
+        self.box_zoom_btn.toggled.connect(self.view.set_box_zoom)
+        zoom_row.addWidget(self.box_zoom_btn)
+        self.reset_zoom_btn = QPushButton("Reset Zoom")
+        self.reset_zoom_btn.setToolTip("Restore the full timebase window")
+        self.reset_zoom_btn.clicked.connect(self._reset_zoom)
+        zoom_row.addWidget(self.reset_zoom_btn)
+        self.reset_layout_btn = QPushButton("Reset Layout / Offsets")
+        self.reset_layout_btn.setToolTip("Snap every channel zero-marker back to 0. Double-click a marker to reset one channel.")
+        self.reset_layout_btn.clicked.connect(self._reset_layout_offsets)
+        zoom_row.addWidget(self.reset_layout_btn)
+        lay.addWidget(self.zoom_bar)
+
+        self.math_bar = QWidget()
+        math_row = QHBoxLayout(self.math_bar)
+        math_row.setContentsMargins(0, 0, 0, 0)
+        self.math_enable = QCheckBox("Math")
+        self.math_enable.setStyleSheet("color: #E040FB; font-weight: bold;")
+        self.math_enable.toggled.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_enable)
+        self.math_op_cb = QComboBox()
+        for op in MATH_OPS:
+            self.math_op_cb.addItem(OP_LABELS[op], op)
+        self.math_op_cb.currentIndexChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_op_cb)
+        self.math_src_a = QComboBox()
+        self.math_src_b = QComboBox()
+        for name in ("CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7", "CH8"):
+            self.math_src_a.addItem(name)
+            self.math_src_b.addItem(name)
+        self.math_src_a.setCurrentText("CH1")
+        self.math_src_b.setCurrentText("CH2")
+        self.math_src_a.currentTextChanged.connect(self._on_math_bar_changed)
+        self.math_src_b.currentTextChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_src_a)
+        math_row.addWidget(self.math_src_b)
+        math_row.addWidget(QLabel("a"))
+        self.math_scale = QDoubleSpinBox()
+        self.math_scale.setRange(-1e6, 1e6)
+        self.math_scale.setDecimals(4)
+        self.math_scale.setValue(1.0)
+        self.math_scale.valueChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_scale)
+        math_row.addWidget(QLabel("b"))
+        self.math_offset = QDoubleSpinBox()
+        self.math_offset.setRange(-1e6, 1e6)
+        self.math_offset.setDecimals(4)
+        self.math_offset.setValue(0.0)
+        self.math_offset.valueChanged.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_offset)
+        self.math_unit = QLineEdit("V")
+        self.math_unit.setMaximumWidth(56)
+        self.math_unit.setToolTip("Unit label for a·CHx + b (A, PSI, V, …)")
+        self.math_unit.editingFinished.connect(self._on_math_bar_changed)
+        math_row.addWidget(self.math_unit)
+        self.math_readout = QLabel("Math off")
+        self.math_readout.setStyleSheet("color: #E040FB;")
+        math_row.addWidget(self.math_readout, stretch=1)
+        lay.addWidget(self.math_bar)
 
         self.pan_bar = QWidget()
         row = QHBoxLayout(self.pan_bar)
@@ -335,6 +457,46 @@ class OscilloscopeWindow(QMainWindow):
         row.addWidget(self.pan_readout)
         lay.addWidget(self.pan_bar)
 
+        self.ruler_bar = QWidget()
+        ruler_row = QHBoxLayout(self.ruler_bar)
+        ruler_row.setContentsMargins(0, 0, 0, 0)
+        ruler_row.addWidget(QLabel("Rulers"))
+        self.ruler_channel = QComboBox()
+        for name in ("CH1", "CH2", "CH3", "CH4"):
+            self.ruler_channel.addItem(name)
+        self.ruler_channel.setCurrentText("CH1")
+        ruler_row.addWidget(self.ruler_channel)
+        self.ruler_edge = QComboBox()
+        self.ruler_edge.addItems(["Rising", "Falling"])
+        ruler_row.addWidget(self.ruler_edge)
+        ruler_row.addWidget(QLabel("Edges"))
+        self.ruler_edges = QSpinBox()
+        self.ruler_edges.setRange(2, 8)
+        self.ruler_edges.setValue(4)
+        self.ruler_edges.setToolTip("Place T1 and T2 across this many edges. Type 2 to 8.")
+        ruler_row.addWidget(self.ruler_edges)
+        self.ruler_place_btn = QPushButton("Place T1–T2")
+        self.ruler_place_btn.clicked.connect(self._place_rulers)
+        ruler_row.addWidget(self.ruler_place_btn)
+        self.ruler_mode = QComboBox()
+        self.ruler_mode.addItem("Time", "time")
+        self.ruler_mode.addItem("180°", "180")
+        self.ruler_mode.addItem("720°", "720")
+        self.ruler_mode.setToolTip("Degree modes divide the T1–T2 span for cam and crank.")
+        self.ruler_mode.currentIndexChanged.connect(self._on_ruler_mode)
+        ruler_row.addWidget(self.ruler_mode)
+        self.ruler_stay_zoom = QCheckBox("Stay with zoom")
+        self.ruler_stay_zoom.setChecked(False)
+        self.ruler_stay_zoom.setToolTip(
+            "Off: T1 and T2 stay on the waveform times. "
+            "On: T1 and T2 move with the zoomed time window."
+        )
+        self.ruler_stay_zoom.toggled.connect(self._on_ruler_stay_zoom)
+        ruler_row.addWidget(self.ruler_stay_zoom)
+        ruler_row.addStretch(1)
+        self.ruler_bar.setVisible(False)
+        lay.addWidget(self.ruler_bar)
+
     def _build_toolbar(self):
         self.toolbar = QToolBar("Main")
         self.toolbar.setObjectName("MainToolbar")
@@ -346,6 +508,22 @@ class OscilloscopeWindow(QMainWindow):
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("stopBtn")
         self.stop_btn.clicked.connect(self.stop_acq)
+        self.brand_badge = QLabel()
+        self.brand_badge.setObjectName("brandBadge")
+        self.brand_badge.setToolTip(f"{BRAND_NAME} — {BRAND_TAGLINE}")
+        mark = mark_png_path()
+        if os.path.isfile(mark):
+            pix = QPixmap(mark)
+            if not pix.isNull():
+                self.brand_badge.setPixmap(pix.scaledToHeight(18, Qt.TransformationMode.SmoothTransformation))
+        self.brand_badge.setContentsMargins(0, 0, 0, 0)
+        self.toolbar.addWidget(self.brand_badge)
+        tag = QLabel(BRAND_TAGLINE)
+        self.brand_tagline = tag
+        tag.setObjectName("brandTagline")
+        tag.setStyleSheet("color: #67E8F9; font-weight: bold; font-size: 12px; padding: 0 2px;")
+        self.toolbar.addWidget(tag)
+        self.toolbar.addSeparator()
         self.toolbar.addWidget(self.run_btn)
         self.toolbar.addWidget(self.stop_btn)
         self.toolbar.addSeparator()
@@ -372,14 +550,16 @@ class OscilloscopeWindow(QMainWindow):
                 action.setVisible(False)
                 btn.hide()
         self.toolbar.addSeparator()
-        self.toolbar.addWidget(QLabel(" Timebase "))
+        self.toolbar.addWidget(QLabel("Timebase"))
         self.tb_cb = QComboBox()
         self.tb_cb.addItems(list(TIMEBASE_LABELS))
+        self.tb_cb.setMaximumWidth(92)
         self.tb_cb.setCurrentText("1 ms/div")
         self.tb_cb.currentTextChanged.connect(self._on_tb_combo)
         self.toolbar.addWidget(self.tb_cb)
+        self.view.setXRange(0.0, timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0, padding=0)
         self.toolbar.addSeparator()
-        self.toolbar.addWidget(QLabel(" Trigger "))
+        self.toolbar.addWidget(QLabel("Trigger"))
         self.mode_cb = QComboBox()
         self.mode_cb.addItems(["Off", "Auto", "Normal", "Single"])
         self.mode_cb.setCurrentText("Off")
@@ -390,7 +570,7 @@ class OscilloscopeWindow(QMainWindow):
         self.auto_scale_btn.setToolTip("Fit the vertical grid to the enabled channels")
         self.auto_scale_btn.clicked.connect(self.auto_scale)
         self.toolbar.addWidget(self.auto_scale_btn)
-        self.toolbar.addWidget(QLabel(" V/div "))
+        self.toolbar.addWidget(QLabel("V/div"))
         self.screen_vdiv_cb = QComboBox()
         self.screen_vdiv_cb.setToolTip(
             "On-screen vertical zoom. Does not change the hardware V/div sent to the scope."
@@ -398,23 +578,29 @@ class OscilloscopeWindow(QMainWindow):
         self.screen_vdiv_cb.addItem("Auto")
         for _value, label in DISPLAY_VDIV_STEPS:
             self.screen_vdiv_cb.addItem(label)
+        self.screen_vdiv_cb.setMaximumWidth(92)
         self.screen_vdiv_cb.setCurrentText("Auto")
         self.screen_vdiv_cb.currentTextChanged.connect(self._on_screen_vdiv)
         self.toolbar.addWidget(self.screen_vdiv_cb)
         self._screen_vdiv = None
         self.toolbar.addSeparator()
-        load_ref = QPushButton("Load Waveform")
+        load_ref = QPushButton("Load")
         load_ref.setToolTip("Load one or two reference waveforms (.csv, .npz, .json)")
         load_ref.clicked.connect(self._load_ref_dialog)
         self.toolbar.addWidget(load_ref)
-        clear_ref = QPushButton("Clear Refs")
+        clear_ref = QPushButton("Clear")
         clear_ref.setToolTip("Remove Ref A and Ref B")
         clear_ref.clicked.connect(self._clear_reference)
         self.toolbar.addWidget(clear_ref)
-        self.toolbar.addWidget(QLabel(" Compare "))
+        self.toolbar.addWidget(QLabel("Compare"))
         self.compare_preset_tb = QComboBox()
         self.compare_preset_tb.setObjectName("comparePresetToolbar")
         self.compare_preset_tb.addItems(list(COMPARE_PRESETS))
+        self.compare_preset_tb.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.compare_preset_tb.setMinimumContentsLength(8)
+        self.compare_preset_tb.setMaximumWidth(124)
         self.compare_preset_tb.setToolTip(COMPARE_PRESET_TIPS["Off"])
         self.compare_preset_tb.currentTextChanged.connect(self._set_compare_preset)
         self.toolbar.addWidget(self.compare_preset_tb)
@@ -520,7 +706,7 @@ class OscilloscopeWindow(QMainWindow):
         lay = QVBoxLayout(inner)
         self.src_cb = QComboBox()
         self.src_cb.addItems(["CH1", "CH2", "CH3", "CH4"])
-        self.src_cb.currentTextChanged.connect(self.push_settings)
+        self.src_cb.currentTextChanged.connect(self._on_trigger_source_changed)
         self.edge_cb = QComboBox()
         self.edge_cb.addItems(["Rising (r)", "Falling (f)", "Either (e)"])
         self.edge_cb.currentTextChanged.connect(self.push_settings)
@@ -978,6 +1164,7 @@ class OscilloscopeWindow(QMainWindow):
 
     def _build_statusbar(self):
         self.status_lbl = QLabel()
+        self.status_lbl.setWordWrap(True)
         self.status_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.statusBar().addWidget(self.status_lbl, 1)
         self._refresh_status()
@@ -1048,6 +1235,30 @@ class OscilloscopeWindow(QMainWindow):
         if hasattr(self, "battery_gauge"):
             self.battery_gauge.setGeometry(0, 0, self.width(), GAUGE_HEIGHT)
             self.battery_gauge.raise_()
+        self._fit_toolbar()
+        if hasattr(self, "view"):
+            self.view._place_hud_overlay()
+
+    def _fit_toolbar(self):
+        """Keep Run through Compare on the bar instead of the overflow menu."""
+        if not hasattr(self, "toolbar"):
+            return
+        compact = self.width() < 1500
+        tag = getattr(self, "brand_tagline", None)
+        if tag is not None:
+            # The tagline stays in the window title when the toolbar is tight.
+            tag.setVisible(not compact)
+            self.setWindowTitle(
+                "Car Computer Electric — Think Different — Diagnostic Oscilloscope"
+            )
+        if hasattr(self, "tb_cb"):
+            self.tb_cb.setMaximumWidth(78 if compact else 92)
+        if hasattr(self, "screen_vdiv_cb"):
+            self.screen_vdiv_cb.setMaximumWidth(72 if compact else 92)
+        if hasattr(self, "compare_preset_tb"):
+            self.compare_preset_tb.setMaximumWidth(96 if compact else 124)
+        if hasattr(self, "mode_cb"):
+            self.mode_cb.setMaximumWidth(78 if compact else 110)
 
     def _save_layout(self):
         self._qs.setValue("geometry", self.saveGeometry())
@@ -1095,7 +1306,7 @@ class OscilloscopeWindow(QMainWindow):
                     act.setChecked(act.text() == self.hw_cb.currentText())
             if hasattr(self, "battery_gauge"):
                 self.battery_gauge.clear()
-                self._battery_warn.reset()
+                self._reset_battery_protection()
             if was:
                 self.start_acq()
         finally:
@@ -1115,19 +1326,40 @@ class OscilloscopeWindow(QMainWindow):
             "device_mode": self.mode_cb.currentText(),
             "timebase": self.tb_cb.currentText().replace("/div", "").replace(" ", ""),
         }
-        vdiv_sig = tuple(cfg["vdiv"])
-        prev_vdiv = getattr(self, "_usb_hw_sig", None)
-        live_usb = (
-            self.active_worker() is self.usb_worker
-            and bool(getattr(self.usb_worker, "running", False))
+        hardware = (
+            tuple(cfg["vdiv"]),
+            tuple(cfg["coupling"]),
+            tuple(cfg["enabled"]),
+            cfg["timebase"],
+            cfg["device_mode"],
+            cfg["triggersource"],
+            cfg["triggerslope"],
+            round(float(cfg["triggerlevel"]), 4),
         )
-        if prev_vdiv is not None and vdiv_sig != prev_vdiv and live_usb:
-            self._mark_trace_stale()
-        self._usb_hw_sig = vdiv_sig
+        if hardware != getattr(self, "_hardware_sig", None):
+            self._hardware_sig = hardware
+            self._capture_gen = int(getattr(self, "_capture_gen", 0)) + 1
+            self._capture_vdiv = list(cfg["vdiv"])
+            # A V/div, coupling, or timebase change must not stitch samples
+            # captured on the previous range onto the new one. Trigger-only
+            # changes keep the ring.
+            scale_changed = (
+                getattr(self, "_scale_sig", None) is None
+                or hardware[:4] != self._scale_sig
+            )
+            self._scale_sig = hardware[:4]
+            if scale_changed and self._acquisition_running():
+                self._reset_ring_buffer()
+                self._note_waiting_for_capture()
+        # One generation for every worker. The worker must not invent its own,
+        # or init plus start_acq leaves applied_gen ahead of the window and
+        # every live frame is dropped.
+        cfg["capture_gen"] = int(getattr(self, "_capture_gen", 0))
         for worker in self._all_workers():
             worker.update_settings(cfg)
 
     def start_acq(self):
+        recheck = self._battery_run_lockout()
         self.push_settings()
         worker = self.active_worker()
         if worker.isRunning():
@@ -1140,16 +1372,32 @@ class OscilloscopeWindow(QMainWindow):
                 worker.running = True
             if hasattr(worker, "paused"):
                 worker.paused = False
-            return
-        # Arm before start() so stop() during thread startup is not undone
-        # by run() forcing the flag back on.
-        worker.running = True
-        if hasattr(worker, "paused"):
-            worker.paused = False
-        worker.start()
+        else:
+            # Arm before start() so stop() during thread startup is not undone
+            # by run() forcing the flag back on.
+            worker.running = True
+            if hasattr(worker, "paused"):
+                worker.paused = False
+            # shutdown() latches _quit/_shutdown. A later Run must clear that
+            # before the thread starts, and run() must not clear it again or a
+            # shutdown that arrives before run() begins is lost.
+            if hasattr(worker, "_quit"):
+                worker._quit = False
+            if hasattr(worker, "_shutdown"):
+                worker._shutdown = False
+            worker.start()
+        if recheck:
+            # Pause stops EP4 battery polls, so Run after a 10% stop starts a
+            # short recheck. The next reading either clears the lockout or
+            # stops capture again.
+            self._battery_recheck = True
+            self._status = "Checking scope battery before run…"
+            self._refresh_status()
+            self._show_run_locked_notice()
 
     def stop_acq(self):
         self._pending_live_frame = None
+        self._battery_recheck = False
         for worker in self._all_workers():
             pause = getattr(worker, "pause", None)
             if pause is not None:
@@ -1158,10 +1406,7 @@ class OscilloscopeWindow(QMainWindow):
                 worker.stop()
         if hasattr(self, "battery_gauge"):
             self.battery_gauge.clear()
-        self._battery_warn.reset()
-        if self._battery_dlg is not None:
-            self._battery_dlg.close()
-            self._battery_dlg = None
+        self._reset_battery_protection()
         self._status = "Stopping…"
         self._refresh_status()
 
@@ -1174,9 +1419,40 @@ class OscilloscopeWindow(QMainWindow):
             else:
                 worker.stop()
 
+    def _live_rate_mismatch(self, rate):
+        """Drop a live frame whose sample rate belongs to another timebase.
+
+        This unit returns 100000 samples at every depth, so the sample count
+        cannot tell a leftover frame from a new one. The rate can.
+        """
+        source = self.hw_cb.currentText() if hasattr(self, "hw_cb") else ""
+        if "Live USB" not in source and "VTO2004" not in source:
+            return False
+        expected = live_rate_for_timebase(self.tb_cb.currentText())
+        if not expected or not rate:
+            return False
+        # This unit's live frames are 100000 samples. Shorter test frames
+        # are not tagged with a hardware timebase rate.
+        pending = getattr(self, "_pending_live_n", 0)
+        if pending and pending < 100000:
+            return False
+        return abs(float(rate) - expected) / expected > 0.05
+
     def _queue_live_frame(self, traces, rate):
         """Keep only the newest live frame so Stop and menus stay reachable."""
-        self._pending_live_frame = (traces, rate)
+        meta = None
+        worker = self.sender()
+        pop = getattr(worker, "pop_frame_meta", None)
+        if callable(pop):
+            meta = pop()
+        if meta and int(meta.get("gen", self._capture_gen)) != int(self._capture_gen):
+            # This frame was captured under a superseded V/div or timebase.
+            return
+        lengths = [len(v) for v in (traces or {}).values()]
+        self._pending_live_n = max(lengths) if lengths else 0
+        if self._live_rate_mismatch(rate):
+            return
+        self._pending_live_frame = (traces, rate, meta)
         if self._live_flush_scheduled:
             return
         self._live_flush_scheduled = True
@@ -1225,6 +1501,7 @@ class OscilloscopeWindow(QMainWindow):
         self._ring_buf = {}
         self._ring_fill = {}
         self._ring_rate = 0.0
+        self._ring_vdiv = None
         self._ring_dir = tempfile.mkdtemp(prefix="scope_ring_")
         self._pan_follow = True
         self.pan_slider.blockSignals(True)
@@ -1274,19 +1551,6 @@ class OscilloscopeWindow(QMainWindow):
             stitched[ch] = mm[:cur_fill]
         return stitched
 
-    def _mark_trace_stale(self):
-        """Drop the previous hardware range so a restart cannot freeze it."""
-        self._last_traces = None
-        self._last_rate = 0.0
-        self._pending_live_frame = None
-        self._reset_ring_buffer()
-        names = list(getattr(self.view, "curves", {}))
-        for name in names:
-            if name in self.view.curves:
-                self.view.curves[name].setData([], [])
-        self._status = "Applying settings…"
-        self._refresh_status()
-
     def _acquisition_running(self):
         worker = self.active_worker()
         return bool(worker is not None and getattr(worker, "running", False))
@@ -1316,21 +1580,30 @@ class OscilloscopeWindow(QMainWindow):
             if (not mode.startswith("100k") and self._ring_rate
                     and rate_f != float(self._ring_rate)):
                 self._reset_ring_buffer()
+            vdiv_now = tuple(box.currentText() for box in self.ch_vdiv)
+            if (not mode.startswith("100k") and self._ring_vdiv
+                    and vdiv_now != tuple(self._ring_vdiv)):
+                self._reset_ring_buffer()
+            self._ring_vdiv = vdiv_now
             traces = self._append_to_ring(traces)
             if not mode.startswith("100k"):
                 self._ring_rate = rate_f
             self._last_traces = traces
             self._last_rate = float(rate)
+            self._shown_capture = self._settings_snapshot()
+            if self._status.startswith("Waiting for a capture"):
+                self._status = ""
             if self._pan_follow and self.pan_slider.value() != 1000:
                 self.pan_slider.blockSignals(True)
                 self.pan_slider.setValue(1000)
                 self.pan_slider.blockSignals(False)
         enabled = [box.isChecked() for box in self.ch_en]
         mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
-        tb_us = timebase_to_us(self.tb_cb.currentText())
+        tb_us = timebase_to_us(self._display_timebase())
         pan = self.pan_slider.value() / 1000.0
         self._newest_traces = traces
         self._newest_rate = float(rate)
+        origin = "simulated" if self.hw_cb.currentText().startswith("Simulator") or "Sim" in self.hw_cb.currentText() else "hardware"
         stats = self.view.update_traces(
             traces, rate, enabled, mults,
             math_mode=self._math_mode,
@@ -1339,11 +1612,20 @@ class OscilloscopeWindow(QMainWindow):
             timebase_us=tb_us,
             pan_pct=pan,
             volts_per_div=self._display_volts_per_div(enabled, mults),
+            channel_vdivs=self._channel_metric_vdivs(mults),
             lock_vertical=self._screen_vdiv is not None,
             compare=self._compare_config(),
+            math_spec=self._current_math_spec(),
+            probe_labels=[box.currentText() for box in self.ch_probe],
+            origin=origin,
         )
+        self._sync_zoom_overview()
+        self._update_math_readout()
         self._paint_secondary_views()
-        self._readout = self._format_readout(stats)
+        # HUD and the status bar read this same snapshot. A later zoom or
+        # offset redraw must not leave one of them on the previous Vpp.
+        self._measure_snapshot = stats
+        self._readout = self._format_readout(self._measure_snapshot)
         frames = self.view.decode_and_show_bus(
             traces, rate, enabled, mults,
             timebase_us=tb_us, pan_pct=pan, proto=self._decoder, baud=self._decoder_baud,
@@ -1356,6 +1638,64 @@ class OscilloscopeWindow(QMainWindow):
         self._refresh_status()
         return stats
 
+    def _settings_snapshot(self):
+        return {
+            "timebase": self.tb_cb.currentText(),
+            "vdiv": [box.currentText() for box in self.ch_vdiv],
+            "rate": float(self._last_rate or 0.0),
+            "trigger_mode": self.mode_cb.currentText(),
+            "trigger_source": self.src_cb.currentText(),
+            "trigger_level": float(self.lvl_spin.value()),
+            "trigger_slope": ["r", "f", "e"][min(2, max(0, self.edge_cb.currentIndex()))],
+        }
+
+    def _capture_is_pending(self):
+        shown = getattr(self, "_shown_capture", None)
+        if not shown or not self._acquisition_running():
+            return False
+        if shown.get("timebase") != self.tb_cb.currentText():
+            return True
+        return list(shown.get("vdiv") or []) != [box.currentText() for box in self.ch_vdiv]
+
+    def _display_timebase(self):
+        if self._capture_is_pending():
+            return self._shown_capture["timebase"]
+        return self.tb_cb.currentText()
+
+    def _display_vdivs(self):
+        if self._capture_is_pending():
+            return list(self._shown_capture.get("vdiv") or [])
+        return [box.currentText() for box in self.ch_vdiv]
+
+    def _note_waiting_for_capture(self):
+        if not self._acquisition_running():
+            return
+        shown = getattr(self, "_shown_capture", None) or {}
+        held = shown.get("timebase") or "the previous capture"
+        mode = self.mode_cb.currentText()
+        wait = " Waiting for trigger." if mode in ("Normal", "Single") else ""
+        self._status = (
+            f"Waiting for a capture at {self.tb_cb.currentText()}. "
+            f"Showing the capture taken at {held}.{wait}"
+        )
+        self._refresh_status()
+
+    def _channel_metric_vdivs(self, probe_mults):
+        """Hardware V/div times the probe, in the same volts the metrics use."""
+        scales = []
+        labels = self._display_vdivs()
+        for index, box in enumerate(self.ch_vdiv):
+            try:
+                label = labels[index] if index < len(labels) else box.currentText()
+                hw = hardware_vdiv_volts(label)
+            except ValueError:
+                hw = 1.0
+            probe = 1.0
+            if index < len(probe_mults):
+                probe = float(probe_mults[index]) or 1.0
+            scales.append(max(hw, 1e-6) * probe)
+        return scales
+
     def _display_volts_per_div(self, enabled, probe_mults):
         """Screen volts per division.
 
@@ -1366,11 +1706,13 @@ class OscilloscopeWindow(QMainWindow):
         if self._screen_vdiv is not None:
             return self._screen_vdiv
         scales = []
+        labels = self._display_vdivs()
         for index, on in enumerate(enabled):
             if not on:
                 continue
             try:
-                hw = hardware_vdiv_volts(self.ch_vdiv[index].currentText())
+                label = labels[index] if index < len(labels) else self.ch_vdiv[index].currentText()
+                hw = hardware_vdiv_volts(label)
             except ValueError:
                 hw = 1.0
             scales.append(max(hw, 1e-6) * float(probe_mults[index]))
@@ -1431,14 +1773,17 @@ class OscilloscopeWindow(QMainWindow):
                 continue
             if "verdict" in val:
                 parts.append(
-                    f"{ch}: Match {val['duty']:.1f}% | ErrRMS {format_voltage(val['vrms'])} | "
-                    f"MaxDev {format_voltage(val['vpp'])}"
+                    f"{ch}: Match {float(val.get('duty') or 0.0):.1f}% | "
+                    f"ErrRMS {format_voltage(val.get('vrms') or 0.0)} | "
+                    f"MaxDev {format_voltage(val.get('vpp') or 0.0)}"
                 )
+            elif "vpp" not in val:
+                parts.append(f"{ch}: ---")
             else:
                 freq = f"{val['freq']:.1f} Hz" if val.get("freq") else "--- Hz"
                 parts.append(
-                    f"{ch}: {format_voltage(val['vpp'])}pp | RMS {format_voltage(val['vrms'])} | "
-                    f"Duty {val['duty']:.1f}% | {freq}"
+                    f"{ch}: {format_voltage(val['vpp'])}pp | RMS {format_voltage(val.get('vrms') or 0.0)} | "
+                    f"Duty {float(val.get('duty') or 0.0):.1f}% | {freq}"
                 )
         return "   ||   ".join(parts) if parts else "No active channels"
 
@@ -1541,32 +1886,119 @@ class OscilloscopeWindow(QMainWindow):
         present = bool(reading.get("present"))
         level = reading.get("level")
         charging = bool(reading.get("charging"))
+        self._last_battery = {
+            "level": level,
+            "charging": charging,
+            "present": present,
+        }
         self.battery_gauge.set_reading(level, charging, present)
         if charging or not present:
-            if self._battery_dlg is not None:
-                self._battery_dlg.close()
-                self._battery_dlg = None
-        if self._battery_warn.update(level, charging, present):
-            self._show_critical_battery(level)
+            self._close_battery_dialogs()
+            self._battery_recheck = False
+            self._battery_lock_notices = 0
+        crit = self._battery_crit.update(level, charging, present)
+        warn = self._battery_warn.update(level, charging, present)
+        if battery_blocks_run(level, charging, present):
+            self._stop_capture_for_battery(level)
+            if crit:
+                self._battery_warn.disarm()
+                self._battery_lock_notices = 0
+                self._show_battery_dialog("critical", level)
+            self._battery_recheck = False
+        else:
+            self._battery_recheck = False
+            if not battery_blocks_run(level, charging, present):
+                self._battery_lock_notices = 0
+            if warn:
+                self._show_battery_dialog("warning", level)
+        self._refresh_status()
         self.battery_gauge.raise_()
 
-    def _show_critical_battery(self, level):
+    def _battery_run_lockout(self):
+        if self.active_worker() is not self.usb_worker:
+            return False
+        reading = self._last_battery
+        if not reading:
+            return False
+        return battery_blocks_run(
+            reading.get("level"),
+            bool(reading.get("charging")),
+            bool(reading.get("present")),
+        )
+
+    def _stop_capture_for_battery(self, level):
+        """Pause live USB capture without clearing the last battery reading."""
+        self._pending_live_frame = None
+        worker = self.usb_worker
+        pause = getattr(worker, "pause", None)
+        if pause is not None:
+            pause()
+        else:
+            worker.running = False
+        try:
+            pct = int(level)
+        except (TypeError, ValueError):
+            pct = CRITICAL_PCT
+        self._status = (
+            f"Stopped: battery at {pct}%. Charge above {CRITICAL_PCT}% or plug in."
+        )
+        self._refresh_status()
+
+    def _show_run_locked_notice(self):
+        if not self._battery_run_lockout():
+            return
+        if self._battery_lock_notices >= LOCKED_NOTICE_LIMIT:
+            self._refresh_status()
+            return
+        reading = self._last_battery or {}
+        level = reading.get("level", CRITICAL_PCT)
+        self._battery_lock_notices += 1
+        self._show_battery_dialog("locked", level)
+
+    def _reset_battery_protection(self):
+        self._battery_warn.reset()
+        self._battery_crit.reset()
+        self._last_battery = None
+        self._battery_recheck = False
+        self._battery_lock_notices = 0
+        self._close_battery_dialogs()
+
+    def _close_battery_dialogs(self):
         if self._battery_dlg is not None:
             self._battery_dlg.close()
+            self._battery_dlg = None
+        self._battery_dlg_stage = None
+
+    def _show_battery_dialog(self, stage, level):
+        self._close_battery_dialogs()
         box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
+        box.setIcon(
+            QMessageBox.Icon.Critical if stage == "critical" else QMessageBox.Icon.Warning
+        )
         box.setWindowTitle("Scope battery")
-        box.setText(critical_warning_text(level))
+        if stage == "critical":
+            box.setText(critical_warning_text(level))
+        elif stage == "locked":
+            box.setText(run_locked_notice_text(level))
+        else:
+            box.setText(warning_text(level))
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.setModal(False)
-        box.finished.connect(lambda _result: self._battery_warn.dismiss())
+        if stage == "critical":
+            box.finished.connect(lambda _result: self._battery_crit.dismiss())
+        elif stage == "locked":
+            box.finished.connect(lambda _result: None)
+        else:
+            box.finished.connect(lambda _result: self._battery_warn.dismiss())
         box.show()
         self._battery_dlg = box
+        self._battery_dlg_stage = stage
 
     def _refresh_status(self):
         if not hasattr(self, "status_lbl"):
             return
-        parts = [self._readout, self._bus, self._rulers, self._status]
+        lock = run_locked_status_text() if self._battery_run_lockout() else ""
+        parts = [self._readout, self._bus, self._rulers, self._status, lock]
         self.status_lbl.setText("    |    ".join(part for part in parts if part))
 
     # ----- view controls ------------------------------------------------
@@ -1579,6 +2011,18 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_slider.blockSignals(False)
         self.push_settings()
         self._reset_live_ring()
+        self.view.reset_zoom()
+        # The samples on screen belong to the previous timebase. Keep that
+        # axis until a frame captured at the new timebase arrives. Moving
+        # the axis first drew a 2 ms capture under a 100 us grid.
+        if self._acquisition_running() and self._last_traces is not None:
+            self._note_waiting_for_capture()
+            self._redisplay()
+            return
+        span = timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0
+        # Move the axis to the selected timebase immediately. Leaving the
+        # previous range made 1 ms/div open on a 0-1 s axis.
+        self.view.setXRange(0.0, span, padding=0)
         self._redisplay()
 
     def _set_timebase(self, label):
@@ -1597,6 +2041,10 @@ class OscilloscopeWindow(QMainWindow):
         self.pan_readout.setText("Live" if self._pan_follow else f"{value / 10:.1f}%")
         self._redisplay()
 
+    def _on_trigger_source_changed(self, name):
+        self.view.set_trigger_channel(name)
+        self.push_settings()
+
     def _on_level_spin(self, val):
         self.view.set_trigger_level(val)
         self.push_settings()
@@ -1609,9 +2057,30 @@ class OscilloscopeWindow(QMainWindow):
 
     def _on_rulers_toggled(self, on):
         self.view.set_rulers_visible(bool(on))
-        if not on:
+        self.ruler_bar.setVisible(bool(on))
+        if on:
+            self.view.set_ruler_mode(self.ruler_mode.currentData())
+        else:
             self._rulers = "Rulers off"
             self._refresh_status()
+
+    def _on_ruler_mode(self, _index=0):
+        self.view.set_ruler_mode(self.ruler_mode.currentData())
+
+    def _on_ruler_stay_zoom(self, on):
+        self.view.set_stay_with_zoom(bool(on))
+
+    def _place_rulers(self):
+        channel = self.ruler_channel.currentText()
+        rising = self.ruler_edge.currentText() == "Rising"
+        count = int(self.ruler_edges.value())
+        if not self.act_rulers.isChecked():
+            self.act_rulers.setChecked(True)
+        if self.view.place_rulers_on_edges(channel, count, rising=rising):
+            self._status = f"Rulers on {count} {self.ruler_edge.currentText().lower()} edges of {channel}"
+        else:
+            self._status = f"Need {count} edges on {channel} to place the rulers"
+        self._refresh_status()
 
     def _on_hires_toggled(self, on):
         if getattr(self, "_hires_toggle_busy", False):
@@ -1640,11 +2109,47 @@ class OscilloscopeWindow(QMainWindow):
             self.view.set_trigger_visible(not self._trigger_is_off())
 
     def _on_trigger_mode_changed(self, _text=None):
-        self._sync_trigger_line()
+        # Trigger Off only hides the level line and updates device_mode.
+        # Keep this slot non-blocking: never wait for USB close/restart here.
+        if self._trigger_mode_busy:
+            return
+        self._trigger_mode_busy = True
+        try:
+            self._sync_trigger_line()
+            if self._trigger_is_off():
+                self.view.set_trigger_visible(False)
+            self._schedule_trigger_settings()
+        finally:
+            self._trigger_mode_busy = False
+
+    def _schedule_trigger_settings(self):
+        if self._trigger_settings_pending:
+            return
+        self._trigger_settings_pending = True
+        QTimer.singleShot(0, self._apply_trigger_settings)
+
+    def _apply_trigger_settings(self):
+        self._trigger_settings_pending = False
+        # Copy the combo state onto the workers. The capture thread notices a
+        # signature change (Off/Auto omit trigger keys; Normal/Single add them)
+        # and restarts on its own thread after the debounce.
         self.push_settings()
+        mode = self.mode_cb.currentText()
+        if mode == "Off":
+            self._status = "Trigger Off — free run"
+        else:
+            self._status = f"Trigger {mode}"
+        self._refresh_status()
 
     def _on_rulers_moved(self, dv, dt, hz):
-        self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
+        mode = self.ruler_mode.currentData() if hasattr(self, "ruler_mode") else "time"
+        if mode in ("180", "720") and dt > 1e-12:
+            self._rulers = (
+                f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    "
+                f"{mode}° over T1–T2    {hz:.1f} Hz"
+            )
+        else:
+            self._rulers = f"ΔV {dv:.3f}    Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
         self._refresh_status()
 
     def _on_metrics_changed(self, _checked=False):
@@ -1662,6 +2167,17 @@ class OscilloscopeWindow(QMainWindow):
 
     def _set_math(self, mode, redisplay=True):
         self._math_mode = mode if mode in MATH_MODES else "Off"
+        spec = spec_from_legacy_mode(self._math_mode)
+        if spec is not None:
+            spec.enabled = True
+            self._math_spec = spec
+            self._sync_math_bar_from_spec()
+        elif self._math_mode == "Off":
+            self._math_spec = MathChannelSpec(enabled=False)
+            if hasattr(self, "math_enable"):
+                self.math_enable.blockSignals(True)
+                self.math_enable.setChecked(False)
+                self.math_enable.blockSignals(False)
         for act in self._math_group.actions():
             act.blockSignals(True)
             act.setChecked(act.data() == self._math_mode)
@@ -1670,6 +2186,141 @@ class OscilloscopeWindow(QMainWindow):
             self._set_compare_preset("Off", redisplay=False)
         if redisplay:
             self._redisplay()
+
+    def _current_math_spec(self):
+        if self._compare_preset != "Off":
+            return MathChannelSpec(enabled=False)
+        if self._math_mode in ("CH1 Duty Cycle %", "CH1 vs REF (Auto-Verify)"):
+            return MathChannelSpec(enabled=False)
+        spec = getattr(self, "_math_spec", None)
+        if spec is not None and spec.enabled:
+            return spec
+        legacy = spec_from_legacy_mode(self._math_mode)
+        if legacy is not None:
+            legacy.enabled = True
+            return legacy
+        return MathChannelSpec(enabled=False)
+
+    def _sync_math_bar_from_spec(self):
+        spec = getattr(self, "_math_spec", None) or MathChannelSpec(enabled=False)
+        if not hasattr(self, "math_enable"):
+            return
+        widgets = (
+            self.math_enable, self.math_op_cb, self.math_src_a, self.math_src_b,
+            self.math_scale, self.math_offset,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.math_enable.setChecked(bool(spec.enabled))
+        idx = self.math_op_cb.findData(spec.op)
+        if idx >= 0:
+            self.math_op_cb.setCurrentIndex(idx)
+        if self.math_src_a.findText(spec.source_a) >= 0:
+            self.math_src_a.setCurrentText(spec.source_a)
+        if spec.source_b and self.math_src_b.findText(spec.source_b) >= 0:
+            self.math_src_b.setCurrentText(spec.source_b)
+        self.math_scale.setValue(float(spec.scale))
+        self.math_offset.setValue(float(spec.offset))
+        if spec.unit:
+            self.math_unit.setText(spec.unit)
+        for widget in widgets:
+            widget.blockSignals(False)
+
+    def _on_math_bar_changed(self, *_args):
+        if not hasattr(self, "math_enable"):
+            return
+        spec = MathChannelSpec(
+            op=str(self.math_op_cb.currentData() or "diff"),
+            source_a=self.math_src_a.currentText(),
+            source_b=self.math_src_b.currentText(),
+            scale=float(self.math_scale.value()),
+            offset=float(self.math_offset.value()),
+            unit=self.math_unit.text().strip(),
+            enabled=bool(self.math_enable.isChecked()),
+        )
+        self._math_spec = spec
+        if spec.enabled:
+            # Keep the legacy menu in a matching preset when the sources are CH1/CH2.
+            legacy = {
+                ("diff", "CH1", "CH2"): "CH1 - CH2 (Diff)",
+                ("sum", "CH1", "CH2"): "CH1 + CH2 (Sum)",
+                ("power", "CH1", "CH2"): "CH1 * CH2 (Power W)",
+                ("invert", "CH2", "CH2"): "Invert CH2 (-CH2)",
+            }.get((spec.op, spec.source_a, spec.source_b if spec.op != "invert" else "CH2"))
+            self._math_mode = legacy or "Off"
+            if self._compare_preset != "Off":
+                self._set_compare_preset("Off", redisplay=False)
+        else:
+            self._math_mode = "Off"
+        for act in self._math_group.actions():
+            act.blockSignals(True)
+            act.setChecked(act.data() == self._math_mode)
+            act.blockSignals(False)
+        self._redisplay()
+
+    def _update_math_readout(self):
+        if not hasattr(self, "math_readout"):
+            return
+        result = getattr(self.view, "_math_result", None)
+        spec = self._current_math_spec()
+        if not spec.enabled:
+            self.math_readout.setText("Math off")
+            return
+        if result is None or not result.ok:
+            err = getattr(result, "error", "") if result is not None else "Math unavailable"
+            self.math_readout.setText(err or "Math unavailable")
+            return
+        warn = f" ({'; '.join(result.warnings)})" if result.warnings else ""
+        self.math_readout.setText(f"{result.label}  [{result.confidence}]  {result.unit}{warn}")
+
+    def _sync_zoom_overview(self):
+        if not hasattr(self, "zoom_overview"):
+            return
+        frac0, frac1 = self.view.time_viewport.fractions()
+        self.zoom_overview.set_fractions(frac0, frac1)
+        if hasattr(self, "zoom_slider"):
+            factor = self.view.time_viewport.zoom_factor()
+            max_factor = self.view.time_viewport.max_zoom_factor()
+            self.zoom_slider.blockSignals(True)
+            self.zoom_slider.setValue(zoom_factor_to_slider(factor, max_factor, self.zoom_slider.maximum()))
+            self.zoom_slider.blockSignals(False)
+            self.zoom_readout.setText(f"{factor:.1f}x")
+
+    def _on_zoom_slider(self, value):
+        max_factor = self.view.time_viewport.max_zoom_factor()
+        factor = slider_to_zoom_factor(value, max_factor, self.zoom_slider.maximum())
+        self.view.set_zoom_factor(factor)
+        self._sync_zoom_overview()
+
+    def _on_overview_window(self, frac0, frac1):
+        self.view.set_zoom_fractions(frac0, frac1)
+        self._redisplay()
+
+    def _on_viewport_changed(self):
+        self._sync_zoom_overview()
+        self._redisplay()
+        # Redisplay can rescale the time window. Follow after that so T1
+        # and T2 land on the window the user is actually looking at.
+        self.view.follow_zoom_viewport()
+
+    def _reset_zoom(self):
+        # reset_zoom emits viewport_changed, which already redisplays once.
+        self.view.reset_zoom()
+        self.box_zoom_btn.setChecked(False)
+        self._sync_zoom_overview()
+
+    def _reset_layout_offsets(self):
+        self.view.reset_channel_offsets()
+        self._status = "Channel offsets reset"
+        self._refresh_status()
+
+    def _on_layout_changed(self):
+        self._status = "Channel layout updated"
+        self._refresh_status()
+
+    def _on_channel_activated(self, name):
+        self._status = f"Active axis: {name}"
+        self._refresh_status()
 
     def _compare_config(self):
         absolute = bool(getattr(self, "tol_abs_cb", None) and self.tol_abs_cb.isChecked())
@@ -1807,6 +2458,7 @@ class OscilloscopeWindow(QMainWindow):
         self._sync_trigger_line()
         self._set_compare_preset("Off", redisplay=False)
         self._set_math(test.math, redisplay=False)
+        self.view.set_trigger_channel(self.src_cb.currentText())
         self._set_decoder(test.decoder, test.decoder_baud)
         self._set_metric_checks(test.measurements)
         self.guide.setHtml(guide_html(test))
@@ -1952,6 +2604,8 @@ class OscilloscopeWindow(QMainWindow):
         self.stop_acq()
         self._reset_ring_buffer()
         self.view.clear_reference()
+        self.view.reset_zoom()
+        self.view.reset_channel_offsets()
         self.meter.reset_history()
         self._active_test = None
         self._sim_signal = "cal"
@@ -2040,25 +2694,35 @@ class OscilloscopeWindow(QMainWindow):
     def _capture_settings(self):
         """Scope setup written into a capture so a later drop can restore it."""
         slope = ["r", "f", "e"][min(2, max(0, self.edge_cb.currentIndex()))]
+        shown = getattr(self, "_shown_capture", None) or {}
+        # The samples keep the timebase, V/div and rate they were captured
+        # with, including after Stop or a later control change.
+        vdivs = list(shown.get("vdiv") or [])
+        trigger_matches = bool(shown) and (
+            shown.get("trigger_mode") == self.mode_cb.currentText()
+            and shown.get("trigger_source") == self.src_cb.currentText()
+            and abs(float(shown.get("trigger_level", self.lvl_spin.value())) - float(self.lvl_spin.value())) < 1e-6
+        )
         channels = []
         for index in range(4):
             probe = self.ch_probe[index].currentText()
+            vdiv = vdivs[index] if index < len(vdivs) else self.ch_vdiv[index].currentText()
             channels.append({
                 "name": f"CH{index + 1}",
                 "enabled": self.ch_en[index].isChecked(),
-                "vdiv": self.ch_vdiv[index].currentText(),
+                "vdiv": vdiv,
                 "coupling": self.ch_coup[index].currentText(),
                 "probe": probe,
                 "label": self.ch_label[index].text().strip(),
                 "probe_factor": float(PROBE_SCALES.get(probe, 1.0)),
             })
         return {
-            "sample_rate": float(self._last_rate or 0.0),
-            "timebase": self.tb_cb.currentText(),
-            "trigger_mode": self.mode_cb.currentText(),
-            "trigger_source": self.src_cb.currentText(),
-            "trigger_level": float(self.lvl_spin.value()),
-            "trigger_slope": slope,
+            "sample_rate": float(shown.get("rate") or self._last_rate or 0.0),
+            "timebase": shown.get("timebase") or self.tb_cb.currentText(),
+            "trigger_mode": self.mode_cb.currentText() if trigger_matches or not shown else shown.get("trigger_mode"),
+            "trigger_source": self.src_cb.currentText() if trigger_matches or not shown else shown.get("trigger_source"),
+            "trigger_level": float(self.lvl_spin.value() if trigger_matches or not shown else shown.get("trigger_level")),
+            "trigger_slope": slope if trigger_matches or not shown else shown.get("trigger_slope", slope),
             "title": self._active_test.title if self._active_test else "capture",
             "notes": self.session_notes.get("notes", ""),
             "customer": self.session_notes.get("customer", ""),
@@ -2166,14 +2830,39 @@ class OscilloscopeWindow(QMainWindow):
         dlg.exec()
 
     def _show_about(self):
-        QMessageBox.about(
-            self,
-            "About",
-            "Car & Computer Electric — Diagnostic Oscilloscope\n\n"
+        dlg = QDialog(self)
+        dlg.setWindowTitle("About")
+        dlg.resize(460, 380)
+        lay = QVBoxLayout(dlg)
+        logo = QLabel()
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        path = logo_png_path()
+        if os.path.isfile(path):
+            pix = QPixmap(path)
+            if not pix.isNull():
+                logo.setPixmap(pix.scaledToWidth(280, Qt.TransformationMode.SmoothTransformation))
+        lay.addWidget(logo)
+        title = QLabel(BRAND_NAME)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        lay.addWidget(title)
+        tag = QLabel(BRAND_TAGLINE)
+        tag.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tag.setStyleSheet("color: #22D3EE; font-size: 14px; font-weight: bold;")
+        lay.addWidget(tag)
+        body = QLabel(
+            "Diagnostic Oscilloscope\n\n"
             "PyQt6 and PyQtGraph front end for a Micsig VTO2004, a custom STM32 USB CDC scope,\n"
             "and a built-in automotive / HVAC simulator.\n\n"
-            "Guided tests load from tests_catalog/ and ~/.config/micsig-scope/my_tests/.",
+            "Guided tests load from tests_catalog/ and ~/.config/micsig-scope/my_tests/."
         )
+        body.setWordWrap(True)
+        body.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(body)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        dlg.exec()
 
     def _save_ref_dialog(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -2480,14 +3169,14 @@ class OscilloscopeWindow(QMainWindow):
             btn.setStyleSheet(
                 "QPushButton {"
                 f"background: {color}; color: #121417; font-weight: bold;"
-                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 3px 7px;"
                 "}"
             )
         else:
             btn.setStyleSheet(
                 "QPushButton {"
                 f"background: #0D1117; color: {color}; font-weight: bold;"
-                f"border: 1px solid {color}; border-radius: 4px; padding: 4px 10px;"
+                f"border: 1px solid {color}; border-radius: 4px; padding: 3px 7px;"
                 "}"
                 "QPushButton:hover { background: #21262D; }"
             )
