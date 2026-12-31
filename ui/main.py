@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QFormLayout,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -94,6 +95,21 @@ from app_icon import (
 from math_channels import MATH_OPS, OP_LABELS, MathChannelSpec, spec_from_legacy_mode
 from viewport import slider_to_zoom_factor, zoom_factor_to_slider
 from zoom_overview import ZoomOverviewBar
+from quick_tips import set_tips_disabled, tip_for_launch, tips_disabled
+from view_layer import (
+    MODE_LINKED,
+    MODE_LINKED_SPLIT,
+    MODE_UNLOCKED,
+    ViewLayout,
+    apply_timebase_to_channels,
+    format_ms_per_div,
+    linked_layout,
+    ms_per_div_from_label,
+    snap_channels_together,
+    timebases_differ,
+)
+from view_presets import list_view_presets, load_view_preset, save_user_layout
+from view_widgets import LinkedSplitView, UnlockedLaneView
 from battery_gauge import (
     CRITICAL_PCT,
     GAUGE_HEIGHT,
@@ -199,6 +215,11 @@ Mouse-wheel zooms time, Shift-drag or <b>Box Zoom</b> selects a window, drag pan
 <b>Reset Zoom</b> restores the full timebase. Color-coded zero markers on the left gutter drag a
 channel up or down for display only; Alt-drag a trace to do the same. Measurements and math stay
 on the calibrated samples. <b>Reset Layout / Offsets</b> or a double-click on a marker snaps zeros back.
+<b>All</b> next to Timebase keeps every channel on one ms/div. Uncheck All and pick CH1–CH4
+(or CH1–CH8 on the Hantek 1008C) to give those channels their own display window from the same
+capture. An <b>Unlocked</b> badge means channel times are independent. <b>Split</b> shows a wide
+overview plus a time-locked detail pane. <b>View → Save Current Layout</b> writes JSON under
+<code>presets/views/</code>.
 The Trigger dropdown starts at <b>Off</b> (free-run) and the orange TRIG line stays hidden until
 Auto, Normal, or Single is selected.</p>
 <h3>Tests</h3>
@@ -298,6 +319,13 @@ class OscilloscopeWindow(QMainWindow):
         self.usb_worker.battery_changed.connect(self.on_battery)
         self._channel_count = 4
         self._layout_mode = LAYOUT_OVERLAY
+        self._view_mode = MODE_LINKED
+        self._tb_all_locked = True
+        self._channel_ms = {f"CH{i}": 1.0 for i in range(1, 9)}
+        self._detail_center_frac = 0.5
+        self._overview_ms = 1.0
+        self._detail_ms = 1.0
+        self._view_sync = False
         self._popout = None
         self._newest_traces = None
         self._newest_rate = 0.0
@@ -327,6 +355,8 @@ class OscilloscopeWindow(QMainWindow):
         self._sync_trigger_line()
         self.push_settings()
         self._apply_source_channel_mode(self.hw_cb.currentText())
+        self._sync_timebase_checks()
+        self._maybe_show_quick_tip()
         notice = os.environ.get("MICSIG_UPDATE_NOTICE", "").strip()
         if notice:
             self._status = notice[:240]
@@ -351,10 +381,33 @@ class OscilloscopeWindow(QMainWindow):
         lay.addWidget(self.view, stretch=1)
         self.stacked_view = StackedLaneView()
         self.split_view = SplitBankView()
+        self.linked_split_view = LinkedSplitView()
+        self.unlocked_view = UnlockedLaneView()
         self.stacked_view.hide()
         self.split_view.hide()
+        self.linked_split_view.hide()
+        self.unlocked_view.hide()
         lay.addWidget(self.stacked_view, stretch=1)
         lay.addWidget(self.split_view, stretch=1)
+        lay.addWidget(self.linked_split_view, stretch=1)
+        lay.addWidget(self.unlocked_view, stretch=1)
+        self.linked_split_view.detail_center_changed.connect(self._on_split_detail_center)
+
+        self.tips_bar = QWidget()
+        tips_row = QHBoxLayout(self.tips_bar)
+        tips_row.setContentsMargins(4, 2, 4, 2)
+        self.tips_label = QLabel("")
+        self.tips_label.setWordWrap(True)
+        self.tips_label.setStyleSheet("color: #C9D1D9;")
+        tips_row.addWidget(self.tips_label, stretch=1)
+        self.tips_dismiss_btn = QPushButton("Dismiss")
+        self.tips_dismiss_btn.clicked.connect(self.tips_bar.hide)
+        tips_row.addWidget(self.tips_dismiss_btn)
+        self.tips_never_btn = QPushButton("Don't show tips again")
+        self.tips_never_btn.clicked.connect(self._disable_quick_tips)
+        tips_row.addWidget(self.tips_never_btn)
+        self.tips_bar.hide()
+        lay.addWidget(self.tips_bar)
 
         self.zoom_bar = QWidget()
         zoom_row = QHBoxLayout(self.zoom_bar)
@@ -549,15 +602,7 @@ class OscilloscopeWindow(QMainWindow):
             else:
                 action.setVisible(False)
                 btn.hide()
-        self.toolbar.addSeparator()
-        self.toolbar.addWidget(QLabel("Timebase"))
-        self.tb_cb = QComboBox()
-        self.tb_cb.addItems(list(TIMEBASE_LABELS))
-        self.tb_cb.setMaximumWidth(92)
-        self.tb_cb.setCurrentText("1 ms/div")
-        self.tb_cb.currentTextChanged.connect(self._on_tb_combo)
-        self.toolbar.addWidget(self.tb_cb)
-        self.view.setXRange(0.0, timebase_to_us(self.tb_cb.currentText()) * 1e-6 * 10.0, padding=0)
+        self.view.setXRange(0.0, timebase_to_us("1 ms/div") * 1e-6 * 10.0, padding=0)
         self.toolbar.addSeparator()
         self.toolbar.addWidget(QLabel("Trigger"))
         self.mode_cb = QComboBox()
@@ -604,6 +649,71 @@ class OscilloscopeWindow(QMainWindow):
         self.compare_preset_tb.setToolTip(COMPARE_PRESET_TIPS["Off"])
         self.compare_preset_tb.currentTextChanged.connect(self._set_compare_preset)
         self.toolbar.addWidget(self.compare_preset_tb)
+
+        self.tb_toolbar = QToolBar("Timebase")
+        self.tb_toolbar.setObjectName("TimebaseToolbar")
+        self.tb_toolbar.setMovable(False)
+        self.addToolBarBreak()
+        self.addToolBar(self.tb_toolbar)
+        self.tb_toolbar.addWidget(QLabel("Timebase"))
+        self.tb_cb = QComboBox()
+        self.tb_cb.addItems(list(TIMEBASE_LABELS))
+        self.tb_cb.setMaximumWidth(92)
+        self.tb_cb.setCurrentText("1 ms/div")
+        self.tb_cb.currentTextChanged.connect(self._on_tb_combo)
+        self.tb_toolbar.addWidget(self.tb_cb)
+        self.tb_all = QCheckBox("All")
+        self.tb_all.setObjectName("tbAll")
+        self.tb_all.setChecked(True)
+        self.tb_all.setToolTip("All channels share one timebase. Uncheck to set ms/div on a subset.")
+        self.tb_all.clicked.connect(self._on_tb_all_clicked)
+        self.tb_toolbar.addWidget(self.tb_all)
+        self.tb_ch = []
+        self._tb_ch_actions = []
+        for i in range(8):
+            name = f"CH{i + 1}"
+            box = QCheckBox(name)
+            box.setObjectName(f"tbCh{i + 1}")
+            box.setChecked(True)
+            box.setStyleSheet(f"color: {CH_COLORS[name]}; font-weight: bold;")
+            box.setToolTip(f"Include {name} when the Timebase dropdown is set")
+            box.clicked.connect(lambda _on, idx=i: self._on_tb_channel_clicked(idx))
+            action = self.tb_toolbar.addWidget(box)
+            self.tb_ch.append(box)
+            self._tb_ch_actions.append(action)
+            if i >= 4:
+                action.setVisible(False)
+                box.hide()
+        self.tb_badge_host = QWidget()
+        badge_row = QHBoxLayout(self.tb_badge_host)
+        badge_row.setContentsMargins(2, 0, 2, 0)
+        badge_row.setSpacing(3)
+        self.tb_badges = []
+        for i in range(8):
+            badge = QLabel("")
+            badge.setObjectName(f"tbBadge{i + 1}")
+            badge.hide()
+            badge_row.addWidget(badge)
+            self.tb_badges.append(badge)
+        self.tb_unlocked = QLabel("Unlocked")
+        self.tb_unlocked.setObjectName("tbUnlocked")
+        self.tb_unlocked.setStyleSheet(
+            "background: #9E6A03; color: #FFF8C5; font-weight: bold; padding: 1px 6px; border-radius: 3px;"
+        )
+        self.tb_unlocked.hide()
+        badge_row.addWidget(self.tb_unlocked)
+        self.tb_toolbar.addWidget(self.tb_badge_host)
+        self.tb_toolbar.addSeparator()
+        self.tb_toolbar.addWidget(QLabel("View"))
+        self.view_mode_cb = QComboBox()
+        self.view_mode_cb.setObjectName("viewModeCombo")
+        self.view_mode_cb.addItem("Linked", MODE_LINKED)
+        self.view_mode_cb.addItem("Split", MODE_LINKED_SPLIT)
+        self.view_mode_cb.addItem("Unlocked", MODE_UNLOCKED)
+        self.view_mode_cb.setMaximumWidth(100)
+        self.view_mode_cb.setToolTip("Linked: one time axis. Split: overview + detail. Unlocked: per-channel ms/div.")
+        self.view_mode_cb.currentIndexChanged.connect(self._on_view_mode_combo)
+        self.tb_toolbar.addWidget(self.view_mode_cb)
 
     def _scroll(self, inner):
         scroll = QScrollArea()
@@ -1040,7 +1150,46 @@ class OscilloscopeWindow(QMainWindow):
             preset_menu.addAction(act)
         self._preset_group.triggered.connect(lambda act: self._apply_monitor_preset(str(act.data())))
         menu.addSeparator()
+        mode_menu = menu.addMenu("Time View")
+        self._view_mode_group = QActionGroup(self)
+        self._view_mode_group.setExclusive(True)
+        self._view_mode_actions = {}
+        for label, mode in (("Linked", MODE_LINKED), ("Split overview + detail", MODE_LINKED_SPLIT), ("Unlocked per-channel", MODE_UNLOCKED)):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(mode == MODE_LINKED)
+            act.setData(mode)
+            self._view_mode_group.addAction(act)
+            mode_menu.addAction(act)
+            self._view_mode_actions[mode] = act
+        self._view_mode_group.triggered.connect(lambda act: self._set_view_mode(str(act.data())))
+        views_menu = menu.addMenu("View Layouts")
+        self._views_menu = views_menu
+        self._rebuild_views_menu()
+        save_view = QAction("Save Current Layout…", self)
+        save_view.triggered.connect(self._save_view_layout)
+        load_view = QAction("Load Layout File…", self)
+        load_view.triggered.connect(self._load_view_layout_dialog)
+        menu.addAction(save_view)
+        menu.addAction(load_view)
+        menu.addSeparator()
         menu.addAction(self.act_full)
+
+    def _rebuild_views_menu(self):
+        menu = getattr(self, "_views_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        presets = list_view_presets()
+        if not presets:
+            empty = QAction("No layouts yet", self)
+            empty.setEnabled(False)
+            menu.addAction(empty)
+            return
+        for name, path, _layout in presets:
+            act = QAction(name, self)
+            act.triggered.connect(lambda _checked=False, item=path: self._apply_view_preset_path(item))
+            menu.addAction(act)
 
     def _build_math_menu(self, menu):
         math_menu = menu.addMenu("Math Channel")
@@ -1127,6 +1276,11 @@ class OscilloscopeWindow(QMainWindow):
         about = QAction("About", self)
         about.triggered.connect(self._show_about)
         menu.addAction(guide)
+        self.act_tips = QAction("Don't show tips again", self)
+        self.act_tips.setCheckable(True)
+        self.act_tips.setChecked(tips_disabled(self._qs))
+        self.act_tips.toggled.connect(self._on_tips_pref)
+        menu.addAction(self.act_tips)
         menu.addAction(about)
 
     def _rebuild_tests_menu(self):
@@ -1200,6 +1354,8 @@ class OscilloscopeWindow(QMainWindow):
             self.act_full.setChecked(False)
         self._install_docks()
         self.toolbar.show()
+        if hasattr(self, "tb_toolbar"):
+            self.tb_toolbar.show()
         self.menuBar().show()
         self.pan_bar.setVisible(True)
         self.act_pan.setChecked(True)
@@ -1213,6 +1369,8 @@ class OscilloscopeWindow(QMainWindow):
         self._close_popout()
         self._set_layout_mode(LAYOUT_OVERLAY)
         self._apply_monitor_preset(PRESET_SINGLE)
+        self._lock_all_timebases()
+        self._set_view_mode(MODE_LINKED)
         self._status = "Default workspace"
         self._refresh_status()
 
@@ -1259,6 +1417,9 @@ class OscilloscopeWindow(QMainWindow):
             self.compare_preset_tb.setMaximumWidth(96 if compact else 124)
         if hasattr(self, "mode_cb"):
             self.mode_cb.setMaximumWidth(78 if compact else 110)
+        if hasattr(self, "tb_ch"):
+            for i, box in enumerate(self.tb_ch):
+                box.setMaximumWidth(36 if compact else 42)
 
     def _save_layout(self):
         self._qs.setValue("geometry", self.saveGeometry())
@@ -1604,6 +1765,12 @@ class OscilloscopeWindow(QMainWindow):
         self._newest_traces = traces
         self._newest_rate = float(rate)
         origin = "simulated" if self.hw_cb.currentText().startswith("Simulator") or "Sim" in self.hw_cb.currentText() else "hardware"
+        channel_tb = None
+        if self._view_is_unlocked():
+            channel_tb = {
+                name: float(self._channel_ms.get(name, ms_per_div_from_label(self._display_timebase()))) * 1000.0
+                for name in (f"CH{i}" for i in range(1, self._channel_count + 1))
+            }
         stats = self.view.update_traces(
             traces, rate, enabled, mults,
             math_mode=self._math_mode,
@@ -1611,6 +1778,7 @@ class OscilloscopeWindow(QMainWindow):
             hires=self.act_hires.isChecked(),
             timebase_us=tb_us,
             pan_pct=pan,
+            channel_timebase_us=channel_tb,
             volts_per_div=self._display_volts_per_div(enabled, mults),
             channel_vdivs=self._channel_metric_vdivs(mults),
             lock_vertical=self._screen_vdiv is not None,
@@ -1653,7 +1821,7 @@ class OscilloscopeWindow(QMainWindow):
         shown = getattr(self, "_shown_capture", None)
         if not shown or not self._acquisition_running():
             return False
-        if shown.get("timebase") != self.tb_cb.currentText():
+        if self._tb_all_locked and shown.get("timebase") != self.tb_cb.currentText():
             return True
         return list(shown.get("vdiv") or []) != [box.currentText() for box in self.ch_vdiv]
 
@@ -2009,6 +2177,12 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_slider.blockSignals(True)
         self.tb_slider.setValue(self.tb_cb.currentIndex())
         self.tb_slider.blockSignals(False)
+        if not self._tb_all_locked:
+            self._apply_display_timebase_to_selection(self.tb_cb.currentText())
+            self._refresh_timebase_badges()
+            self._redisplay()
+            return
+        self._sync_channel_ms_to_capture(self.tb_cb.currentText())
         self.push_settings()
         self._reset_live_ring()
         self.view.reset_zoom()
@@ -3249,10 +3423,19 @@ class OscilloscopeWindow(QMainWindow):
                 self._ch_tb_actions[i].setVisible(visible)
             if i < len(getattr(self, "_ch_tb_all", [])):
                 self._ch_tb_all[i].setVisible(visible)
+            if i < len(getattr(self, "_tb_ch_actions", [])):
+                self._tb_ch_actions[i].setVisible(visible)
+            if i < len(getattr(self, "tb_ch", [])):
+                self.tb_ch[i].setVisible(visible)
             if i < len(getattr(self, "_ch_row_widgets", [])):
                 for widget in self._ch_row_widgets[i]:
                     widget.setVisible(visible)
         self.ch_tb = list(self._ch_tb_all[:count])
+        if hasattr(self, "tb_ch") and getattr(self, "_tb_all_locked", True):
+            for i, box in enumerate(self.tb_ch):
+                box.blockSignals(True)
+                box.setChecked(i < count)
+                box.blockSignals(False)
         current = self.src_cb.currentText()
         self.src_cb.blockSignals(True)
         self.src_cb.clear()
@@ -3279,9 +3462,15 @@ class OscilloscopeWindow(QMainWindow):
             mode = LAYOUT_OVERLAY
         self._layout_mode = mode
         overlay = mode == LAYOUT_OVERLAY
-        self.view.setVisible(overlay)
+        view_mode = getattr(self, "_view_mode", MODE_LINKED)
+        show_main = overlay and view_mode == MODE_LINKED
+        self.view.setVisible(show_main)
         self.stacked_view.setVisible(mode == LAYOUT_STACKED)
         self.split_view.setVisible(mode == LAYOUT_SPLIT)
+        if hasattr(self, "linked_split_view"):
+            self.linked_split_view.setVisible(overlay and view_mode == MODE_LINKED_SPLIT)
+        if hasattr(self, "unlocked_view"):
+            self.unlocked_view.setVisible(overlay and view_mode == MODE_UNLOCKED)
         if hasattr(self, "_layout_actions"):
             for name, act in self._layout_actions.items():
                 act.setChecked(name == mode)
@@ -3339,6 +3528,27 @@ class OscilloscopeWindow(QMainWindow):
             self.stacked_view.draw_traces(traces, enabled, rate, hires=hires)
         if self._layout_mode == LAYOUT_SPLIT and self.split_view.isVisible() and not self.isMinimized():
             self.split_view.draw_traces(traces, enabled, rate, hires=hires)
+        pan = self.pan_slider.value() / 1000.0 if hasattr(self, "pan_slider") else 1.0
+        offsets = self.view.layout.snapshot() if hasattr(self, "view") else {}
+        mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        if getattr(self, "_view_mode", MODE_LINKED) == MODE_LINKED_SPLIT and self.linked_split_view.isVisible():
+            self.linked_split_view.draw_traces(
+                traces, enabled, rate,
+                overview_ms=self._overview_ms,
+                detail_ms=self._detail_ms,
+                detail_center_frac=self._detail_center_frac,
+                pan_frac=pan,
+                offsets=offsets,
+                probe_mults=mults,
+            )
+        if getattr(self, "_view_mode", MODE_LINKED) == MODE_UNLOCKED and self.unlocked_view.isVisible():
+            self.unlocked_view.draw_traces(
+                traces, enabled, rate,
+                channel_ms=self._channel_ms,
+                pan_frac=pan,
+                offsets=offsets,
+                probe_mults=mults,
+            )
         pop = self._popout
         if pop is not None and pop.isVisible() and not pop.isMinimized():
             pop.draw_traces(traces, enabled, rate, hires=hires)
@@ -3353,6 +3563,258 @@ class OscilloscopeWindow(QMainWindow):
         self.hantek_worker.request_zero_calibrate()
         self._status = "Zero Calibrate: ground every input after warm-up"
         self._refresh_status()
+
+    def _channel_names(self):
+        return [f"CH{i}" for i in range(1, int(self._channel_count) + 1)]
+
+    def _selected_tb_channels(self):
+        names = []
+        for i, box in enumerate(getattr(self, "tb_ch", [])):
+            if i < self._channel_count and box.isChecked():
+                names.append(f"CH{i + 1}")
+        return names
+
+    def _view_is_unlocked(self):
+        if getattr(self, "_view_mode", MODE_LINKED) == MODE_UNLOCKED:
+            return True
+        enabled = {}
+        for i, box in enumerate(getattr(self, "ch_en", [])):
+            if i < self._channel_count:
+                enabled[f"CH{i + 1}"] = box.isChecked()
+        if timebases_differ(self._channel_ms, enabled=enabled):
+            return True
+        return not getattr(self, "_tb_all_locked", True)
+
+    def _sync_channel_ms_to_capture(self, label=None):
+        ms = ms_per_div_from_label(label or self.tb_cb.currentText())
+        self._channel_ms = snap_channels_together(self._channel_ms, ms, self._channel_names())
+        self._overview_ms = ms
+        if self._view_mode != MODE_LINKED_SPLIT:
+            self._detail_ms = ms
+
+    def _apply_display_timebase_to_selection(self, label):
+        ms = ms_per_div_from_label(label)
+        selected = self._selected_tb_channels() or self._channel_names()
+        self._channel_ms = apply_timebase_to_channels(
+            self._channel_ms, selected, ms, self._channel_names()
+        )
+        if self._view_mode == MODE_LINKED_SPLIT:
+            self._detail_ms = ms
+        if timebases_differ(self._channel_ms) or not self._tb_all_locked:
+            self._set_view_mode(MODE_UNLOCKED if self._view_mode != MODE_LINKED_SPLIT else self._view_mode)
+
+    def _on_tb_all_clicked(self, checked):
+        if checked:
+            self._lock_all_timebases()
+        else:
+            self._tb_all_locked = False
+            self._refresh_timebase_badges()
+
+    def _on_tb_channel_clicked(self, index):
+        box = self.tb_ch[index]
+        if self._tb_all_locked:
+            self._tb_all_locked = False
+            self.tb_all.blockSignals(True)
+            self.tb_all.setChecked(False)
+            self.tb_all.blockSignals(False)
+            for i, other in enumerate(self.tb_ch):
+                if i >= self._channel_count:
+                    continue
+                other.blockSignals(True)
+                other.setChecked(i == index)
+                other.blockSignals(False)
+        elif not any(item.isChecked() for item in self.tb_ch[: self._channel_count]):
+            box.blockSignals(True)
+            box.setChecked(True)
+            box.blockSignals(False)
+        self._refresh_timebase_badges()
+        if not self._tb_all_locked:
+            self._apply_display_timebase_to_selection(self.tb_cb.currentText())
+            self._redisplay()
+
+    def _lock_all_timebases(self):
+        self._tb_all_locked = True
+        if hasattr(self, "tb_all"):
+            self.tb_all.blockSignals(True)
+            self.tb_all.setChecked(True)
+            self.tb_all.blockSignals(False)
+        for i, box in enumerate(getattr(self, "tb_ch", [])):
+            box.blockSignals(True)
+            box.setChecked(i < self._channel_count)
+            box.blockSignals(False)
+        capture_label = None
+        shown = getattr(self, "_shown_capture", None) or {}
+        capture_label = shown.get("timebase") or self.tb_cb.currentText()
+        if capture_label and self.tb_cb.currentText() != capture_label:
+            self._set_timebase(capture_label)
+        self._sync_channel_ms_to_capture(capture_label)
+        if self._view_mode == MODE_UNLOCKED:
+            self._set_view_mode(MODE_LINKED)
+        self._refresh_timebase_badges()
+        self._redisplay()
+
+    def _sync_timebase_checks(self):
+        self._refresh_timebase_badges()
+
+    def _refresh_timebase_badges(self):
+        if not hasattr(self, "tb_badges"):
+            return
+        unlocked = self._view_is_unlocked()
+        enabled_ms = {}
+        for i, name in enumerate(self._channel_names()):
+            if i < len(self.ch_en) and (self.ch_en[i].isChecked() or (i < len(self.tb_ch) and self.tb_ch[i].isChecked())):
+                enabled_ms[name] = self._channel_ms.get(name, 1.0)
+        differ = timebases_differ(enabled_ms)
+        for i, badge in enumerate(self.tb_badges):
+            name = f"CH{i + 1}"
+            targeted = i < len(getattr(self, "tb_ch", [])) and self.tb_ch[i].isChecked()
+            channel_on = i < len(getattr(self, "ch_en", [])) and self.ch_en[i].isChecked()
+            show = i < self._channel_count and (targeted or channel_on) and (unlocked or differ)
+            if show:
+                ms = float(self._channel_ms.get(name, 1.0) or 1.0)
+                badge.setText(f"{name}: {format_ms_per_div(ms)}")
+                badge.setStyleSheet(
+                    f"color: {CH_COLORS[name]}; font-weight: bold; padding: 0 3px;"
+                )
+                badge.show()
+            else:
+                badge.hide()
+        self.tb_unlocked.setVisible(bool(unlocked or differ))
+
+    def _on_view_mode_combo(self, _index=None):
+        if self._view_sync:
+            return
+        mode = self.view_mode_cb.currentData() or MODE_LINKED
+        self._set_view_mode(str(mode))
+
+    def _set_view_mode(self, mode):
+        mode = mode if mode in (MODE_LINKED, MODE_LINKED_SPLIT, MODE_UNLOCKED) else MODE_LINKED
+        self._view_mode = mode
+        if hasattr(self, "view_mode_cb"):
+            self._view_sync = True
+            idx = self.view_mode_cb.findData(mode)
+            if idx >= 0:
+                self.view_mode_cb.setCurrentIndex(idx)
+            self._view_sync = False
+        for name, act in getattr(self, "_view_mode_actions", {}).items():
+            act.setChecked(name == mode)
+        if mode == MODE_UNLOCKED:
+            self._tb_all_locked = False
+            if hasattr(self, "tb_all"):
+                self.tb_all.blockSignals(True)
+                self.tb_all.setChecked(False)
+                self.tb_all.blockSignals(False)
+        if mode == MODE_LINKED and self._tb_all_locked:
+            self._sync_channel_ms_to_capture()
+        if mode == MODE_LINKED_SPLIT:
+            capture_ms = ms_per_div_from_label(self._display_timebase())
+            if self._overview_ms <= 0:
+                self._overview_ms = capture_ms
+            if self._detail_ms <= 0 or self._detail_ms >= self._overview_ms:
+                self._detail_ms = max(capture_ms / 20.0, 0.001)
+        self._set_layout_mode(self._layout_mode)
+        self._refresh_timebase_badges()
+        self._redisplay()
+
+    def _on_split_detail_center(self, frac):
+        self._detail_center_frac = min(max(float(frac), 0.0), 1.0)
+        self._paint_secondary_views()
+
+    def _current_view_layout(self, name="Current layout"):
+        layout = ViewLayout(
+            name=str(name),
+            mode=self._view_mode,
+            capture_timebase=self.tb_cb.currentText(),
+            overview_ms_per_div=float(self._overview_ms),
+            detail_ms_per_div=float(self._detail_ms),
+            detail_center_frac=float(self._detail_center_frac),
+        )
+        from view_layer import ChannelView
+
+        for i, ch_name in enumerate(self._channel_names()):
+            layout.channels[ch_name] = ChannelView(
+                name=ch_name,
+                enabled=bool(self.ch_en[i].isChecked()) if i < len(self.ch_en) else True,
+                offset=float(self.view.layout.offset(ch_name)),
+                unit=str(self.view.layout.unit(ch_name) or "V"),
+                ms_per_div=float(self._channel_ms.get(ch_name, self._overview_ms) or 1.0),
+            )
+        return layout
+
+    def _apply_view_layout(self, layout):
+        layout = layout if isinstance(layout, ViewLayout) else ViewLayout.from_dict(layout)
+        self._overview_ms = float(layout.overview_ms_per_div)
+        self._detail_ms = float(layout.detail_ms_per_div)
+        self._detail_center_frac = float(layout.detail_center_frac)
+        for i, ch_name in enumerate(self._channel_names()):
+            item = layout.channel(ch_name)
+            self._channel_ms[ch_name] = float(item.ms_per_div)
+            self.view.layout.set_offset(ch_name, float(item.offset))
+            self.view.layout.set_unit(ch_name, item.unit)
+            if i < len(self.ch_en):
+                self._set_channel_enabled(i, bool(item.enabled), notify=False)
+        enabled_ms = {
+            name: self._channel_ms.get(name, 1.0)
+            for i, name in enumerate(self._channel_names())
+            if i < len(self.ch_en) and self.ch_en[i].isChecked()
+        }
+        differ = timebases_differ(enabled_ms)
+        self._tb_all_locked = layout.mode != MODE_UNLOCKED and not differ
+        if hasattr(self, "tb_all"):
+            self.tb_all.blockSignals(True)
+            self.tb_all.setChecked(self._tb_all_locked)
+            self.tb_all.blockSignals(False)
+        self._set_view_mode(layout.mode if layout.mode != MODE_LINKED or not differ else MODE_UNLOCKED)
+        self._status = f"Loaded view layout: {layout.name}"
+        self._refresh_status()
+
+    def _apply_view_preset_path(self, path):
+        try:
+            layout = load_view_preset(path)
+        except (OSError, ValueError) as exc:
+            self._status = f"Could not load layout: {exc}"
+            self._refresh_status()
+            return
+        self._apply_view_layout(layout)
+
+    def _save_view_layout(self):
+        name, ok = QInputDialog.getText(self, "Save View Layout", "Layout name:")
+        if not ok or not str(name).strip():
+            return
+        layout = self._current_view_layout(str(name).strip())
+        path = save_user_layout(layout)
+        self._rebuild_views_menu()
+        self._status = f"Saved view layout to {path}"
+        self._refresh_status()
+
+    def _load_view_layout_dialog(self):
+        from PyQt6.QtWidgets import QFileDialog
+
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "Load View Layout", "", "View layouts (*.json)"
+        )
+        if path:
+            self._apply_view_preset_path(path)
+
+    def _maybe_show_quick_tip(self):
+        tip = tip_for_launch(self._qs)
+        if not tip or not hasattr(self, "tips_bar"):
+            return
+        self.tips_label.setText(tip)
+        self.tips_bar.show()
+
+    def _disable_quick_tips(self):
+        set_tips_disabled(self._qs, True)
+        if hasattr(self, "act_tips"):
+            self.act_tips.blockSignals(True)
+            self.act_tips.setChecked(True)
+            self.act_tips.blockSignals(False)
+        self.tips_bar.hide()
+
+    def _on_tips_pref(self, disabled):
+        set_tips_disabled(self._qs, bool(disabled))
+        if disabled and hasattr(self, "tips_bar"):
+            self.tips_bar.hide()
 
     def closeEvent(self, event):
         app = QApplication.instance()

@@ -1470,7 +1470,7 @@ class WaveformView(pg.PlotWidget):
         name = channel or self.layout.active
         return true_from_display(display_y, self.layout.offset(name))
 
-    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None, math_spec=None, probe_labels=None, confidence=None, origin=None, channel_vdivs=None):
+    def update_traces(self, traces, sample_rate, enabled_flags, probe_mults, math_mode="Off", lowpass=False, timebase_us=200.0, pan_pct=0.0, volts_per_div=1.0, lock_vertical=False, compare=None, hires=None, math_spec=None, probe_labels=None, confidence=None, origin=None, channel_vdivs=None, channel_timebase_us=None):
         stats = {}
         scaled = {}
         export = {}
@@ -1516,6 +1516,10 @@ class WaveformView(pg.PlotWidget):
             probe = probe_mults[idx] if idx < len(probe_mults) else 1.0
             # Probe and filters run on the visible window, not the whole ring.
             y_src, _start, _dt = self._window(traces[name], sample_rate, timebase_us, pan_pct)
+            if channel_timebase_us and name in channel_timebase_us:
+                y_src, _start, _dt = self._window(
+                    traces[name], sample_rate, float(channel_timebase_us[name]), pan_pct
+                )
             y = apply_probe(y_src, probe)
             if lowpass and len(y) > 9:
                 kernel = np.ones(9) / 9.0

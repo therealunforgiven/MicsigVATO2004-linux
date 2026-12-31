@@ -97,7 +97,12 @@ class HantekUiTests(unittest.TestCase):
         toolbar = []
         for act in win.toolbar.actions():
             widget = win.toolbar.widgetForAction(act)
-            if widget is not None and hasattr(widget, "text") and str(widget.text()).startswith("CH"):
+            if (
+                widget is not None
+                and hasattr(widget, "text")
+                and str(widget.objectName()).startswith("chBtn")
+                and str(widget.text()).startswith("CH")
+            ):
                 if act.isVisible():
                     toolbar.append(widget.text())
         self.assertEqual(toolbar, expected)

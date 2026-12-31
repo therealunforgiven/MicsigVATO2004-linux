@@ -27,6 +27,7 @@ See `WINDOWS_QUICKSTART.txt` in the zip.
   * `scope_backend.py`: `sigrok-cli` hardware adapter (designed for easy swap to custom STM32 hardware).
   * `simulator.py` & `presets.py`: 8 built-in automotive & HVAC test waveforms and guided presets.
   * `waveform_view.py`: High-speed `pyqtgraph` grid with anti-aliased peak-detect traces, dual ΔV/Δt/Hz rulers, 720° crank phase markers, reference trace overlays, optional display-only Hi-Res averaging, low-pass noise filter, and auto math for voltage error (A−B, |A−B|, aligned) and timing error (Δt, edge skew, tolerance band).
+  * `view_layer.py` / `presets/views/`: Display-only split view and per-channel ms/div windows sliced from the shared raw capture. Hardware timebase, USB capture, and the `(t, V)` buffer stay unchanged.
 * **`tests/` & `scripts/`**: Offline unit tests (`make test`) and automated `libsigrok` build script (`scripts/build-libsigrok.sh`).
 
 ## Hantek 1008C (8-Channel Automotive Scope — Beta)
