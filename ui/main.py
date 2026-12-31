@@ -865,6 +865,7 @@ class OscilloscopeWindow(QMainWindow):
             "settings_panel": self.settings_panel_btn,
             "plugin_arduino": self._make_plugin_toolbar_button("plugin_arduino", "Bench", self._open_arduino_verifier),
             "plugin_can": self._make_plugin_toolbar_button("plugin_can", "CAN", self._open_can_plugin),
+            "plugin_battery": self._make_plugin_toolbar_button("plugin_battery", "Battery", self._open_battery_test),
         }
         self._toolbar_layout = load_toolbar_layout(self._qs)
         self._apply_toolbar_layout(self._toolbar_layout)
@@ -4972,6 +4973,9 @@ class OscilloscopeWindow(QMainWindow):
         self.act_plugin_can = QAction("CAN Bus", self)
         self.act_plugin_can.triggered.connect(self._open_can_plugin)
         menu.addAction(self.act_plugin_can)
+        self.act_plugin_battery = QAction("Battery, Starting & Charging", self)
+        self.act_plugin_battery.triggered.connect(self._open_battery_test)
+        menu.addAction(self.act_plugin_battery)
         can_math = QAction("CAN-H − CAN-L math", self)
         can_math.triggered.connect(self._apply_can_math_preset)
         menu.addAction(can_math)
@@ -4985,6 +4989,9 @@ class OscilloscopeWindow(QMainWindow):
             self.act_plugin_arduino.setEnabled(bool(arduino and arduino.enabled and not arduino.error))
         if hasattr(self, "act_plugin_can"):
             self.act_plugin_can.setEnabled(bool(can and can.enabled and not can.error))
+        battery = host.get("battery-starting-charging") if host else None
+        if hasattr(self, "act_plugin_battery"):
+            self.act_plugin_battery.setEnabled(bool(battery and battery.enabled and not battery.error))
 
     def _open_plugin_manager(self):
         from plugin_manager import PluginManagerDialog
@@ -5049,6 +5056,27 @@ class OscilloscopeWindow(QMainWindow):
         )
         dialog = CanBusDialog(self)
         dialog.show_result(result)
+        dialog.exec()
+
+    def _open_battery_test(self):
+        record = self.plugin_host.get("battery-starting-charging")
+        if record is None or not record.enabled:
+            self._status = "Turn on Battery, Starting & Charging in Plugins → Manage Plugins…"
+            self._refresh_status()
+            return
+        if record.instance is None:
+            from plugin_host import load_plugin
+            load_plugin(record)
+        from battery_test_dialog import BatteryTestDialog
+
+        def capture():
+            traces = self._newest_traces if self._newest_traces is not None else self._last_traces
+            rate = self._newest_rate or self._last_rate
+            return traces, rate
+
+        dialog = BatteryTestDialog(record.instance, self._qs, capture_fn=capture, parent=self)
+        if not dialog.run_intake():
+            return
         dialog.exec()
 
     def _apply_can_math_preset(self):

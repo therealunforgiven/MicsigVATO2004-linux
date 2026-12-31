@@ -184,7 +184,7 @@ class ViewUiTests(unittest.TestCase):
         dialog = CustomizeToolbarDialog(load_toolbar_layout(win._qs), win)
         dialog._reset()
         restored = dialog.result_layout()
-        self.assertEqual(restored["hidden"], ["settings_panel", "plugin_arduino", "plugin_can"])
+        self.assertEqual(restored["hidden"], ["settings_panel", "plugin_arduino", "plugin_can", "plugin_battery"])
         self.assertEqual(restored["order"][0], "brand")
         dialog.close()
         win._reset_toolbar_layout()
