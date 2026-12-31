@@ -40,6 +40,7 @@ DEFAULT_ORDER = (
     "load_ref",
     "clear_ref",
     "compare_mode",
+    "settings_panel",
 )
 
 ITEM_LABELS = {
@@ -58,6 +59,7 @@ ITEM_LABELS = {
     "load_ref": "Load reference",
     "clear_ref": "Clear reference",
     "compare_mode": "Compare mode",
+    "settings_panel": "Settings panel window",
 }
 
 # These stay available; the Edit button itself is never listed.
@@ -67,7 +69,7 @@ ALWAYS_AVAILABLE = frozenset(DEFAULT_ORDER)
 def default_layout():
     return {
         "order": list(DEFAULT_ORDER),
-        "hidden": [],
+        "hidden": ["settings_panel"],
         "timebase_row": True,
         "monitor_control": True,
     }

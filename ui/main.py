@@ -126,6 +126,7 @@ from toolbar_icons import (
     load_layout_icon,
     pencil_icon,
     save_layout_icon,
+    settings_panel_icon,
     split_icon,
     unlocked_icon,
 )
@@ -159,6 +160,21 @@ from driver_api import (
 )
 from hantek1008c.simulator import HantekSimWorker
 from hantek1008c.worker import Hantek1008CWorker
+from panel_popout import (
+    GEOM_KEY,
+    HIDDEN_KEY,
+    ONTOP_KEY,
+    POPPED_KEY,
+    RIGHT_SIDE_PANELS,
+    SETTINGS_PANEL,
+    TOGGLE_SHORTCUT,
+    DockTitleBar,
+    PoppedPanelWindow,
+    connected_screen_rects,
+    panel_key,
+    primary_screen_rect,
+    rect_on_connected_screen,
+)
 from channel_drag import (
     EDGE_THRESHOLD_PX,
     ChannelDragGhost,
@@ -404,6 +420,9 @@ class OscilloscopeWindow(QMainWindow):
         self._battery_lock_notices = 0
 
         self._docks = {}
+        self._popped_panels = {}
+        self._panel_widgets = {}
+        self._docking_panel = False
         self._build_central()
         self._build_docks()
         self._build_toolbar()
@@ -414,6 +433,7 @@ class OscilloscopeWindow(QMainWindow):
         self.battery_gauge.raise_()
         self._install_docks()
         self._restore_layout()
+        self._restore_popped_panels()
         self._sync_trigger_line()
         self.push_settings()
         self._apply_source_channel_mode(self.hw_cb.currentText())
@@ -807,6 +827,16 @@ class OscilloscopeWindow(QMainWindow):
         self.compare_preset_tb.setToolTip(COMPARE_PRESET_TIPS["Off"])
         self.compare_preset_tb.currentTextChanged.connect(self._set_compare_preset)
         self.compare_mode_host = self._host_row(QLabel("Compare mode"), self.compare_preset_tb)
+        self.settings_panel_btn = QPushButton("Panel")
+        self.settings_panel_btn.setObjectName("settingsPanelBtn")
+        self.settings_panel_btn.setIcon(settings_panel_icon())
+        self.settings_panel_btn.setIconSize(QSize(16, 16))
+        self.settings_panel_btn.setMaximumWidth(68)
+        self.settings_panel_btn.setToolTip(
+            f"Show or hide the settings panel window ({TOGGLE_SHORTCUT}). "
+            "The waveform keeps the full width while the panel is popped out."
+        )
+        self.settings_panel_btn.clicked.connect(self._toggle_settings_panel_window)
         self.edit_toolbar_btn = QPushButton("Edit")
         self.edit_toolbar_btn.setObjectName("editToolbarBtn")
         self.edit_toolbar_btn.setIcon(pencil_icon())
@@ -829,6 +859,7 @@ class OscilloscopeWindow(QMainWindow):
             "load_ref": self.load_ref_btn,
             "clear_ref": self.clear_ref_btn,
             "compare_mode": self.compare_mode_host,
+            "settings_panel": self.settings_panel_btn,
         }
         self._toolbar_layout = load_toolbar_layout(self._qs)
         self._apply_toolbar_layout(self._toolbar_layout)
@@ -902,6 +933,15 @@ class OscilloscopeWindow(QMainWindow):
         self.tb_toolbar.addSeparator()
         self.tb_toolbar.addWidget(QLabel("Monitors"))
         self.tb_toolbar.addWidget(self.monitor_cb)
+        self.tb_toolbar.addSeparator()
+        self.settings_panel_tb_btn = QPushButton("Panel")
+        self.settings_panel_tb_btn.setObjectName("settingsPanelTimebaseBtn")
+        self.settings_panel_tb_btn.setIcon(settings_panel_icon())
+        self.settings_panel_tb_btn.setIconSize(QSize(16, 16))
+        self.settings_panel_tb_btn.setMaximumWidth(68)
+        self.settings_panel_tb_btn.setToolTip(self.settings_panel_btn.toolTip())
+        self.settings_panel_tb_btn.clicked.connect(self._toggle_settings_panel_window)
+        self.tb_toolbar.addWidget(self.settings_panel_tb_btn)
         self.tb_toolbar.setVisible(bool(self._toolbar_layout.get("timebase_row", True)))
 
     def _scroll(self, inner):
@@ -916,6 +956,12 @@ class OscilloscopeWindow(QMainWindow):
         dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
         dock.setWidget(self._scroll(inner) if title != "Graphing Meter" else inner)
         self._docks[title] = dock
+        self._panel_widgets[title] = dock.widget()
+        if title in RIGHT_SIDE_PANELS:
+            bar = DockTitleBar(title, dock)
+            bar.pop_out_requested.connect(lambda _checked=False, name=title: self._pop_out_panel(name))
+            bar.close_requested.connect(dock.hide)
+            dock.setTitleBarWidget(bar)
         return dock
 
     def _build_docks(self):
@@ -1379,6 +1425,24 @@ class OscilloscopeWindow(QMainWindow):
         customize = QAction("Customize Toolbar…", self)
         customize.triggered.connect(self._customize_toolbar)
         menu.addAction(customize)
+        self.act_settings_popout = QAction("Settings panel in separate window", self)
+        self.act_settings_popout.setCheckable(True)
+        self.act_settings_popout.setToolTip(
+            "Move Channels & Probes into its own window so the waveform keeps the full width."
+        )
+        self.act_settings_popout.toggled.connect(self._on_settings_popout_toggled)
+        menu.addAction(self.act_settings_popout)
+        self.act_settings_toggle = QAction(
+            f"Show settings panel window ({TOGGLE_SHORTCUT})", self
+        )
+        self.act_settings_toggle.setShortcut(QKeySequence(TOGGLE_SHORTCUT))
+        self.act_settings_toggle.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.act_settings_toggle.setToolTip(
+            f"Bring the popped-out settings panel to the front, or hide it and return to the scope ({TOGGLE_SHORTCUT})."
+        )
+        self.act_settings_toggle.triggered.connect(self._toggle_settings_panel_window)
+        menu.addAction(self.act_settings_toggle)
+        self.addAction(self.act_settings_toggle)
         menu.addSeparator()
         menu.addAction(self.act_full)
 
@@ -1577,6 +1641,7 @@ class OscilloscopeWindow(QMainWindow):
         self.view.set_hires_display(False)
         self.resize(1360, 820)
         self._close_popout()
+        self._dock_all_panels()
         self._set_layout_mode(LAYOUT_OVERLAY)
         self._apply_monitor_preset(PRESET_SINGLE)
         self._lock_all_timebases()
@@ -1653,6 +1718,7 @@ class OscilloscopeWindow(QMainWindow):
         self._qs.setValue("grid", self.act_grid.isChecked())
         self._qs.setValue("rulers", self.act_rulers.isChecked())
         self._qs.setValue("hires", self.act_hires.isChecked())
+        self._save_popped_panels()
         for key, field in (("notes_customer", "customer"), ("notes_vehicle", "vehicle"), ("notes_vin", "vin"), ("notes_body", "notes")):
             self._qs.setValue(key, self.session_notes.get(field, ""))
         self._qs.sync()
@@ -4735,6 +4801,153 @@ class OscilloscopeWindow(QMainWindow):
         if disabled and hasattr(self, "tips_bar"):
             self.tips_bar.hide()
 
+    def _settings_flag(self, key, default=False):
+        value = self._qs.value(key, default)
+        return value in (True, "true", "1", 1)
+
+    def _panel_widget(self, name):
+        widget = self._panel_widgets.get(name)
+        if widget is not None:
+            return widget
+        dock = self._docks.get(name)
+        return None if dock is None else dock.widget()
+
+    def _pop_out_panel(self, name, focus=True):
+        name = str(name)
+        if name not in RIGHT_SIDE_PANELS:
+            return None
+        existing = self._popped_panels.get(name)
+        if existing is not None:
+            existing.show()
+            if focus:
+                existing.raise_()
+                existing.activateWindow()
+            self._sync_settings_popout_action()
+            return existing
+        dock = self._docks.get(name)
+        widget = self._panel_widget(name)
+        if dock is None or widget is None:
+            return None
+        dock.hide()
+        widget.setParent(None)
+        win = PoppedPanelWindow(name, parent=None)
+        win.set_panel_widget(widget)
+        win.dock_requested.connect(self._dock_panel)
+        win.keep_on_top_changed.connect(self._on_panel_keep_on_top)
+        saved = self._qs.value(panel_key(name, GEOM_KEY))
+        if saved is not None:
+            win.restoreGeometry(saved)
+        placed = rect_on_connected_screen(
+            win.geometry(), connected_screen_rects(), primary_screen_rect()
+        )
+        win.setGeometry(placed)
+        win.set_keep_on_top(self._settings_flag(panel_key(name, ONTOP_KEY), False))
+        self._popped_panels[name] = win
+        hidden = self._settings_flag(panel_key(name, HIDDEN_KEY), False)
+        if hidden and not focus:
+            win.hide()
+        else:
+            win.show()
+            if focus:
+                win.raise_()
+                win.activateWindow()
+        self._qs.setValue(panel_key(name, POPPED_KEY), True)
+        self._qs.setValue(panel_key(name, HIDDEN_KEY), False if focus else hidden)
+        self._sync_settings_popout_action()
+        return win
+
+    def _dock_panel(self, name):
+        name = str(name)
+        if self._docking_panel:
+            return
+        win = self._popped_panels.get(name)
+        dock = self._docks.get(name)
+        if win is None or dock is None:
+            return
+        self._docking_panel = True
+        try:
+            self._qs.setValue(panel_key(name, GEOM_KEY), win.saveGeometry())
+            self._qs.setValue(panel_key(name, ONTOP_KEY), win.keep_on_top.isChecked())
+            widget = win.take_panel_widget()
+            if widget is None:
+                widget = self._panel_widget(name)
+            if widget is not None:
+                dock.setWidget(widget)
+                self._panel_widgets[name] = widget
+            win._docking = True
+            win.close()
+            win.deleteLater()
+            self._popped_panels.pop(name, None)
+            self._qs.setValue(panel_key(name, POPPED_KEY), False)
+            self._qs.setValue(panel_key(name, HIDDEN_KEY), False)
+            dock.show()
+            dock.raise_()
+        finally:
+            self._docking_panel = False
+        self._sync_settings_popout_action()
+
+    def _on_settings_popout_toggled(self, on):
+        if on:
+            self._pop_out_panel(SETTINGS_PANEL, focus=True)
+        elif SETTINGS_PANEL in self._popped_panels:
+            self._dock_panel(SETTINGS_PANEL)
+
+    def _toggle_settings_panel_window(self):
+        win = self._popped_panels.get(SETTINGS_PANEL)
+        if win is None:
+            self._pop_out_panel(SETTINGS_PANEL, focus=True)
+            return
+        if win.isVisible():
+            self._qs.setValue(panel_key(SETTINGS_PANEL, GEOM_KEY), win.saveGeometry())
+            win.hide()
+            self._qs.setValue(panel_key(SETTINGS_PANEL, HIDDEN_KEY), True)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            return
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        self._qs.setValue(panel_key(SETTINGS_PANEL, HIDDEN_KEY), False)
+
+    def _on_panel_keep_on_top(self, name, on):
+        self._qs.setValue(panel_key(name, ONTOP_KEY), bool(on))
+
+    def _sync_settings_popout_action(self):
+        if not hasattr(self, "act_settings_popout"):
+            return
+        popped = SETTINGS_PANEL in getattr(self, "_popped_panels", {})
+        self.act_settings_popout.blockSignals(True)
+        self.act_settings_popout.setChecked(popped)
+        self.act_settings_popout.blockSignals(False)
+
+    def _save_popped_panels(self):
+        for name, win in list(getattr(self, "_popped_panels", {}).items()):
+            self._qs.setValue(panel_key(name, POPPED_KEY), True)
+            self._qs.setValue(panel_key(name, GEOM_KEY), win.saveGeometry())
+            self._qs.setValue(panel_key(name, HIDDEN_KEY), not win.isVisible())
+            self._qs.setValue(panel_key(name, ONTOP_KEY), win.keep_on_top.isChecked())
+
+    def _restore_popped_panels(self):
+        for name in RIGHT_SIDE_PANELS:
+            if self._settings_flag(panel_key(name, POPPED_KEY), False):
+                hidden = self._settings_flag(panel_key(name, HIDDEN_KEY), False)
+                self._pop_out_panel(name, focus=not hidden)
+
+    def _dock_all_panels(self):
+        for name in list(getattr(self, "_popped_panels", {})):
+            self._dock_panel(name)
+        for name in RIGHT_SIDE_PANELS:
+            self._qs.setValue(panel_key(name, POPPED_KEY), False)
+            self._qs.setValue(panel_key(name, HIDDEN_KEY), False)
+
+    def _close_popped_panels(self):
+        self._save_popped_panels()
+        for win in list(getattr(self, "_popped_panels", {}).values()):
+            win._docking = True
+            win.close()
+        self._popped_panels = {}
+
     def closeEvent(self, event):
         app = QApplication.instance()
         if app is not None:
@@ -4742,6 +4955,7 @@ class OscilloscopeWindow(QMainWindow):
         self._save_layout()
         self._close_popout()
         self._close_channel_window()
+        self._close_popped_panels()
         self._shutdown_workers()
         self._wait_workers(1500)
         event.accept()

@@ -32,6 +32,12 @@ Each window shows its own ms/div label. A **Time-linked** badge turns into **Unl
 
 ![Linked T1/T2 cursors and the trigger marker across two windows](docs/dual_linked_cursors.png)
 
+* **Pop-out settings panel.** **Channels & Probes** and the other right-side panels can stay docked, as today, or move into their own resizable window so the waveform keeps the full width. Use **Pop Out** on the panel header, **View → Settings panel in separate window**, or the toolbar **Panel** button. **F2** shows or hides that window and returns focus to the scope. **Keep on top** floats a smaller panel over a corner while the trace keeps updating. **Dock**, or closing the window, puts the panel back on the right. The choice and window position are saved on this computer. If that monitor is gone, the window opens on the main screen.
+
+![Channels and Probes docked on the right, covering part of the waveform](docs/settings_panel_docked.png)
+
+![Channels and Probes popped out so the waveform keeps the full width](docs/settings_panel_popped.png)
+
 * **Hantek 1008C 8-channel beta.** The Hantek path adds CH5–CH8, stacked or split bank views, and a detachable CH5–CH8 window for a second monitor. The Micsig 4-channel path is unchanged.
 
 ![Hantek 1008C simulator in the CH1–4 / CH5–8 split layout](docs/hantek_eight_channel_split.png)
