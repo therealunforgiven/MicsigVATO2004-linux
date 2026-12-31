@@ -11,7 +11,7 @@ import time
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QSettings, QSize, Qt, QTimer
-from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QPixmap
+from PyQt6.QtGui import QAction, QActionGroup, QCursor, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -159,6 +159,13 @@ from driver_api import (
 )
 from hantek1008c.simulator import HantekSimWorker
 from hantek1008c.worker import Hantek1008CWorker
+from channel_drag import (
+    EDGE_THRESHOLD_PX,
+    ChannelDragGhost,
+    ChannelDropPreview,
+    pointer_past_window_edge,
+    target_monitor_for_drag,
+)
 from channel_monitors import (
     PRESET_1_3,
     PRESET_2_2_SIDE,
@@ -373,6 +380,9 @@ class OscilloscopeWindow(QMainWindow):
         self._cursors_on = False
         self._syncing_cursors = False
         self._trigger_time = None
+        self._handle_drag = None
+        self._drag_ghost = None
+        self._main_drop_preview = None
         self._channel_ms = {f"CH{i}": 1.0 for i in range(1, 9)}
         self._detail_center_frac = 0.5
         self._overview_ms = 1.0
@@ -430,6 +440,7 @@ class OscilloscopeWindow(QMainWindow):
         self.view.viewport_changed.connect(self._on_viewport_changed)
         self.view.layout_changed.connect(self._on_layout_changed)
         self.view.channel_activated.connect(self._on_channel_activated)
+        self.view.handle_drag.connect(self._on_main_handle_drag)
         lay.addWidget(self.view, stretch=1)
         self.stacked_view = StackedLaneView()
         self.split_view = SplitBankView()
@@ -475,6 +486,8 @@ class OscilloscopeWindow(QMainWindow):
         self.main_channel_board.channel_dropped.connect(self._bring_channel_back)
         self.main_channel_board.move_requested.connect(self._move_channel_to_other_monitor)
         self.main_channel_board.cursor_moved.connect(self._on_linked_cursor_moved)
+        self.main_channel_board.offset_changed.connect(self._on_pane_offset_changed)
+        self.main_channel_board.handle_drag.connect(self._on_board_handle_drag)
         self.linked_split_view.cursor_moved.connect(self._on_linked_cursor_moved)
         self.unlocked_view.cursor_moved.connect(self._on_linked_cursor_moved)
         lay.addWidget(self.main_channel_board, stretch=1)
@@ -3396,6 +3409,14 @@ class OscilloscopeWindow(QMainWindow):
                 if etype == QEvent.Type.Drop:
                     self._load_dropped_waveforms(paths)
                 return True
+        if self._handle_drag is not None:
+            if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._cancel_handle_drag()
+                return True
+            if etype == QEvent.Type.MouseMove:
+                self._update_handle_drag(QCursor.pos())
+            elif etype == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                self._finish_handle_drag()
         return super().eventFilter(obj, event)
 
     def dragEnterEvent(self, event):
@@ -3966,6 +3987,8 @@ class OscilloscopeWindow(QMainWindow):
             self._channel_window.bring_back_requested.connect(self._bring_channel_back)
             self._channel_window.closed.connect(self._on_channel_window_closed)
             self._channel_window.cursor_moved.connect(self._on_linked_cursor_moved)
+            self._channel_window.offset_changed.connect(self._on_pane_offset_changed)
+            self._channel_window.handle_drag.connect(self._on_detached_handle_drag)
         place_on_second_screen(self._channel_window, simulate=self._simulate_second_screen)
         self._channel_window.show()
         self._channel_window.raise_()
@@ -3996,6 +4019,151 @@ class OscilloscopeWindow(QMainWindow):
             act = menu.addAction("Move to other monitor")
             act.triggered.connect(lambda: self._move_channel_to_other_monitor(name))
         menu.exec(button.mapToGlobal(pos))
+
+    def _on_pane_offset_changed(self, name, value):
+        drag = self._handle_drag
+        if drag is not None and drag.get("cancelled") and str(name) == drag.get("name"):
+            self._restore_handle_offset(name, drag["offset"])
+            return
+        if hasattr(self, "view"):
+            self.view.layout.set_offset(str(name), float(value))
+
+    def _on_main_handle_drag(self, phase, name):
+        self._on_handle_drag_phase(phase, name, source_monitor=0)
+
+    def _on_board_handle_drag(self, phase, name):
+        self._on_handle_drag_phase(phase, name, source_monitor=0)
+
+    def _on_detached_handle_drag(self, phase, name):
+        self._on_handle_drag_phase(phase, name, source_monitor=1)
+
+    def _source_window_for_drag(self, source_monitor):
+        if int(source_monitor) == 1:
+            return getattr(self, "_channel_window", None)
+        return self
+
+    def _ensure_drag_chrome(self):
+        if self._drag_ghost is None:
+            self._drag_ghost = ChannelDragGhost()
+        if self._main_drop_preview is None:
+            self._main_drop_preview = ChannelDropPreview(self.centralWidget())
+
+    def _on_handle_drag_phase(self, phase, name, source_monitor):
+        phase = str(phase)
+        if phase == "start":
+            self._begin_handle_drag(name, source_monitor)
+        elif phase == "move":
+            if self._handle_drag is None:
+                self._begin_handle_drag(name, source_monitor)
+            self._update_handle_drag(QCursor.pos())
+        elif phase == "finish":
+            self._finish_handle_drag()
+
+    def _begin_handle_drag(self, name, source_monitor):
+        name = str(name)
+        self._ensure_drag_chrome()
+        self._handle_drag = {
+            "name": name,
+            "source": int(source_monitor),
+            "offset": float(self.view.layout.offset(name)),
+            "armed": False,
+            "cancelled": False,
+            "opened_preview": False,
+            "dual_before": self._dual_monitor_active(),
+        }
+
+    def _update_handle_drag(self, global_pos):
+        drag = self._handle_drag
+        if drag is None:
+            return
+        if drag.get("cancelled"):
+            self._restore_handle_offset(drag["name"], drag["offset"])
+            return
+        source = self._source_window_for_drag(drag["source"])
+        past = pointer_past_window_edge(source, global_pos, EDGE_THRESHOLD_PX)
+        can_switch = self._second_screen_ok()
+        armed = bool(past and can_switch)
+        drag["armed"] = armed
+        if not armed:
+            self._hide_drag_preview()
+            return
+        target = target_monitor_for_drag(drag["source"])
+        caption = "Drop on second monitor" if target == 1 else "Drop on main window"
+        color = CH_COLORS.get(drag["name"], "#E6EDF3")
+        self._drag_ghost.show_for(drag["name"], color, caption, global_pos)
+        if target == 1:
+            if self._channel_window is None:
+                self._ensure_channel_window()
+                drag["opened_preview"] = not drag["dual_before"]
+            preview = getattr(self._channel_window, "drop_preview", None)
+            if preview is None and self._channel_window is not None:
+                preview = ChannelDropPreview(self._channel_window.centralWidget())
+                self._channel_window.drop_preview = preview
+            if preview is not None:
+                preview.show_for(drag["name"], caption)
+            if self._main_drop_preview is not None:
+                self._main_drop_preview.hide()
+        else:
+            if self._main_drop_preview is not None:
+                self._main_drop_preview.show_for(drag["name"], caption)
+            preview = getattr(getattr(self, "_channel_window", None), "drop_preview", None)
+            if preview is not None:
+                preview.hide()
+
+    def _hide_drag_preview(self):
+        if self._drag_ghost is not None:
+            self._drag_ghost.hide()
+        if self._main_drop_preview is not None:
+            self._main_drop_preview.hide()
+        preview = getattr(getattr(self, "_channel_window", None), "drop_preview", None)
+        if preview is not None:
+            preview.hide()
+
+    def _restore_handle_offset(self, name, offset):
+        self.view.set_channel_offset(name, offset, redraw=True)
+        for board in (
+            getattr(self, "main_channel_board", None),
+            getattr(getattr(self, "_channel_window", None), "board", None),
+        ):
+            if board is None:
+                continue
+            pane = board.panes.get(name)
+            if pane is not None:
+                pane.set_offset(offset)
+
+    def _cancel_handle_drag(self):
+        drag = self._handle_drag
+        if drag is None:
+            return
+        drag["cancelled"] = True
+        drag["armed"] = False
+        self._restore_handle_offset(drag["name"], drag["offset"])
+        self._hide_drag_preview()
+        if drag.get("opened_preview") and not drag.get("dual_before"):
+            self._close_channel_window()
+        self._status = f"{drag['name']} stayed on its window"
+        self._refresh_status()
+
+    def _finish_handle_drag(self):
+        drag = self._handle_drag
+        if drag is None:
+            return
+        if drag.get("cancelled"):
+            self._restore_handle_offset(drag["name"], drag["offset"])
+            self._handle_drag = None
+            self._hide_drag_preview()
+            return
+        armed = bool(drag.get("armed"))
+        name = drag["name"]
+        source = int(drag["source"])
+        self._hide_drag_preview()
+        self._handle_drag = None
+        if not armed:
+            return
+        if source == 0:
+            self._move_channel_to_other_monitor(name)
+        else:
+            self._bring_channel_back(name)
 
     def _move_channel_to_other_monitor(self, name):
         name = str(name)

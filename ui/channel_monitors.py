@@ -37,7 +37,7 @@ from view_layer import (
     windows_are_time_linked,
 )
 from view_widgets import LinkedSplitView, UnlockedLaneView, _draw_xy
-from waveform_view import CH_COLORS
+from waveform_view import CH_COLORS, ChannelZeroHandle
 
 TIME_LINKED = "Time-linked"
 TIME_UNLOCKED = "Unlocked"
@@ -150,6 +150,8 @@ class ChannelPane(QWidget):
     move_requested = pyqtSignal(str)
     bring_back_requested = pyqtSignal(str)
     cursor_moved = pyqtSignal(str, float, float)
+    offset_changed = pyqtSignal(str, float)
+    handle_drag = pyqtSignal(str, str)
 
     def __init__(self, name, detached=False, parent=None):
         super().__init__(parent)
@@ -175,10 +177,18 @@ class ChannelPane(QWidget):
             on_cursor=self._on_cursor,
             on_place=self._on_cursor,
         )
+        self._offset = 0.0
+        self._last_draw = None
+        self.handle = ChannelZeroHandle(self.channel_name, color)
+        self.handle.set_drag_hook(self._on_handle_drag_hook)
+        self.handle.sigPositionChanged.connect(self._on_handle_moved)
+        self.handle.sigPositionChangeFinished.connect(self._on_handle_moved)
+        self.plot.addItem(self.handle)
         lay.addWidget(self.plot, stretch=1)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
         self.header.installEventFilter(self)
+        self.header.setToolTip("Right-click to move this channel, or drag the triangle handle.")
         self.setAcceptDrops(False)
 
     def _on_cursor(self, which, t1, t2):
@@ -204,8 +214,39 @@ class ChannelPane(QWidget):
             return None
         return self.marks.cursor_times()
 
+    def _handle_x(self):
+        xr = self.plot.viewRange()[0]
+        return float(min(xr[0], xr[1]))
+
+    def set_offset(self, offset):
+        self._offset = float(offset)
+        self._sync_handle()
+
+    def _sync_handle(self):
+        self.handle.blockSignals(True)
+        self.handle.setPos(self._handle_x(), float(self._offset))
+        self.handle.blockSignals(False)
+        self.handle.setVisible(True)
+
+    def _on_handle_drag_hook(self, phase, name):
+        self.handle_drag.emit(str(phase), str(name))
+
+    def _on_handle_moved(self, *_args):
+        y = float(self.handle.pos().y())
+        self._offset = y
+        if abs(float(self.handle.pos().x()) - self._handle_x()) > 1e-12:
+            self.handle.blockSignals(True)
+            self.handle.setPos(self._handle_x(), y)
+            self.handle.blockSignals(False)
+        if self._last_draw is not None:
+            raw, rate, ms, pan, _old = self._last_draw
+            self.draw(raw, rate, ms, pan_frac=pan, offset=y)
+        self.offset_changed.emit(self.channel_name, y)
+
     def draw(self, y, sample_rate, ms_per_div, pan_frac=1.0, offset=0.0):
         y = np.asarray(y, dtype=np.float64).reshape(-1)
+        self._last_draw = (y, sample_rate, ms_per_div, pan_frac, offset)
+        self._offset = float(offset)
         t, sl, _a, _b = slice_samples(y, sample_rate, span_seconds(ms_per_div), pan_frac=pan_frac)
         sl = apply_display_offset(sl, offset)
         td, yd = _draw_xy(t, sl)
@@ -216,6 +257,7 @@ class ChannelPane(QWidget):
             lo, hi = float(np.min(sl)), float(np.max(sl))
             pad = 0.1 * max(hi - lo, 0.1)
             self.plot.setYRange(lo - pad, hi + pad, padding=0)
+        self._sync_handle()
         return (float(t[0]), float(t[-1])) if len(t) else None
 
     def eventFilter(self, obj, event):
@@ -256,6 +298,8 @@ class ChannelBoard(QWidget):
     move_requested = pyqtSignal(str)
     bring_back_requested = pyqtSignal(str)
     cursor_moved = pyqtSignal(str, float, float)
+    offset_changed = pyqtSignal(str, float)
+    handle_drag = pyqtSignal(str, str)
 
     def __init__(self, detached=False, parent=None):
         super().__init__(parent)
@@ -284,7 +328,10 @@ class ChannelBoard(QWidget):
                 pane.move_requested.connect(self.move_requested.emit)
                 pane.bring_back_requested.connect(self.bring_back_requested.emit)
                 pane.cursor_moved.connect(self.cursor_moved.emit)
+                pane.offset_changed.connect(self.offset_changed.emit)
+                pane.handle_drag.connect(self.handle_drag.emit)
                 self.panes[name] = pane
+        self._rebuild(names)
 
     def set_time_marks(self, trigger_t, trigger_on, t1, t2, cursors_on):
         for pane in self.panes.values():
@@ -304,7 +351,6 @@ class ChannelBoard(QWidget):
             if times is not None:
                 return times
         return None
-        self._rebuild(names)
 
     def _rebuild(self, names):
         while self._layout.count():
@@ -346,6 +392,8 @@ class DetachedScopeWindow(QMainWindow):
     bring_back_requested = pyqtSignal(str)
     closed = pyqtSignal()
     cursor_moved = pyqtSignal(str, float, float)
+    offset_changed = pyqtSignal(str, float)
+    handle_drag = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -390,6 +438,9 @@ class DetachedScopeWindow(QMainWindow):
         self.board.cursor_moved.connect(self.cursor_moved.emit)
         self.split.cursor_moved.connect(self.cursor_moved.emit)
         self.unlocked.cursor_moved.connect(self.cursor_moved.emit)
+        self.board.offset_changed.connect(self.offset_changed.emit)
+        self.board.handle_drag.connect(self.handle_drag.emit)
+        self.drop_preview = None
         self._closed = False
         self._time_linked = True
 

@@ -303,6 +303,8 @@ class ChannelZeroHandle(pg.TargetItem):
     """Color-coded zero handle parked on the left gutter.
 
     The handle stays off the plot body so it cannot steal trigger-line drags.
+    Vertical drag still moves the channel offset. Sideways travel is reported
+    so a dual-monitor window switch can arm after the pointer leaves the edge.
     """
 
     def __init__(self, name, color):
@@ -318,6 +320,21 @@ class ChannelZeroHandle(pg.TargetItem):
         )
         self.channel_name = name
         self.setZValue(12)
+        self._drag_hook = None
+
+    def set_drag_hook(self, hook):
+        self._drag_hook = hook
+
+    def mouseDragEvent(self, ev):
+        if ev.isStart() and self._drag_hook is not None:
+            self._drag_hook("start", self.channel_name)
+        super().mouseDragEvent(ev)
+        if self._drag_hook is None:
+            return
+        if ev.isFinish():
+            self._drag_hook("finish", self.channel_name)
+        elif self.moving:
+            self._drag_hook("move", self.channel_name)
 
 
 class WaveformView(pg.PlotWidget):
@@ -326,6 +343,7 @@ class WaveformView(pg.PlotWidget):
     viewport_changed = pyqtSignal()
     layout_changed = pyqtSignal()
     channel_activated = pyqtSignal(str)
+    handle_drag = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         self.side_axis = ChannelSideAxis("right")
@@ -466,9 +484,13 @@ class WaveformView(pg.PlotWidget):
             marker = ChannelZeroHandle(name, color)
             marker.sigPositionChanged.connect(lambda *_args, n=name: self._on_marker_dragged(n))
             marker.sigPositionChangeFinished.connect(lambda *_args, n=name: self._on_marker_released(n))
+            marker.set_drag_hook(self._on_handle_drag_hook)
             marker.setVisible(False)
             self.addItem(marker)
             self._zero_markers[name] = marker
+
+    def _on_handle_drag_hook(self, phase, name):
+        self.handle_drag.emit(str(phase), str(name))
         self.side_axis.refresh_style()
 
     def set_rulers_visible(self, visible):

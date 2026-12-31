@@ -13,6 +13,9 @@ import numpy as np
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication
 
+from PyQt6.QtCore import QPoint
+
+from channel_drag import EDGE_THRESHOLD_PX, pointer_past_window_edge
 from channel_monitors import (
     PRESET_1_3,
     PRESET_2_2_STACK,
@@ -42,6 +45,20 @@ class MonitorMathTests(unittest.TestCase):
         fallen = fallback_monitors(stacked, False)
         self.assertEqual(set(fallen.values()), {0})
         self.assertEqual(monitors_for_preset(PRESET_ALL_ONE, 4)["CH3"], 0)
+
+    def test_edge_threshold_ignores_small_sideways_travel(self):
+        class _Win:
+            def frameGeometry(self):
+                from PyQt6.QtCore import QRect
+                return QRect(100, 80, 400, 300)
+
+        win = _Win()
+        inside = QPoint(120, 160)
+        just_out = QPoint(100 - 10, 160)
+        past = QPoint(100 - EDGE_THRESHOLD_PX - 2, 160)
+        self.assertFalse(pointer_past_window_edge(win, inside))
+        self.assertFalse(pointer_past_window_edge(win, just_out))
+        self.assertTrue(pointer_past_window_edge(win, past))
 
     def test_layout_json_keeps_monitor_map(self):
         layout = ViewLayout.from_dict({
@@ -193,6 +210,84 @@ class MonitorUiTests(unittest.TestCase):
         self.assertAlmostEqual(main_pane.marks.t1.value(), 0.020, places=9)
         self.assertEqual(win.main_delta_label.text(), "Δt 2.000 ms")
         self.assertEqual(win._channel_window.delta_label.text(), "Δt 2.000 ms")
+
+    def test_triangle_offset_still_moves_waveform(self):
+        win = self._window()
+        self._frame(win)
+        win._apply_monitor_channel_preset(PRESET_2_2_STACK)
+        self._app.processEvents()
+        pane = win.main_channel_board.panes["CH1"]
+        self.assertTrue(pane.handle.isVisible())
+        pane.handle.setPos(pane.handle.pos().x(), 1.25)
+        self._app.processEvents()
+        self.assertAlmostEqual(win.view.layout.offset("CH1"), 1.25, places=6)
+        self.assertAlmostEqual(pane._offset, 1.25, places=6)
+
+    def test_triangle_drag_past_edge_moves_channel_on_release(self):
+        win = self._window()
+        self._frame(win)
+        self._app.processEvents()
+        geo = win.frameGeometry()
+        win._begin_handle_drag("CH1", 0)
+        inside = QPoint(geo.center().x(), geo.center().y())
+        win._update_handle_drag(inside)
+        self.assertFalse(win._handle_drag["armed"])
+        self.assertEqual(win._channel_monitors["CH1"], 0)
+        past = QPoint(geo.right() + EDGE_THRESHOLD_PX + 8, geo.center().y())
+        win._update_handle_drag(past)
+        self.assertTrue(win._handle_drag["armed"])
+        self.assertTrue(win._drag_ghost.isVisible())
+        win._finish_handle_drag()
+        self._app.processEvents()
+        self.assertEqual(win._channel_monitors["CH1"], 1)
+        self.assertTrue(win._dual_monitor_active())
+        self.assertIsNotNone(win._channel_window)
+        self.assertIn("CH1", win._channel_window.board.panes)
+
+    def test_triangle_drag_short_of_threshold_does_not_switch(self):
+        win = self._window()
+        self._frame(win)
+        win._apply_monitor_channel_preset(PRESET_2_2_STACK)
+        self._app.processEvents()
+        geo = win.frameGeometry()
+        win._begin_handle_drag("CH2", 0)
+        win._update_handle_drag(QPoint(geo.right() + 8, geo.center().y()))
+        self.assertFalse(win._handle_drag["armed"])
+        win._finish_handle_drag()
+        self._app.processEvents()
+        self.assertEqual(win._channel_monitors["CH2"], 0)
+
+    def test_escape_cancels_triangle_window_drag(self):
+        win = self._window()
+        self._frame(win)
+        win.view.set_channel_offset("CH1", 0.4)
+        win._apply_monitor_channel_preset(PRESET_2_2_STACK)
+        self._app.processEvents()
+        geo = win.frameGeometry()
+        win._begin_handle_drag("CH1", 0)
+        win.view.set_channel_offset("CH1", 1.1)
+        win._update_handle_drag(QPoint(geo.right() + EDGE_THRESHOLD_PX + 8, geo.center().y()))
+        self.assertTrue(win._handle_drag["armed"])
+        win._cancel_handle_drag()
+        win._finish_handle_drag()
+        self._app.processEvents()
+        self.assertEqual(win._channel_monitors["CH1"], 0)
+        self.assertAlmostEqual(win.view.layout.offset("CH1"), 0.4, places=6)
+        self.assertFalse(win._drag_ghost.isVisible())
+
+    def test_triangle_drag_brings_channel_back(self):
+        win = self._window()
+        self._frame(win)
+        win._apply_monitor_channel_preset(PRESET_2_2_STACK)
+        self._app.processEvents()
+        geo = win._channel_window.frameGeometry()
+        win._begin_handle_drag("CH3", 1)
+        win._update_handle_drag(QPoint(geo.left() - EDGE_THRESHOLD_PX - 8, geo.center().y()))
+        self.assertTrue(win._handle_drag["armed"])
+        win._finish_handle_drag()
+        self._app.processEvents()
+        self.assertEqual(win._channel_monitors["CH3"], 0)
+        self.assertIn("CH3", win.main_channel_board.panes)
 
     def test_saved_preset_restores_monitor_map(self):
         win = self._window()
