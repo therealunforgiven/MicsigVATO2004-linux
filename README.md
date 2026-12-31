@@ -2,6 +2,32 @@
 
 Open-source `libsigrok` driver (`micsig-vto2004`) paired with a **PyQt6 + PyQtGraph** 4-channel automotive and HVAC diagnostic oscilloscope interface for Linux.
 
+## What you won't find in other scope software
+
+These are display and comparison tools in this suite. They do not change the hardware capture.
+
+* **Split View.** One capture, two time-locked panes: a wide cam/crank overview and a zoomed detail of the same spot. A dropped known-good reference is drawn on both panes.
+
+![Split View with a known-good reference on the overview and detail panes](docs/split_compare_reference.png)
+
+* **Per-channel timebases with an UNLOCKED TIME stamp.** Uncheck **All**, pick channels, and give them their own ms/div window from the shared buffer. The stamp stays up while channel times are independent, so phase is not read by accident. Click **All** to lock them again.
+
+![Unlocked per-channel timebases with the UNLOCKED TIME stamp](docs/unlocked_time_stamp.png)
+
+* **Waveform Comparison.** Drop a saved `.csv`, `.npz`, or `.json` known-good waveform. The file’s settings can be applied, and a math channel scores voltage or timing error against the live trace. There is no separate CCE-WAVE file format in this repository; those three file types are the saved-waveform formats.
+
+* **Saved layouts.** **Save Layout** / **Load Layout** store channel offsets, units, view mode, and per-channel ms/div as JSON under `presets/views/`. A saved capture can also carry that view layout, so dropping the file restores the view it was saved in. Ready-made layouts include **Cam/crank correlation compare** and **Ignition timing compare**.
+
+* **Custom toolbar.** The default bar shows Split, Unlocked, Compare, and Save/Load Layout. The pencil **Edit** button, **View → Customize Toolbar…**, or a right-click on the toolbar opens an editor to show, hide, and reorder items. The layout is saved on this computer only. **Reset to default** restores the factory bar.
+
+![Default toolbar with Split, Unlocked, Compare, Save/Load Layout, and Edit](docs/toolbar_default_features.png)
+
+![Customize Toolbar editor](docs/toolbar_customize_editor.png)
+
+* **Hantek 1008C 8-channel beta.** The Hantek path adds CH5–CH8, stacked or split bank views, and a detachable CH5–CH8 window for a second monitor. The Micsig 4-channel path is unchanged.
+
+![Hantek 1008C simulator in the CH1–4 / CH5–8 split layout](docs/hantek_eight_channel_split.png)
+
 ## Quick Install (Ubuntu / Debian)
 ```bash
 git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/MicsigVATO2004-linux

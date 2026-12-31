@@ -534,6 +534,11 @@ def settings_comment_lines(settings):
             lines.append(f"# {prefix}_{field}: {_comment_value(value)}")
         if ch.get("probe_factor") not in (None, ""):
             lines.append(f"# {prefix}_probe_factor: {float(ch['probe_factor']):.6g}")
+    layout = settings.get("view_layout")
+    if isinstance(layout, dict) and layout:
+        lines.append("# view_layout: " + json.dumps(_json_safe(layout), separators=(",", ":")))
+    elif isinstance(layout, str) and layout.strip():
+        lines.append("# view_layout: " + layout.strip())
     return lines
 
 
@@ -566,6 +571,13 @@ def parse_settings_comments(lines):
         try:
             settings["trigger_level"] = float(raw["trigger_level"])
         except ValueError:
+            pass
+    if raw.get("view_layout"):
+        try:
+            parsed = json.loads(raw["view_layout"])
+            if isinstance(parsed, dict):
+                settings["view_layout"] = parsed
+        except (TypeError, ValueError, json.JSONDecodeError):
             pass
     for key in _SETTINGS_TEXT_KEYS:
         if raw.get(key):
@@ -624,6 +636,18 @@ def _json_safe(settings):
             number = float(value)
             if math.isfinite(number):
                 out[key] = number
+        elif isinstance(value, dict):
+            out[key] = _json_safe(value)
+        elif isinstance(value, (list, tuple)):
+            packed = []
+            for item in value:
+                if isinstance(item, dict):
+                    packed.append(_json_safe(item))
+                elif isinstance(item, (bool, str, int, float)) or item is None:
+                    packed.append(item)
+                else:
+                    packed.append(str(item))
+            out[key] = packed
         else:
             out[key] = str(value)
     channels = []
@@ -976,6 +1000,7 @@ def _load_json_waveform(path):
     settings = {key: payload.get(key) for key in (
         "sample_rate", "timebase", "trigger_mode", "trigger_source", "trigger_level",
         "trigger_slope", "title", "notes", "customer", "vehicle", "vin", "units",
+        "view_layout",
     ) if payload.get(key) not in (None, "")}
     if isinstance(payload.get("channels"), list):
         settings["channels"] = payload["channels"]

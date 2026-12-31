@@ -150,6 +150,24 @@ def timebases_differ(channel_ms, enabled=None):
     return len(set(values)) > 1
 
 
+def source_timebase_ms(source, channel_ms, compare_channel="CH1"):
+    """Display ms/div for a compare source. Refs follow the live channel they sit on."""
+    name = str(source or "")
+    channel_ms = channel_ms or {}
+    if name.startswith("CH") and name in channel_ms:
+        return float(channel_ms[name])
+    if name in ("Ref A", "Ref B", "REF"):
+        return float(channel_ms.get(compare_channel, 1.0) or 1.0)
+    return float(channel_ms.get(name, 1.0) or 1.0)
+
+
+def compare_needs_unlocked_stamp(source_a, source_b, channel_ms, compare_channel="CH1"):
+    """True when the two compared sources are not on the same display timebase."""
+    a = source_timebase_ms(source_a, channel_ms, compare_channel)
+    b = source_timebase_ms(source_b, channel_ms, compare_channel)
+    return abs(a - b) > 1e-9
+
+
 def unlocked_from_selection(all_checked, selected_names, channel_count=4):
     """All checked keeps channels locked. A subset unlocks the timebase."""
     if all_checked:

@@ -18,6 +18,11 @@ from view_layer import (
 )
 from waveform_view import CH_COLORS, _peak_indices
 
+REF_PENS = {
+    "A": pg.mkPen(color=CH_COLORS["REFA"], width=1.45, style=Qt.PenStyle.DashLine),
+    "B": pg.mkPen(color=CH_COLORS["REFB"], width=1.45, style=Qt.PenStyle.DashLine),
+}
+
 UNLOCKED_BADGE = "UNLOCKED TIME"
 
 
@@ -75,6 +80,11 @@ class LinkedSplitView(QWidget):
         for name in CHANNEL_NAMES:
             self.overview_curves[name] = self.overview.plot([], [], pen=_pen(name), name=name)
             self.detail_curves[name] = self.detail.plot([], [], pen=_pen(name), name=name)
+        self.overview_refs = {}
+        self.detail_refs = {}
+        for slot in ("A", "B"):
+            self.overview_refs[slot] = self.overview.plot([], [], pen=REF_PENS[slot], name=f"REF{slot}")
+            self.detail_refs[slot] = self.detail.plot([], [], pen=REF_PENS[slot], name=f"REF{slot}")
         self._region = pg.LinearRegionItem(values=(0.0, 0.01), movable=True, brush=(31, 111, 235, 50))
         self._region.setZValue(10)
         self.overview.addItem(self._region)
@@ -116,9 +126,11 @@ class LinkedSplitView(QWidget):
         pan_frac=1.0,
         offsets=None,
         probe_mults=None,
+        refs=None,
     ):
         traces = traces or {}
         offsets = offsets or {}
+        refs = refs or {}
         overview_span = span_seconds(overview_ms)
         detail_span = span_seconds(detail_ms)
         n = 0
@@ -165,6 +177,29 @@ class LinkedSplitView(QWidget):
             self.overview_curves[name].setData(td, yd)
             td, yd = _draw_xy(t_d, y_d)
             self.detail_curves[name].setData(td, yd)
+            if len(y_o):
+                y_over_all.append(y_o)
+            if len(y_d):
+                y_det_all.append(y_d)
+        for slot in ("A", "B"):
+            item = refs.get(slot)
+            if not item:
+                self.overview_refs[slot].setData([], [])
+                self.detail_refs[slot].setData([], [])
+                continue
+            t_ref, y_ref = item[0], item[1]
+            t_ref = np.asarray(t_ref, dtype=np.float64).reshape(-1)
+            y_ref = np.asarray(y_ref, dtype=np.float64).reshape(-1)
+            nref = min(len(t_ref), len(y_ref))
+            t_ref, y_ref = t_ref[:nref], y_ref[:nref]
+            if nref:
+                t_ref = t_ref - float(t_ref[0])
+            t_o, y_o = slice_time_window(t_ref, y_ref, o0, o1)
+            t_d, y_d = slice_time_window(t_ref, y_ref, d0, d1)
+            td, yd = _draw_xy(t_o, y_o)
+            self.overview_refs[slot].setData(td, yd)
+            td, yd = _draw_xy(t_d, y_d)
+            self.detail_refs[slot].setData(td, yd)
             if len(y_o):
                 y_over_all.append(y_o)
             if len(y_d):
@@ -217,6 +252,7 @@ class UnlockedLaneView(QWidget):
         self.curves = {}
         self.labels = {}
         self._wraps = {}
+        self.ref_curves = {}
         for name in CHANNEL_NAMES:
             wrap = QWidget()
             wrap_lay = QVBoxLayout(wrap)
@@ -228,10 +264,13 @@ class UnlockedLaneView(QWidget):
             _style_plot(plot, f"{name} time (s)")
             plot.setMaximumHeight(120)
             curve = plot.plot([], [], pen=_pen(name), antialias=False)
+            ref_a = plot.plot([], [], pen=REF_PENS["A"])
+            ref_b = plot.plot([], [], pen=REF_PENS["B"])
             wrap_lay.addWidget(label)
             wrap_lay.addWidget(plot)
             self.plots[name] = plot
             self.curves[name] = curve
+            self.ref_curves[name] = {"A": ref_a, "B": ref_b}
             self.labels[name] = label
             lay.addWidget(wrap)
             self._wraps[name] = wrap
@@ -250,10 +289,14 @@ class UnlockedLaneView(QWidget):
         pan_frac=1.0,
         offsets=None,
         probe_mults=None,
+        refs=None,
+        ref_channel="CH1",
+        unlocked_stamp=True,
     ):
         traces = traces or {}
         offsets = offsets or {}
         channel_ms = channel_ms or {}
+        refs = refs or {}
         windows = {}
         for idx, name in enumerate(CHANNEL_NAMES):
             on = idx < len(enabled) and enabled[idx] and name in traces
@@ -278,6 +321,31 @@ class UnlockedLaneView(QWidget):
                 pad = 0.1 * max(hi - lo, 0.1)
                 self.plots[name].setYRange(lo - pad, hi + pad, padding=0)
             stamp = format_ms_per_div(ms)
-            self.labels[name].setText(f"{name}   {stamp}   {UNLOCKED_BADGE}")
+            suffix = f"   {UNLOCKED_BADGE}" if unlocked_stamp else ""
+            self.labels[name].setText(f"{name}   {stamp}{suffix}")
+            for slot in ("A", "B"):
+                curve = self.ref_curves.get(name, {}).get(slot)
+                item = refs.get(slot) if name == ref_channel else None
+                if curve is None:
+                    continue
+                if not item or not len(t):
+                    curve.setData([], [])
+                    continue
+                t_ref = np.asarray(item[0], dtype=np.float64).reshape(-1)
+                y_ref = np.asarray(item[1], dtype=np.float64).reshape(-1)
+                nref = min(len(t_ref), len(y_ref))
+                t_ref, y_ref = t_ref[:nref], y_ref[:nref]
+                if nref:
+                    t_ref = t_ref - float(t_ref[0])
+                t_r, y_r = slice_time_window(t_ref, y_ref, float(t[0]), float(t[-1]))
+                td, yd = _draw_xy(t_r, y_r)
+                curve.setData(td, yd)
             windows[name] = {"t": t, "y": sl, "start": start, "stop": stop, "ms_per_div": ms}
+        if unlocked_stamp:
+            self.badge.setText(UNLOCKED_BADGE)
+            self.badge.show()
+            self.note.setText("Channel times are independent. Compare timing only after clicking All.")
+        else:
+            self.badge.hide()
+            self.note.setText("Compared traces share this channel timebase.")
         return windows

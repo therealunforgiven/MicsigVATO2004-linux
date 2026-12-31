@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
+from PyQt6.QtCore import QEvent, QSettings, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -110,6 +111,20 @@ from view_layer import (
 )
 from view_presets import list_view_presets, load_view_preset, save_user_layout
 from view_widgets import LinkedSplitView, UnlockedLaneView
+from toolbar_icons import (
+    compare_icon,
+    load_layout_icon,
+    pencil_icon,
+    save_layout_icon,
+    split_icon,
+    unlocked_icon,
+)
+from toolbar_customize import (
+    CustomizeToolbarDialog,
+    load_toolbar_layout,
+    reset_toolbar_layout,
+    save_toolbar_layout,
+)
 from battery_gauge import (
     CRITICAL_PCT,
     GAUGE_HEIGHT,
@@ -550,10 +565,30 @@ class OscilloscopeWindow(QMainWindow):
         self.ruler_bar.setVisible(False)
         lay.addWidget(self.ruler_bar)
 
+    def _feature_button(self, text, icon, tip, checkable=False):
+        btn = QPushButton(text)
+        btn.setIcon(icon)
+        btn.setIconSize(QSize(16, 16))
+        btn.setCheckable(bool(checkable))
+        btn.setToolTip(tip)
+        btn.setStyleSheet("padding: 4px 7px;")
+        return btn
+
+    def _host_row(self, *widgets):
+        host = QWidget()
+        row = QHBoxLayout(host)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(3)
+        for widget in widgets:
+            row.addWidget(widget)
+        return host
+
     def _build_toolbar(self):
         self.toolbar = QToolBar("Main")
         self.toolbar.setObjectName("MainToolbar")
-        self.toolbar.setMovable(False)
+        self.toolbar.setMovable(True)
+        self.toolbar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.toolbar.customContextMenuRequested.connect(self._toolbar_context_menu)
         self.addToolBar(self.toolbar)
         self.run_btn = QPushButton("Run")
         self.run_btn.setObjectName("runBtn")
@@ -570,19 +605,56 @@ class OscilloscopeWindow(QMainWindow):
             if not pix.isNull():
                 self.brand_badge.setPixmap(pix.scaledToHeight(18, Qt.TransformationMode.SmoothTransformation))
         self.brand_badge.setContentsMargins(0, 0, 0, 0)
-        self.toolbar.addWidget(self.brand_badge)
         tag = QLabel(BRAND_TAGLINE)
         self.brand_tagline = tag
         tag.setObjectName("brandTagline")
         tag.setStyleSheet("color: #67E8F9; font-weight: bold; font-size: 12px; padding: 0 2px;")
-        self.toolbar.addWidget(tag)
-        self.toolbar.addSeparator()
-        self.toolbar.addWidget(self.run_btn)
-        self.toolbar.addWidget(self.stop_btn)
-        self.toolbar.addSeparator()
+        self.brand_host = self._host_row(self.brand_badge, tag)
+        self.split_btn = self._feature_button(
+            "Split",
+            split_icon(),
+            "Split View: wide overview plus a time-locked detail pane on the same capture.",
+            checkable=True,
+        )
+        self.split_btn.setObjectName("splitViewBtn")
+        self.split_btn.clicked.connect(self._toggle_split_view)
+        self.unlocked_btn = self._feature_button(
+            "Unlocked",
+            unlocked_icon(),
+            "Per-channel timebase. Uncheck All, then pick channels. UNLOCKED TIME means channel times are independent.",
+            checkable=True,
+        )
+        self.unlocked_btn.setObjectName("unlockedViewBtn")
+        self.unlocked_btn.clicked.connect(self._toggle_unlocked_view)
+        self.compare_btn = self._feature_button(
+            "Compare",
+            compare_icon(),
+            "Waveform Comparison: overlay a saved known-good trace and score voltage or timing error.",
+            checkable=True,
+        )
+        self.compare_btn.setObjectName("compareBtn")
+        self.compare_btn.clicked.connect(self._toggle_compare_from_toolbar)
+        self.save_layout_btn = self._feature_button(
+            "Save Layout",
+            save_layout_icon(),
+            "Save channel offsets, units, view mode, and per-channel ms/div as a JSON layout.",
+        )
+        self.save_layout_btn.setObjectName("saveLayoutBtn")
+        self.save_layout_btn.clicked.connect(self._save_view_layout)
+        self.load_layout_btn = self._feature_button(
+            "Load Layout",
+            load_layout_icon(),
+            "Load a saved JSON view layout.",
+        )
+        self.load_layout_btn.setObjectName("loadLayoutBtn")
+        self.load_layout_btn.clicked.connect(self._load_view_layout_dialog)
         self.ch_tb = []
         self._ch_tb_all = []
         self._ch_tb_actions = []
+        self.channel_host = QWidget()
+        channel_row = QHBoxLayout(self.channel_host)
+        channel_row.setContentsMargins(0, 0, 0, 0)
+        channel_row.setSpacing(3)
         for i in range(8):
             name = f"CH{i + 1}"
             btn = QPushButton(name)
@@ -592,30 +664,22 @@ class OscilloscopeWindow(QMainWindow):
             btn.setToolTip(f"Show or hide {name}")
             self._ch_tb_all.append(btn)
             btn.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
-            # Keep every channel button on the toolbar in CH1..CH8 order.
-            # Hide CH5–CH8 through the toolbar action so QToolBar cannot reshuffle them.
-            action = self.toolbar.addWidget(btn)
-            self._ch_tb_actions.append(action)
+            channel_row.addWidget(btn)
+            self._ch_tb_actions.append(btn)
             if i < 4:
                 self.ch_tb.append(btn)
                 self._paint_channel_button(i)
             else:
-                action.setVisible(False)
                 btn.hide()
         self.view.setXRange(0.0, timebase_to_us("1 ms/div") * 1e-6 * 10.0, padding=0)
-        self.toolbar.addSeparator()
-        self.toolbar.addWidget(QLabel("Trigger"))
         self.mode_cb = QComboBox()
         self.mode_cb.addItems(["Off", "Auto", "Normal", "Single"])
         self.mode_cb.setCurrentText("Off")
         self.mode_cb.currentTextChanged.connect(self._on_trigger_mode_changed)
-        self.toolbar.addWidget(self.mode_cb)
-        self.toolbar.addSeparator()
+        self.trigger_host = self._host_row(QLabel("Trigger"), self.mode_cb)
         self.auto_scale_btn = QPushButton("Auto-Scale")
         self.auto_scale_btn.setToolTip("Fit the vertical grid to the enabled channels")
         self.auto_scale_btn.clicked.connect(self.auto_scale)
-        self.toolbar.addWidget(self.auto_scale_btn)
-        self.toolbar.addWidget(QLabel("V/div"))
         self.screen_vdiv_cb = QComboBox()
         self.screen_vdiv_cb.setToolTip(
             "On-screen vertical zoom. Does not change the hardware V/div sent to the scope."
@@ -626,18 +690,14 @@ class OscilloscopeWindow(QMainWindow):
         self.screen_vdiv_cb.setMaximumWidth(92)
         self.screen_vdiv_cb.setCurrentText("Auto")
         self.screen_vdiv_cb.currentTextChanged.connect(self._on_screen_vdiv)
-        self.toolbar.addWidget(self.screen_vdiv_cb)
+        self.vdiv_host = self._host_row(QLabel("V/div"), self.screen_vdiv_cb)
         self._screen_vdiv = None
-        self.toolbar.addSeparator()
-        load_ref = QPushButton("Load")
-        load_ref.setToolTip("Load one or two reference waveforms (.csv, .npz, .json)")
-        load_ref.clicked.connect(self._load_ref_dialog)
-        self.toolbar.addWidget(load_ref)
-        clear_ref = QPushButton("Clear")
-        clear_ref.setToolTip("Remove Ref A and Ref B")
-        clear_ref.clicked.connect(self._clear_reference)
-        self.toolbar.addWidget(clear_ref)
-        self.toolbar.addWidget(QLabel("Compare"))
+        self.load_ref_btn = QPushButton("Load")
+        self.load_ref_btn.setToolTip("Load one or two reference waveforms (.csv, .npz, .json)")
+        self.load_ref_btn.clicked.connect(self._load_ref_dialog)
+        self.clear_ref_btn = QPushButton("Clear")
+        self.clear_ref_btn.setToolTip("Remove Ref A and Ref B")
+        self.clear_ref_btn.clicked.connect(self._clear_reference)
         self.compare_preset_tb = QComboBox()
         self.compare_preset_tb.setObjectName("comparePresetToolbar")
         self.compare_preset_tb.addItems(list(COMPARE_PRESETS))
@@ -648,11 +708,38 @@ class OscilloscopeWindow(QMainWindow):
         self.compare_preset_tb.setMaximumWidth(124)
         self.compare_preset_tb.setToolTip(COMPARE_PRESET_TIPS["Off"])
         self.compare_preset_tb.currentTextChanged.connect(self._set_compare_preset)
-        self.toolbar.addWidget(self.compare_preset_tb)
+        self.compare_mode_host = self._host_row(QLabel("Compare mode"), self.compare_preset_tb)
+        self.edit_toolbar_btn = QPushButton("Edit")
+        self.edit_toolbar_btn.setObjectName("editToolbarBtn")
+        self.edit_toolbar_btn.setIcon(pencil_icon())
+        self.edit_toolbar_btn.setIconSize(QSize(14, 14))
+        self.edit_toolbar_btn.setToolTip("Customize Toolbar: show, hide, and reorder buttons.")
+        self.edit_toolbar_btn.clicked.connect(self._customize_toolbar)
+        self._toolbar_widgets = {
+            "brand": self.brand_host,
+            "run": self.run_btn,
+            "stop": self.stop_btn,
+            "split": self.split_btn,
+            "unlocked": self.unlocked_btn,
+            "compare": self.compare_btn,
+            "save_layout": self.save_layout_btn,
+            "load_layout": self.load_layout_btn,
+            "channels": self.channel_host,
+            "trigger": self.trigger_host,
+            "autoscale": self.auto_scale_btn,
+            "vdiv": self.vdiv_host,
+            "load_ref": self.load_ref_btn,
+            "clear_ref": self.clear_ref_btn,
+            "compare_mode": self.compare_mode_host,
+        }
+        self._toolbar_layout = load_toolbar_layout(self._qs)
+        self._apply_toolbar_layout(self._toolbar_layout)
 
         self.tb_toolbar = QToolBar("Timebase")
         self.tb_toolbar.setObjectName("TimebaseToolbar")
-        self.tb_toolbar.setMovable(False)
+        self.tb_toolbar.setMovable(True)
+        self.tb_toolbar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tb_toolbar.customContextMenuRequested.connect(self._toolbar_context_menu)
         self.addToolBarBreak()
         self.addToolBar(self.tb_toolbar)
         self.tb_toolbar.addWidget(QLabel("Timebase"))
@@ -714,6 +801,7 @@ class OscilloscopeWindow(QMainWindow):
         self.view_mode_cb.setToolTip("Linked: one time axis. Split: overview + detail. Unlocked: per-channel ms/div.")
         self.view_mode_cb.currentIndexChanged.connect(self._on_view_mode_combo)
         self.tb_toolbar.addWidget(self.view_mode_cb)
+        self.tb_toolbar.setVisible(bool(self._toolbar_layout.get("timebase_row", True)))
 
     def _scroll(self, inner):
         scroll = QScrollArea()
@@ -1172,6 +1260,9 @@ class OscilloscopeWindow(QMainWindow):
         load_view.triggered.connect(self._load_view_layout_dialog)
         menu.addAction(save_view)
         menu.addAction(load_view)
+        customize = QAction("Customize Toolbar…", self)
+        customize.triggered.connect(self._customize_toolbar)
+        menu.addAction(customize)
         menu.addSeparator()
         menu.addAction(self.act_full)
 
@@ -1414,12 +1505,25 @@ class OscilloscopeWindow(QMainWindow):
         if hasattr(self, "screen_vdiv_cb"):
             self.screen_vdiv_cb.setMaximumWidth(72 if compact else 92)
         if hasattr(self, "compare_preset_tb"):
-            self.compare_preset_tb.setMaximumWidth(96 if compact else 124)
+            self.compare_preset_tb.setMaximumWidth(88 if compact else 124)
+        if hasattr(self, "save_layout_btn"):
+            self.save_layout_btn.setText("Save" if compact else "Save Layout")
+        if hasattr(self, "load_layout_btn"):
+            self.load_layout_btn.setText("Load Lay" if compact else "Load Layout")
+        if hasattr(self, "compare_mode_host"):
+            label = self.compare_mode_host.findChild(QLabel)
+            if label is not None:
+                label.setVisible(not compact)
         if hasattr(self, "mode_cb"):
             self.mode_cb.setMaximumWidth(78 if compact else 110)
         if hasattr(self, "tb_ch"):
             for i, box in enumerate(self.tb_ch):
                 box.setMaximumWidth(36 if compact else 42)
+        for name in ("split_btn", "unlocked_btn", "compare_btn", "save_layout_btn", "load_layout_btn", "edit_toolbar_btn"):
+            btn = getattr(self, name, None)
+            if btn is None:
+                continue
+            btn.setStyleSheet("padding: 3px 5px; font-size: 11px;" if compact else "padding: 4px 7px;")
 
     def _save_layout(self):
         self._qs.setValue("geometry", self.saveGeometry())
@@ -2538,6 +2642,10 @@ class OscilloscopeWindow(QMainWindow):
                     act.blockSignals(True)
                     act.setChecked(act.data() == name)
                     act.blockSignals(False)
+            if hasattr(self, "compare_btn"):
+                self.compare_btn.blockSignals(True)
+                self.compare_btn.setChecked(name != "Off")
+                self.compare_btn.blockSignals(False)
             if name != "Off" and self._math_mode != "Off":
                 self._math_mode = "Off"
                 for act in self._math_group.actions():
@@ -2904,6 +3012,7 @@ class OscilloscopeWindow(QMainWindow):
             "vin": self.session_notes.get("vin", ""),
             "units": "bnc",
             "channels": channels,
+            "view_layout": self._current_view_layout("capture view").to_dict(),
         }
 
     def _save_screenshot(self):
@@ -3231,6 +3340,15 @@ class OscilloscopeWindow(QMainWindow):
             loaded.append(item)
         if self.apply_settings_cb.isChecked():
             self.apply_file_settings(loaded[0].scope_settings())
+        layout = (loaded[0].settings or {}).get("view_layout")
+        if isinstance(layout, str) and layout.strip():
+            try:
+                import json
+                layout = json.loads(layout)
+            except (TypeError, ValueError):
+                layout = None
+        if isinstance(layout, dict) and layout:
+            self._apply_view_layout(layout)
         self._install_loaded_reference("A", loaded[0])
         if len(loaded) == 2:
             self._install_loaded_reference("B", loaded[1])
@@ -3531,6 +3649,11 @@ class OscilloscopeWindow(QMainWindow):
         pan = self.pan_slider.value() / 1000.0 if hasattr(self, "pan_slider") else 1.0
         offsets = self.view.layout.snapshot() if hasattr(self, "view") else {}
         mults = [PROBE_SCALES[box.currentText()] for box in self.ch_probe]
+        refs = {}
+        for slot in ("A", "B"):
+            item = (getattr(self.view, "_refs", None) or {}).get(slot)
+            if item is not None and self.view._ref_visible.get(slot, True):
+                refs[slot] = (item[0], item[1])
         if getattr(self, "_view_mode", MODE_LINKED) == MODE_LINKED_SPLIT and self.linked_split_view.isVisible():
             self.linked_split_view.draw_traces(
                 traces, enabled, rate,
@@ -3540,14 +3663,27 @@ class OscilloscopeWindow(QMainWindow):
                 pan_frac=pan,
                 offsets=offsets,
                 probe_mults=mults,
+                refs=refs,
             )
         if getattr(self, "_view_mode", MODE_LINKED) == MODE_UNLOCKED and self.unlocked_view.isVisible():
+            source_a = self.compare_source_a.currentText() if hasattr(self, "compare_source_a") else "CH1"
+            source_b = self.compare_source_b.currentText() if hasattr(self, "compare_source_b") else "Ref A"
+            stamp = self._view_is_unlocked()
+            if self._compare_preset != "Off":
+                from view_layer import compare_needs_unlocked_stamp
+                stamp = stamp or compare_needs_unlocked_stamp(
+                    source_a, source_b, self._channel_ms, compare_channel="CH1"
+                )
+            ref_channel = source_a if str(source_a).startswith("CH") else "CH1"
             self.unlocked_view.draw_traces(
                 traces, enabled, rate,
                 channel_ms=self._channel_ms,
                 pan_frac=pan,
                 offsets=offsets,
                 probe_mults=mults,
+                refs=refs,
+                ref_channel=ref_channel,
+                unlocked_stamp=stamp,
             )
         pop = self._popout
         if pop is not None and pop.isVisible() and not pop.isMinimized():
@@ -3681,6 +3817,87 @@ class OscilloscopeWindow(QMainWindow):
                 badge.hide()
         self.tb_unlocked.setVisible(bool(unlocked or differ))
 
+    def _apply_toolbar_layout(self, layout):
+        layout = layout or load_toolbar_layout(self._qs)
+        hidden = set(layout.get("hidden") or [])
+        for widget in getattr(self, "_toolbar_widgets", {}).values():
+            widget.setParent(self)
+        self.toolbar.clear()
+        for key in layout.get("order") or []:
+            widget = self._toolbar_widgets.get(key)
+            if widget is None:
+                continue
+            if key in hidden:
+                widget.hide()
+                continue
+            action = self.toolbar.addWidget(widget)
+            action.setVisible(True)
+            widget.setVisible(True)
+            if key == "channels":
+                count = int(getattr(self, "_channel_count", 4))
+                for i, btn in enumerate(self._ch_tb_all):
+                    btn.setVisible(i < count)
+        self.toolbar.addSeparator()
+        edit_action = self.toolbar.addWidget(self.edit_toolbar_btn)
+        self.edit_toolbar_btn.show()
+        self._edit_toolbar_action = edit_action
+        if hasattr(self, "tb_toolbar"):
+            self.tb_toolbar.setVisible(bool(layout.get("timebase_row", True)))
+        self._toolbar_layout = layout
+
+    def _toolbar_context_menu(self, pos):
+        menu = QMenu(self)
+        act = menu.addAction("Customize Toolbar…")
+        act.triggered.connect(self._customize_toolbar)
+        sender = self.sender()
+        widget = sender if sender is not None else self.toolbar
+        menu.exec(widget.mapToGlobal(pos))
+
+    def _customize_toolbar(self):
+        dialog = CustomizeToolbarDialog(self._toolbar_layout, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        layout = dialog.result_layout()
+        save_toolbar_layout(self._qs, layout)
+        self._apply_toolbar_layout(layout)
+        self._status = "Toolbar layout saved on this computer"
+        self._refresh_status()
+
+    def _reset_toolbar_layout(self):
+        layout = reset_toolbar_layout(self._qs)
+        self._apply_toolbar_layout(layout)
+
+    def _toggle_split_view(self, checked=None):
+        if checked is None:
+            checked = self.split_btn.isChecked()
+        self._set_view_mode(MODE_LINKED_SPLIT if checked else MODE_LINKED)
+
+    def _toggle_unlocked_view(self, checked=None):
+        if checked is None:
+            checked = self.unlocked_btn.isChecked()
+        if checked:
+            self._tb_all_locked = False
+            if hasattr(self, "tb_all"):
+                self.tb_all.blockSignals(True)
+                self.tb_all.setChecked(False)
+                self.tb_all.blockSignals(False)
+            self._set_view_mode(MODE_UNLOCKED)
+            return
+        self._lock_all_timebases()
+
+    def _toggle_compare_from_toolbar(self, checked=None):
+        if checked is None:
+            checked = self.compare_btn.isChecked()
+        self._show_reference_panel()
+        if checked:
+            refs = getattr(self.view, "_refs", None) or {}
+            if not refs:
+                self._load_ref_dialog()
+            if self._compare_preset == "Off":
+                self._set_compare_preset("Aligned Voltage Error")
+            return
+        self._set_compare_preset("Off")
+
     def _on_view_mode_combo(self, _index=None):
         if self._view_sync:
             return
@@ -3698,6 +3915,14 @@ class OscilloscopeWindow(QMainWindow):
             self._view_sync = False
         for name, act in getattr(self, "_view_mode_actions", {}).items():
             act.setChecked(name == mode)
+        if hasattr(self, "split_btn"):
+            self.split_btn.blockSignals(True)
+            self.split_btn.setChecked(mode == MODE_LINKED_SPLIT)
+            self.split_btn.blockSignals(False)
+        if hasattr(self, "unlocked_btn"):
+            self.unlocked_btn.blockSignals(True)
+            self.unlocked_btn.setChecked(mode == MODE_UNLOCKED)
+            self.unlocked_btn.blockSignals(False)
         if mode == MODE_UNLOCKED:
             self._tb_all_locked = False
             if hasattr(self, "tb_all"):

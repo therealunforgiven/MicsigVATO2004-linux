@@ -92,6 +92,31 @@ class SettingsRoundTripTests(unittest.TestCase):
         shown = loaded.display_y()
         self.assertAlmostEqual(float(shown[0]), float(_traces()["CH1"][0]) * 10.0, places=4)
 
+    def test_view_layout_round_trips_in_csv_npz_and_json(self):
+        traces = _traces()
+        settings = _settings()
+        settings["view_layout"] = {
+            "name": "Cam/crank correlation compare",
+            "mode": "linked_split",
+            "overview_ms_per_div": 20.0,
+            "detail_ms_per_div": 1.0,
+            "channels": {"CH1": {"ms_per_div": 20.0, "offset": 0.0, "unit": "V", "enabled": True}},
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for writer, name in (
+                (write_waveform_csv, "cap.csv"),
+                (write_waveform_npz, "cap.npz"),
+                (write_waveform_json, "cap.json"),
+            ):
+                path = os.path.join(folder, name)
+                self.assertTrue(writer(path, traces, settings["sample_rate"], settings), name)
+                loaded = load_waveform_file(path)
+                self.assertIsNotNone(loaded, name)
+                layout = (loaded.settings or {}).get("view_layout")
+                self.assertIsInstance(layout, dict, name)
+                self.assertEqual(layout.get("mode"), "linked_split", name)
+                self.assertAlmostEqual(float(layout.get("detail_ms_per_div")), 1.0)
+
     def test_csv_npz_and_json_round_trip(self):
         traces = _traces()
         settings = _settings()

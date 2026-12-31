@@ -17,6 +17,7 @@ from view_layer import (  # noqa: E402
     ViewLayout,
     apply_timebase_to_channels,
     capture_span_seconds,
+    compare_needs_unlocked_stamp,
     detail_window,
     linked_layout,
     ms_per_div_from_label,
@@ -122,6 +123,9 @@ class ViewSliceMathTests(unittest.TestCase):
         ms = snap_channels_together(ms, 20.0, names)
         self.assertFalse(timebases_differ(ms))
         self.assertEqual(set(ms.values()), {20.0})
+        mixed_tb = {"CH1": 20.0, "CH2": 1.0}
+        self.assertFalse(compare_needs_unlocked_stamp("CH1", "Ref A", mixed_tb))
+        self.assertTrue(compare_needs_unlocked_stamp("CH1", "CH2", mixed_tb))
         mixed = {"CH1": 20.0, "CH2": 20.0, "CH5": 1.0}
         self.assertTrue(timebases_differ(mixed))
         self.assertFalse(timebases_differ(mixed, enabled={"CH1": True, "CH2": True}))
@@ -142,6 +146,11 @@ class ViewPresetTests(unittest.TestCase):
         self.assertEqual(unlocked.mode, MODE_UNLOCKED)
         self.assertAlmostEqual(unlocked.channel("CH1").ms_per_div, 20.0)
         self.assertAlmostEqual(unlocked.channel("CH2").ms_per_div, 1.0)
+        cam = presets["Cam/crank correlation compare"]
+        self.assertEqual(cam.mode, MODE_LINKED_SPLIT)
+        ign = presets["Ignition timing compare"]
+        self.assertEqual(ign.mode, MODE_LINKED_SPLIT)
+        self.assertAlmostEqual(ign.detail_ms_per_div, 0.2)
 
     def test_round_trip_save_and_load(self):
         layout = linked_layout("5 ms/div", count=4)

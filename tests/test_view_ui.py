@@ -8,6 +8,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "ui"))
 
+import numpy as np
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication
 
@@ -145,6 +146,75 @@ class ViewUiTests(unittest.TestCase):
         self._app.processEvents()
         self.assertTrue(win.tb_ch[6].isChecked())
         self.assertFalse(win.tb_all.isChecked())
+
+    def test_toolbar_shows_standout_features_and_edit(self):
+        win = self._window()
+        self.assertTrue(win.split_btn.isVisible())
+        self.assertTrue(win.unlocked_btn.isVisible())
+        self.assertTrue(win.compare_btn.isVisible())
+        self.assertTrue(win.save_layout_btn.isVisible())
+        self.assertTrue(win.load_layout_btn.isVisible())
+        self.assertTrue(win.edit_toolbar_btn.isVisible())
+        self.assertTrue(win.tb_all.isVisible())
+        self.assertTrue(all(box.isVisible() for box in win.tb_ch[:4]))
+        win.split_btn.click()
+        self._app.processEvents()
+        self.assertEqual(win._view_mode, MODE_LINKED_SPLIT)
+        win.split_btn.click()
+        self._app.processEvents()
+        self.assertEqual(win._view_mode, MODE_LINKED)
+
+    def test_customize_toolbar_hides_reorders_and_resets(self):
+        from toolbar_customize import (
+            CustomizeToolbarDialog,
+            default_layout,
+            load_toolbar_layout,
+            save_toolbar_layout,
+        )
+
+        win = self._window()
+        layout = default_layout()
+        layout["hidden"] = ["autoscale"]
+        layout["order"] = ["split"] + [key for key in layout["order"] if key != "split"]
+        save_toolbar_layout(win._qs, layout)
+        win._apply_toolbar_layout(load_toolbar_layout(win._qs))
+        self._app.processEvents()
+        self.assertFalse(win.auto_scale_btn.isVisible())
+        self.assertTrue(win.split_btn.isVisible())
+        dialog = CustomizeToolbarDialog(load_toolbar_layout(win._qs), win)
+        dialog._reset()
+        restored = dialog.result_layout()
+        self.assertEqual(restored["hidden"], [])
+        self.assertEqual(restored["order"][0], "brand")
+        dialog.close()
+        win._reset_toolbar_layout()
+        self._app.processEvents()
+        self.assertTrue(win.auto_scale_btn.isVisible())
+
+    def test_drop_restores_view_layout_and_split_draws_reference(self):
+        from reference_math import write_waveform_npz
+
+        win = self._window()
+        self._sim_frame(win, "crank_cam")
+        win._apply_view_preset_path(os.path.join(views_dir(), "cam_crank_correlation_compare.json"))
+        self._app.processEvents()
+        settings = win._capture_settings()
+        self.assertEqual(settings["view_layout"]["mode"], MODE_LINKED_SPLIT)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "known.npz")
+            traces = {"CH1": np.sin(np.linspace(0, 12, 2000)), "CH2": np.zeros(2000)}
+            self.assertTrue(write_waveform_npz(path, traces, 50_000.0, settings))
+            win._set_view_mode(MODE_LINKED)
+            win._load_dropped_waveforms([path])
+            self._app.processEvents()
+            self.assertEqual(win._view_mode, MODE_LINKED_SPLIT)
+            self.assertEqual(win._compare_preset, "Aligned Voltage Error")
+            self.assertIsNotNone(win.view._refs.get("A"))
+            _t, y = win.linked_split_view.overview_refs["A"].getData()
+            self.assertIsNotNone(y)
+            self.assertGreater(len(y), 5)
+            _t, y = win.linked_split_view.detail_refs["A"].getData()
+            self.assertGreater(len(y), 5)
 
     def test_tips_stay_hidden_on_first_launch(self):
         tmp = tempfile.TemporaryDirectory()

@@ -1,0 +1,14 @@
+{
+  "name": "Ignition timing compare",
+  "mode": "linked_split",
+  "capture_timebase": "5 ms/div",
+  "overview_ms_per_div": 5.0,
+  "detail_ms_per_div": 0.2,
+  "detail_center_frac": 0.45,
+  "channels": {
+    "CH1": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 5.0},
+    "CH2": {"enabled": true, "offset": 2.0, "unit": "V", "ms_per_div": 5.0},
+    "CH3": {"enabled": false, "offset": 0.0, "unit": "V", "ms_per_div": 5.0},
+    "CH4": {"enabled": false, "offset": 0.0, "unit": "V", "ms_per_div": 5.0}
+  }
+}
