@@ -200,6 +200,9 @@ class ViewLayout:
     detail_ms_per_div: float = 1.0
     detail_center_frac: float = 0.5
     channels: dict = field(default_factory=dict)
+    monitor_layout: str = "all-on-one"
+    monitor_arrange: str = "stacked"
+    channel_monitors: dict = field(default_factory=dict)
 
     def channel(self, name):
         item = self.channels.get(str(name))
@@ -241,6 +244,12 @@ class ViewLayout:
             "detail_ms_per_div": float(self.detail_ms_per_div),
             "detail_center_frac": float(self.detail_center_frac),
             "channels": channels,
+            "monitor_layout": str(self.monitor_layout or "all-on-one"),
+            "monitor_arrange": str(self.monitor_arrange or "stacked"),
+            "channel_monitors": {
+                str(name): 1 if int(value or 0) else 0
+                for name, value in dict(self.channel_monitors or {}).items()
+            },
         }
 
     @classmethod
@@ -260,6 +269,9 @@ class ViewLayout:
             overview_ms_per_div=overview,
             detail_ms_per_div=detail,
             detail_center_frac=min(max(float(data.get("detail_center_frac", 0.5) or 0.5), 0.0), 1.0),
+            monitor_layout=str(data.get("monitor_layout") or "all-on-one"),
+            monitor_arrange=str(data.get("monitor_arrange") or "stacked"),
+            channel_monitors=dict(data.get("channel_monitors") or {}),
         )
         raw_channels = data.get("channels") or {}
         if isinstance(raw_channels, list):

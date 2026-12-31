@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 ORDER_KEY = "toolbar_main_order"
 HIDDEN_KEY = "toolbar_main_hidden"
 TIMEBASE_ROW_KEY = "toolbar_timebase_visible"
+MONITOR_CTRL_KEY = "toolbar_monitor_visible"
 
 # Default main-toolbar order. Standout features sit near Run / Stop.
 DEFAULT_ORDER = (
@@ -68,6 +69,7 @@ def default_layout():
         "order": list(DEFAULT_ORDER),
         "hidden": [],
         "timebase_row": True,
+        "monitor_control": True,
     }
 
 
@@ -86,7 +88,7 @@ def _as_list(value):
     return []
 
 
-def normalize_layout(order=None, hidden=None, timebase_row=True):
+def normalize_layout(order=None, hidden=None, timebase_row=True, monitor_control=True):
     seen = []
     for item in list(order or []) + list(DEFAULT_ORDER):
         key = str(item)
@@ -101,6 +103,7 @@ def normalize_layout(order=None, hidden=None, timebase_row=True):
         "order": seen,
         "hidden": hidden_set,
         "timebase_row": bool(timebase_row),
+        "monitor_control": bool(monitor_control),
     }
 
 
@@ -116,7 +119,9 @@ def load_toolbar_layout(settings):
         layout = default_layout()
         layout["timebase_row"] = timebase_row
         return layout
-    return normalize_layout(_as_list(raw_order), _as_list(raw_hidden), timebase_row)
+    monitor = settings.value(MONITOR_CTRL_KEY, True)
+    monitor_control = monitor not in (False, "false", "0", 0)
+    return normalize_layout(_as_list(raw_order), _as_list(raw_hidden), timebase_row, monitor_control)
 
 
 def save_toolbar_layout(settings, layout):
@@ -124,10 +129,12 @@ def save_toolbar_layout(settings, layout):
         layout.get("order"),
         layout.get("hidden"),
         layout.get("timebase_row", True),
+        layout.get("monitor_control", True),
     )
     settings.setValue(ORDER_KEY, json.dumps(clean["order"]))
     settings.setValue(HIDDEN_KEY, json.dumps(clean["hidden"]))
     settings.setValue(TIMEBASE_ROW_KEY, bool(clean["timebase_row"]))
+    settings.setValue(MONITOR_CTRL_KEY, bool(clean["monitor_control"]))
     settings.sync()
     return clean
 
@@ -136,6 +143,7 @@ def reset_toolbar_layout(settings):
     settings.remove(ORDER_KEY)
     settings.remove(HIDDEN_KEY)
     settings.remove(TIMEBASE_ROW_KEY)
+    settings.remove(MONITOR_CTRL_KEY)
     settings.sync()
     return default_layout()
 
@@ -152,6 +160,7 @@ class CustomizeToolbarDialog(QDialog):
             layout.get("order"),
             layout.get("hidden"),
             layout.get("timebase_row", True),
+            layout.get("monitor_control", True),
         )
         root = QVBoxLayout(self)
         root.addWidget(QLabel("Show, hide, and drag to reorder toolbar items."))
@@ -173,6 +182,9 @@ class CustomizeToolbarDialog(QDialog):
         self.timebase_cb.setChecked(bool(self._layout["timebase_row"]))
         self.timebase_cb.setToolTip("The All and CH1–CH4 / CH8 checks sit on this row by Timebase.")
         root.addWidget(self.timebase_cb)
+        self.monitor_cb = QCheckBox("Show Monitors control (2+2, 1+3, all-on-one)")
+        self.monitor_cb.setChecked(bool(self._layout.get("monitor_control", True)))
+        root.addWidget(self.monitor_cb)
         reset_btn = QPushButton("Reset to default")
         reset_btn.clicked.connect(self._reset)
         root.addWidget(reset_btn)
@@ -202,6 +214,8 @@ class CustomizeToolbarDialog(QDialog):
             )
             self.list.addItem(item)
         self.timebase_cb.setChecked(bool(layout.get("timebase_row", True)))
+        if hasattr(self, "monitor_cb"):
+            self.monitor_cb.setChecked(bool(layout.get("monitor_control", True)))
 
     def _move_up(self):
         row = self.list.currentRow()
@@ -231,4 +245,6 @@ class CustomizeToolbarDialog(QDialog):
             order.append(key)
             if item.checkState() != Qt.CheckState.Checked:
                 hidden.append(key)
-        return normalize_layout(order, hidden, self.timebase_cb.isChecked())
+        return normalize_layout(
+            order, hidden, self.timebase_cb.isChecked(), self.monitor_cb.isChecked()
+        )
