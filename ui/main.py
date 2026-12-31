@@ -419,6 +419,9 @@ class OscilloscopeWindow(QMainWindow):
         self._battery_recheck = False
         self._battery_lock_notices = 0
 
+        from plugin_host import PluginHost
+        self.plugin_host = PluginHost(settings=self._qs)
+        self._plugin_result = None
         self._docks = {}
         self._popped_panels = {}
         self._panel_widgets = {}
@@ -860,6 +863,8 @@ class OscilloscopeWindow(QMainWindow):
             "clear_ref": self.clear_ref_btn,
             "compare_mode": self.compare_mode_host,
             "settings_panel": self.settings_panel_btn,
+            "plugin_arduino": self._make_plugin_toolbar_button("plugin_arduino", "Bench", self._open_arduino_verifier),
+            "plugin_can": self._make_plugin_toolbar_button("plugin_can", "CAN", self._open_can_plugin),
         }
         self._toolbar_layout = load_toolbar_layout(self._qs)
         self._apply_toolbar_layout(self._toolbar_layout)
@@ -1272,6 +1277,7 @@ class OscilloscopeWindow(QMainWindow):
         self._build_file_menu(bar.addMenu("File"))
         self._build_edit_menu(bar.addMenu("Edit"))
         self._build_view_menu(bar.addMenu("View"))
+        self._build_plugins_menu(bar.addMenu("Plugins"))
         self.tests_menu = bar.addMenu("Tests")
         self._build_math_menu(bar.addMenu("Math && Decoders"))
         self._build_tools_menu(bar.addMenu("Tools"))
@@ -4947,6 +4953,113 @@ class OscilloscopeWindow(QMainWindow):
             win._docking = True
             win.close()
         self._popped_panels = {}
+
+    def _make_plugin_toolbar_button(self, key, text, slot):
+        btn = QPushButton(text)
+        btn.setObjectName(key)
+        btn.setToolTip("Plugin toolbar entry. Off by default; turn the plugin on in Plugins.")
+        btn.clicked.connect(slot)
+        return btn
+
+    def _build_plugins_menu(self, menu):
+        manage = QAction("Manage Plugins…", self)
+        manage.triggered.connect(self._open_plugin_manager)
+        menu.addAction(manage)
+        menu.addSeparator()
+        self.act_plugin_arduino = QAction("Arduino Bench Verifier", self)
+        self.act_plugin_arduino.triggered.connect(self._open_arduino_verifier)
+        menu.addAction(self.act_plugin_arduino)
+        self.act_plugin_can = QAction("CAN Bus", self)
+        self.act_plugin_can.triggered.connect(self._open_can_plugin)
+        menu.addAction(self.act_plugin_can)
+        can_math = QAction("CAN-H − CAN-L math", self)
+        can_math.triggered.connect(self._apply_can_math_preset)
+        menu.addAction(can_math)
+        self._sync_plugin_menu()
+
+    def _sync_plugin_menu(self):
+        host = getattr(self, "plugin_host", None)
+        arduino = host.get("arduino-bench-verifier") if host else None
+        can = host.get("can-bus") if host else None
+        if hasattr(self, "act_plugin_arduino"):
+            self.act_plugin_arduino.setEnabled(bool(arduino and arduino.enabled and not arduino.error))
+        if hasattr(self, "act_plugin_can"):
+            self.act_plugin_can.setEnabled(bool(can and can.enabled and not can.error))
+
+    def _open_plugin_manager(self):
+        from plugin_manager import PluginManagerDialog
+        dialog = PluginManagerDialog(self.plugin_host.records, self)
+        dialog.plugin_toggled.connect(self._on_plugin_toggled)
+        dialog.exec()
+        self._sync_plugin_menu()
+
+    def _on_plugin_toggled(self, plugin_id, enabled):
+        self.plugin_host.set_enabled(plugin_id, enabled)
+        self._sync_plugin_menu()
+        self._status = f"{plugin_id} {'on' if enabled else 'off'}"
+        self._refresh_status()
+
+    def _plugin_capture(self):
+        from plugin_host import capture_from_traces
+        traces = self._newest_traces if self._newest_traces is not None else self._last_traces
+        rate = self._newest_rate or self._last_rate
+        probes = {}
+        for i, box in enumerate(getattr(self, "ch_probe", [])):
+            probes[f"CH{i + 1}"] = PROBE_SCALES.get(box.currentText(), 1.0)
+        return capture_from_traces(traces or {}, rate or 0.0, probes=probes)
+
+    def _open_arduino_verifier(self):
+        record = self.plugin_host.get("arduino-bench-verifier")
+        if record is None or not record.enabled:
+            self._status = "Turn on Arduino Bench Verifier in Plugins → Manage Plugins…"
+            self._refresh_status()
+            return
+        from plugin_panels import ArduinoVerifierDialog
+        dialog = ArduinoVerifierDialog(self)
+        dialog.profile.currentIndexChanged.connect(lambda _i: self._run_arduino_verifier(dialog))
+        dialog.channel.currentIndexChanged.connect(lambda _i: self._run_arduino_verifier(dialog))
+        self._run_arduino_verifier(dialog)
+        dialog.exec()
+
+    def _run_arduino_verifier(self, dialog):
+        result = self.plugin_host.process(
+            "arduino-bench-verifier",
+            self._plugin_capture(),
+            {"profile": dialog.profile.currentData(), "channel": dialog.channel.currentText()},
+        )
+        self._plugin_result = result
+        dialog.show_result(result)
+        self._status = f"Bench verifier: {result.get('verdict')}"
+        self._refresh_status()
+
+    def _open_can_plugin(self):
+        record = self.plugin_host.get("can-bus")
+        if record is None or not record.enabled:
+            self._status = "Turn on CAN Bus in Plugins → Manage Plugins…"
+            self._refresh_status()
+            return
+        from plugin_panels import CanBusDialog
+        result = self.plugin_host.process("can-bus", self._plugin_capture(), {"can_h": "CH1", "can_l": "CH2"})
+        self._plugin_result = result
+        mask = result.get("mask") or {}
+        self.view.show_plugin_overlay(
+            result.get("annotations") or [],
+            violations=mask.get("violations") or [],
+            sample_rate=self._newest_rate or self._last_rate or 1.0,
+        )
+        dialog = CanBusDialog(self)
+        dialog.show_result(result)
+        dialog.exec()
+
+    def _apply_can_math_preset(self):
+        record = self.plugin_host.get("can-bus")
+        if record is None or not record.enabled:
+            self._status = "Turn on CAN Bus in Plugins → Manage Plugins…"
+            self._refresh_status()
+            return
+        self._set_math("CH1 - CH2 (Diff)", redisplay=True)
+        self._status = "Math preset: CAN-H − CAN-L (CH1 − CH2)"
+        self._refresh_status()
 
     def closeEvent(self, event):
         app = QApplication.instance()

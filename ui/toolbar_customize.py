@@ -41,6 +41,8 @@ DEFAULT_ORDER = (
     "clear_ref",
     "compare_mode",
     "settings_panel",
+    "plugin_arduino",
+    "plugin_can",
 )
 
 ITEM_LABELS = {
@@ -60,6 +62,8 @@ ITEM_LABELS = {
     "clear_ref": "Clear reference",
     "compare_mode": "Compare mode",
     "settings_panel": "Settings panel window",
+    "plugin_arduino": "Arduino Bench Verifier",
+    "plugin_can": "CAN Bus plugin",
 }
 
 # These stay available; the Edit button itself is never listed.
@@ -69,7 +73,7 @@ ALWAYS_AVAILABLE = frozenset(DEFAULT_ORDER)
 def default_layout():
     return {
         "order": list(DEFAULT_ORDER),
-        "hidden": ["settings_panel"],
+        "hidden": ["settings_panel", "plugin_arduino", "plugin_can"],
         "timebase_row": True,
         "monitor_control": True,
     }

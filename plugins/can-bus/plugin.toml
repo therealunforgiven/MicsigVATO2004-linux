@@ -1,0 +1,25 @@
+[plugin]
+id = "can-bus"
+name = "CAN Bus"
+version = "0.1.0"
+author = "Kenny"
+license = "GPL-3.0-or-later"
+type = "decoder"
+description = "Decodes classic CAN 2.0A/B, measures levels, and mask-tests a good bit. CAN-FD is future."
+entry = "plugin.py:Plugin"
+core_api = ">=0.1,<0.2"
+
+[requires]
+channels_min = 1
+channels_max = 2
+channel_kinds = ["voltage"]
+
+[permissions]
+hardware_control = false
+save_files = false
+network = false
+
+[ui]
+menu = "Plugins"
+panel = true
+toolbar = "CAN Bus"
