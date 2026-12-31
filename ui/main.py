@@ -106,11 +106,18 @@ from view_layer import (
     MODE_UNLOCKED,
     ViewLayout,
     apply_timebase_to_channels,
+    find_trigger_time,
+    format_cursor_delta,
     format_ms_per_div,
     linked_layout,
     ms_per_div_from_label,
+    slice_samples,
     snap_channels_together,
+    span_seconds,
     timebases_differ,
+    window_timebase_label,
+    window_timebase_values,
+    windows_are_time_linked,
 )
 from view_presets import list_view_presets, load_view_preset, save_user_layout
 from view_widgets import LinkedSplitView, UnlockedLaneView
@@ -361,6 +368,11 @@ class OscilloscopeWindow(QMainWindow):
         self._channel_monitors = default_monitors(4)
         self._channel_window = None
         self._simulate_second_screen = os.environ.get("MICSIG_SIMULATE_SECOND_SCREEN", "").strip() in ("1", "true", "yes")
+        self._cursor_t1 = None
+        self._cursor_t2 = None
+        self._cursors_on = False
+        self._syncing_cursors = False
+        self._trigger_time = None
         self._channel_ms = {f"CH{i}": 1.0 for i in range(1, 9)}
         self._detail_center_frac = 0.5
         self._overview_ms = 1.0
@@ -432,10 +444,39 @@ class OscilloscopeWindow(QMainWindow):
         lay.addWidget(self.linked_split_view, stretch=1)
         lay.addWidget(self.unlocked_view, stretch=1)
         self.linked_split_view.detail_center_changed.connect(self._on_split_detail_center)
+        self.time_link_bar = QWidget()
+        time_link_row = QHBoxLayout(self.time_link_bar)
+        time_link_row.setContentsMargins(0, 0, 0, 0)
+        self.main_timebase_label = QLabel("1 ms/div")
+        self.main_timebase_label.setObjectName("mainTimebaseLabel")
+        self.main_timebase_label.setStyleSheet("color: #E6EDF3; font-weight: bold; padding: 3px 8px;")
+        self.main_link_badge = QLabel("Time-linked")
+        self.main_link_badge.setObjectName("mainTimeLinkBadge")
+        self.main_link_badge.setStyleSheet(
+            "background: #1F6F3A; color: #D8F5E1; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+        )
+        self.main_delta_label = QLabel("")
+        self.main_delta_label.setObjectName("mainDeltaLabel")
+        self.main_delta_label.setStyleSheet("color: #40C4FF; font-weight: bold; padding: 3px 8px;")
+        self.main_unlocked_badge = QLabel("UNLOCKED TIME")
+        self.main_unlocked_badge.setStyleSheet(
+            "background: #9E6A03; color: #FFF8C5; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+        )
+        self.main_unlocked_badge.hide()
+        time_link_row.addWidget(self.main_timebase_label)
+        time_link_row.addWidget(self.main_link_badge)
+        time_link_row.addWidget(self.main_delta_label)
+        time_link_row.addWidget(self.main_unlocked_badge)
+        time_link_row.addStretch(1)
+        self.time_link_bar.hide()
+        lay.addWidget(self.time_link_bar)
         self.main_channel_board = ChannelBoard(detached=False)
         self.main_channel_board.hide()
         self.main_channel_board.channel_dropped.connect(self._bring_channel_back)
         self.main_channel_board.move_requested.connect(self._move_channel_to_other_monitor)
+        self.main_channel_board.cursor_moved.connect(self._on_linked_cursor_moved)
+        self.linked_split_view.cursor_moved.connect(self._on_linked_cursor_moved)
+        self.unlocked_view.cursor_moved.connect(self._on_linked_cursor_moved)
         lay.addWidget(self.main_channel_board, stretch=1)
         self.setAcceptDrops(True)
 
@@ -2430,11 +2471,15 @@ class OscilloscopeWindow(QMainWindow):
     def _on_rulers_toggled(self, on):
         self.view.set_rulers_visible(bool(on))
         self.ruler_bar.setVisible(bool(on))
+        self._cursors_on = bool(on)
         if on:
             self.view.set_ruler_mode(self.ruler_mode.currentData())
+            self._ensure_cursor_times()
+            self._sync_linked_time_marks()
         else:
             self._rulers = "Rulers off"
             self._refresh_status()
+            self._sync_linked_time_marks()
 
     def _on_ruler_mode(self, _index=0):
         self.view.set_ruler_mode(self.ruler_mode.currentData())
@@ -2448,8 +2493,18 @@ class OscilloscopeWindow(QMainWindow):
         count = int(self.ruler_edges.value())
         if not self.act_rulers.isChecked():
             self.act_rulers.setChecked(True)
-        if self.view.place_rulers_on_edges(channel, count, rising=rising):
+        placed = False
+        if self._dual_monitor_active():
+            placed = self._place_linked_rulers_on_edges(channel, count, rising=rising)
+        if not placed:
+            placed = self.view.place_rulers_on_edges(channel, count, rising=rising)
+            if placed:
+                self._cursor_t1 = float(self.view.t1_line.value())
+                self._cursor_t2 = float(self.view.t2_line.value())
+        if placed:
+            self._cursors_on = True
             self._status = f"Rulers on {count} {self.ruler_edge.currentText().lower()} edges of {channel}"
+            self._sync_linked_time_marks()
         else:
             self._status = f"Need {count} edges on {channel} to place the rulers"
         self._refresh_status()
@@ -3720,6 +3775,8 @@ class OscilloscopeWindow(QMainWindow):
             if overlay and dual and view_mode == MODE_LINKED:
                 self.linked_split_view.setVisible(False)
                 self.unlocked_view.setVisible(False)
+        if hasattr(self, "time_link_bar"):
+            self.time_link_bar.setVisible(bool(dual))
         if hasattr(self, "_layout_actions"):
             for name, act in self._layout_actions.items():
                 act.setChecked(name == mode)
@@ -3794,6 +3851,9 @@ class OscilloscopeWindow(QMainWindow):
                 bool(enabled[i]) and f"CH{i + 1}" in keep
                 for i in range(len(enabled))
             ]
+        self._refresh_trigger_time(traces, rate)
+        if self._cursors_on:
+            self._ensure_cursor_times(traces, rate)
         if getattr(self, "_view_mode", MODE_LINKED) == MODE_LINKED_SPLIT and self.linked_split_view.isVisible():
             self.linked_split_view.draw_traces(
                 main_traces, main_enabled, rate,
@@ -3836,11 +3896,23 @@ class OscilloscopeWindow(QMainWindow):
                 self._channel_monitors, 1,
                 enabled=enabled, count=self._channel_count,
             )
+            main_names = channels_on_monitor(
+                self._channel_monitors, 0, enabled=enabled, count=self._channel_count
+            )
             detached.draw(
                 traces, enabled, rate, names, self._channel_ms, self._view_mode,
                 self._overview_ms, self._detail_ms, self._detail_center_frac,
                 pan, offsets, mults, refs, arrange=self._monitor_arrange,
+                main_channel_ms=self._channel_ms,
+                main_channels=main_names,
+                trigger_t=self._trigger_time,
+                trigger_on=self._trigger_marker_on(),
+                cursor_t1=self._cursor_t1,
+                cursor_t2=self._cursor_t2,
+                cursors_on=self._cursors_on,
+                unlocked_mode=self._view_is_unlocked(),
             )
+        self._sync_linked_time_marks()
 
     def _dual_monitor_active(self):
         return any(int(v) == 1 for v in getattr(self, "_channel_monitors", {}).values())
@@ -3893,6 +3965,7 @@ class OscilloscopeWindow(QMainWindow):
             self._channel_window.channel_dropped.connect(self._move_channel_to_other_monitor)
             self._channel_window.bring_back_requested.connect(self._bring_channel_back)
             self._channel_window.closed.connect(self._on_channel_window_closed)
+            self._channel_window.cursor_moved.connect(self._on_linked_cursor_moved)
         place_on_second_screen(self._channel_window, simulate=self._simulate_second_screen)
         self._channel_window.show()
         self._channel_window.raise_()
@@ -3968,6 +4041,13 @@ class OscilloscopeWindow(QMainWindow):
                 y, rate, ms, pan_frac=pan,
                 offset=float((offsets or {}).get(name, 0.0) or 0.0),
             )
+            pane.set_time_marks(
+                self._trigger_time,
+                self._trigger_marker_on(),
+                self._cursor_t1,
+                self._cursor_t2,
+                self._cursors_on,
+            )
 
     def _zero_calibrate_hantek(self):
         if not is_hantek_source(self.hw_cb.currentText()) or self.hw_cb.currentText().startswith("Hantek 1008C (Sim)"):
@@ -3989,6 +4069,159 @@ class OscilloscopeWindow(QMainWindow):
             if i < self._channel_count and box.isChecked():
                 names.append(f"CH{i + 1}")
         return names
+
+    def _trigger_marker_on(self):
+        # The vertical marker is the shared trigger moment on the capture.
+        # It stays visible in every window whenever that moment can be found.
+        return self._trigger_time is not None
+
+    def _trigger_slope_code(self):
+        idx = self.edge_cb.currentIndex() if hasattr(self, "edge_cb") else 0
+        return ["r", "f", "e"][min(2, max(0, int(idx)))]
+
+    def _refresh_trigger_time(self, traces, rate):
+        traces = traces or {}
+        source = self.src_cb.currentText() if hasattr(self, "src_cb") else "CH1"
+        y = traces.get(source)
+        if y is None:
+            self._trigger_time = None
+            return
+        level = float(self.lvl_spin.value()) if hasattr(self, "lvl_spin") else 1.0
+        self._trigger_time = find_trigger_time(y, rate, level, self._trigger_slope_code())
+
+    def _ensure_cursor_times(self, traces=None, rate=None):
+        if self._cursor_t1 is not None and self._cursor_t2 is not None:
+            return
+        traces = traces if traces is not None else (
+            self._newest_traces if self._newest_traces is not None else self._last_traces
+        )
+        rate = rate if rate is not None else (self._newest_rate or self._last_rate)
+        if not traces or not rate:
+            return
+        name = next((n for n in ("CH1", "CH2", "CH3", "CH4") if n in traces), None)
+        if name is None:
+            return
+        y = np.asarray(traces[name], dtype=np.float64).reshape(-1)
+        if len(y) < 2:
+            return
+        ms = float(self._channel_ms.get(name, 1.0) or 1.0)
+        pan = self.pan_slider.value() / 1000.0 if hasattr(self, "pan_slider") else 1.0
+        t, _sl, _a, _b = slice_samples(y, rate, span_seconds(ms), pan_frac=pan)
+        if len(t) < 2:
+            span = (len(y) - 1) / float(rate)
+            self._cursor_t1 = 0.25 * span
+            self._cursor_t2 = 0.75 * span
+            return
+        t0, t1 = float(t[0]), float(t[-1])
+        self._cursor_t1 = t0 + 0.25 * (t1 - t0)
+        self._cursor_t2 = t0 + 0.75 * (t1 - t0)
+
+    def _on_linked_cursor_moved(self, which, t1, t2):
+        if self._syncing_cursors:
+            return
+        self._cursor_t1 = float(t1)
+        self._cursor_t2 = float(t2)
+        self._cursors_on = True
+        if hasattr(self, "act_rulers") and not self.act_rulers.isChecked():
+            self.act_rulers.setChecked(True)
+        dt = abs(self._cursor_t2 - self._cursor_t1)
+        hz = (1.0 / dt) if dt > 1e-12 else 0.0
+        self._rulers = f"Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
+        self._sync_linked_time_marks()
+        self._refresh_status()
+
+    def _place_linked_rulers_on_edges(self, channel, count, rising=True):
+        traces = self._newest_traces if self._newest_traces is not None else self._last_traces
+        rate = self._newest_rate or self._last_rate
+        if not traces or channel not in traces or rate <= 0:
+            return False
+        y = np.asarray(traces[channel], dtype=np.float64).reshape(-1)
+        if len(y) < 8:
+            return False
+        lo, hi = float(np.min(y)), float(np.max(y))
+        span = hi - lo
+        if span < 0.05:
+            return False
+        mid = 0.5 * (hi + lo)
+        hyst = max(0.05 * span, 0.02)
+        low = y < (mid - hyst)
+        high = y > (mid + hyst)
+        decisive = np.flatnonzero(low | high)
+        if len(decisive) < 2:
+            return False
+        state_high = high[decisive]
+        if rising:
+            crossings = decisive[1:][state_high[1:] & ~state_high[:-1]]
+        else:
+            crossings = decisive[1:][~state_high[1:] & state_high[:-1]]
+        count = max(2, min(8, int(count)))
+        if len(crossings) < count:
+            return False
+        self._cursor_t1 = float(crossings[0]) / float(rate)
+        self._cursor_t2 = float(crossings[count - 1]) / float(rate)
+        return True
+
+    def _window_link_state(self):
+        enabled = [box.isChecked() for box in self.ch_en]
+        main_names = channels_on_monitor(
+            self._channel_monitors, 0, enabled=enabled, count=self._channel_count
+        )
+        det_names = channels_on_monitor(
+            self._channel_monitors, 1, enabled=enabled, count=self._channel_count
+        )
+        main_ms = window_timebase_values(self._channel_ms, main_names)
+        det_ms = window_timebase_values(self._channel_ms, det_names)
+        linked = windows_are_time_linked(main_ms, det_ms, unlocked=self._view_is_unlocked())
+        return main_names, det_names, linked
+
+    def _apply_time_link_chrome(self):
+        if not hasattr(self, "time_link_bar"):
+            return
+        dual = self._dual_monitor_active()
+        self.time_link_bar.setVisible(bool(dual))
+        if not dual:
+            return
+        main_names, _det_names, linked = self._window_link_state()
+        self.main_timebase_label.setText(window_timebase_label(self._channel_ms, main_names))
+        self.main_link_badge.setText("Time-linked" if linked else "Unlocked")
+        self.main_link_badge.setStyleSheet(
+            "background: #1F6F3A; color: #D8F5E1; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+            if linked else
+            "background: #9E6A03; color: #FFF8C5; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+        )
+        unlocked = (not linked) or self._view_is_unlocked()
+        self.main_unlocked_badge.setVisible(bool(unlocked))
+        if self._cursors_on and self._cursor_t1 is not None and self._cursor_t2 is not None:
+            self.main_delta_label.setText(format_cursor_delta(self._cursor_t1, self._cursor_t2))
+        else:
+            self.main_delta_label.setText("")
+
+    def _sync_linked_time_marks(self):
+        self._syncing_cursors = True
+        try:
+            trigger_on = self._trigger_marker_on()
+            t1, t2 = self._cursor_t1, self._cursor_t2
+            cursors_on = bool(self._cursors_on and t1 is not None and t2 is not None)
+            if hasattr(self, "main_channel_board"):
+                self.main_channel_board.set_time_marks(
+                    self._trigger_time, trigger_on, t1, t2, cursors_on
+                )
+            if hasattr(self, "linked_split_view"):
+                self.linked_split_view.set_time_marks(
+                    self._trigger_time, trigger_on, t1, t2, cursors_on
+                )
+            if hasattr(self, "unlocked_view"):
+                self.unlocked_view.set_time_marks(
+                    self._trigger_time, trigger_on, t1, t2, cursors_on
+                )
+            detached = getattr(self, "_channel_window", None)
+            if detached is not None:
+                detached.set_time_marks(self._trigger_time, trigger_on, t1, t2, cursors_on)
+                if cursors_on:
+                    detached.delta_label.setText(format_cursor_delta(t1, t2))
+            self._apply_time_link_chrome()
+        finally:
+            self._syncing_cursors = False
 
     def _view_is_unlocked(self):
         if getattr(self, "_view_mode", MODE_LINKED) == MODE_UNLOCKED:

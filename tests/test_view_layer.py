@@ -19,6 +19,8 @@ from view_layer import (  # noqa: E402
     capture_span_seconds,
     compare_needs_unlocked_stamp,
     detail_window,
+    find_trigger_time,
+    format_cursor_delta,
     linked_layout,
     ms_per_div_from_label,
     slice_samples,
@@ -26,6 +28,8 @@ from view_layer import (  # noqa: E402
     span_seconds,
     timebases_differ,
     window_for_span,
+    window_timebase_label,
+    windows_are_time_linked,
 )
 from view_presets import (  # noqa: E402
     list_view_presets,
@@ -107,6 +111,22 @@ class ViewSliceMathTests(unittest.TestCase):
         edge0, edge1 = detail_window(0.0, 0.200, 0.010, center=0.0)
         self.assertAlmostEqual(edge0, 0.0)
         self.assertAlmostEqual(edge1, 0.010)
+
+    def test_trigger_time_and_window_link_math(self):
+        rate = 1000.0
+        y = np.array([-1.0, -0.5, 0.0, 0.5, 1.0, 0.2], dtype=np.float64)
+        t = find_trigger_time(y, rate, 0.0, "r", which="first")
+        self.assertIsNotNone(t)
+        self.assertAlmostEqual(t, 0.002, places=9)
+        t_last = find_trigger_time(y, rate, 0.0, "r", which="last")
+        self.assertIsNotNone(t_last)
+        self.assertGreaterEqual(t_last, t)
+        self.assertIsNone(find_trigger_time(y, rate, 5.0, "r"))
+        self.assertEqual(window_timebase_label({"CH1": 1.0, "CH2": 1.0}, ["CH1", "CH2"]), "1 ms/div")
+        self.assertTrue(windows_are_time_linked([1.0, 1.0], [1.0, 1.0]))
+        self.assertFalse(windows_are_time_linked([1.0], [2.0]))
+        self.assertFalse(windows_are_time_linked([1.0], [1.0], unlocked=True))
+        self.assertEqual(format_cursor_delta(0.001, 0.0035), "Δt 2.500 ms")
 
     def test_per_channel_timebase_apply_and_snap(self):
         names = ["CH1", "CH2", "CH3", "CH4"]

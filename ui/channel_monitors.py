@@ -23,16 +23,30 @@ from PyQt6.QtWidgets import (
 
 from app_icon import apply_window_icon
 from channel_layout import apply_display_offset
+from time_overlay import marks_for
 from view_layer import (
     MODE_LINKED_SPLIT,
     MODE_UNLOCKED,
+    format_cursor_delta,
     format_ms_per_div,
     slice_samples,
     span_seconds,
     timebases_differ,
+    window_timebase_label,
+    window_timebase_values,
+    windows_are_time_linked,
 )
 from view_widgets import LinkedSplitView, UnlockedLaneView, _draw_xy
 from waveform_view import CH_COLORS
+
+TIME_LINKED = "Time-linked"
+TIME_UNLOCKED = "Unlocked"
+LINKED_STYLE = (
+    "background: #1F6F3A; color: #D8F5E1; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+)
+UNLOCKED_STYLE = (
+    "background: #9E6A03; color: #FFF8C5; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+)
 
 PRESET_ALL_ONE = "all-on-one"
 PRESET_2_2_SIDE = "2+2-side"
@@ -135,6 +149,7 @@ class ChannelPane(QWidget):
 
     move_requested = pyqtSignal(str)
     bring_back_requested = pyqtSignal(str)
+    cursor_moved = pyqtSignal(str, float, float)
 
     def __init__(self, name, detached=False, parent=None):
         super().__init__(parent)
@@ -155,17 +170,39 @@ class ChannelPane(QWidget):
         self.plot.setMenuEnabled(False)
         self.plot.getViewBox().setMouseEnabled(x=False, y=False)
         self.curve = self.plot.plot([], [], pen=pg.mkPen(color=color, width=1.35))
+        self.marks = marks_for(
+            self.plot,
+            on_cursor=self._on_cursor,
+            on_place=self._on_cursor,
+        )
         lay.addWidget(self.plot, stretch=1)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
         self.header.installEventFilter(self)
         self.setAcceptDrops(False)
 
+    def _on_cursor(self, which, t1, t2):
+        self.cursor_moved.emit(str(which), float(t1), float(t2))
+
     def set_stamp(self, ms_per_div, unlocked=False):
         text = f"{self.channel_name}   {format_ms_per_div(ms_per_div)}"
         if unlocked:
             text += "   UNLOCKED TIME"
         self.header.setText(text)
+
+    def set_time_marks(self, trigger_t, trigger_on, t1, t2, cursors_on):
+        self.marks.set_trigger(trigger_t, trigger_on)
+        self.marks.set_cursors(t1, t2, cursors_on)
+
+    def trigger_time(self):
+        if not self.marks.trig.isVisible():
+            return None
+        return self.marks.trigger_time()
+
+    def cursor_times(self):
+        if not self.marks.t1.isVisible():
+            return None
+        return self.marks.cursor_times()
 
     def draw(self, y, sample_rate, ms_per_div, pan_frac=1.0, offset=0.0):
         y = np.asarray(y, dtype=np.float64).reshape(-1)
@@ -179,6 +216,7 @@ class ChannelPane(QWidget):
             lo, hi = float(np.min(sl)), float(np.max(sl))
             pad = 0.1 * max(hi - lo, 0.1)
             self.plot.setYRange(lo - pad, hi + pad, padding=0)
+        return (float(t[0]), float(t[-1])) if len(t) else None
 
     def eventFilter(self, obj, event):
         if obj is self.header:
@@ -217,6 +255,7 @@ class ChannelBoard(QWidget):
     channel_dropped = pyqtSignal(str)
     move_requested = pyqtSignal(str)
     bring_back_requested = pyqtSignal(str)
+    cursor_moved = pyqtSignal(str, float, float)
 
     def __init__(self, detached=False, parent=None):
         super().__init__(parent)
@@ -244,7 +283,27 @@ class ChannelBoard(QWidget):
                 pane = ChannelPane(name, detached=self.detached, parent=self)
                 pane.move_requested.connect(self.move_requested.emit)
                 pane.bring_back_requested.connect(self.bring_back_requested.emit)
+                pane.cursor_moved.connect(self.cursor_moved.emit)
                 self.panes[name] = pane
+
+    def set_time_marks(self, trigger_t, trigger_on, t1, t2, cursors_on):
+        for pane in self.panes.values():
+            pane.set_time_marks(trigger_t, trigger_on, t1, t2, cursors_on)
+
+    def trigger_times(self):
+        times = []
+        for pane in self.panes.values():
+            t = pane.trigger_time()
+            if t is not None:
+                times.append(t)
+        return times
+
+    def cursor_times(self):
+        for pane in self.panes.values():
+            times = pane.cursor_times()
+            if times is not None:
+                return times
+        return None
         self._rebuild(names)
 
     def _rebuild(self, names):
@@ -286,6 +345,7 @@ class DetachedScopeWindow(QMainWindow):
     channel_dropped = pyqtSignal(str)
     bring_back_requested = pyqtSignal(str)
     closed = pyqtSignal()
+    cursor_moved = pyqtSignal(str, float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -297,12 +357,26 @@ class DetachedScopeWindow(QMainWindow):
         self.setCentralWidget(central)
         lay = QVBoxLayout(central)
         lay.setContentsMargins(4, 4, 4, 4)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        self.timebase_label = QLabel("1 ms/div")
+        self.timebase_label.setObjectName("detachedTimebaseLabel")
+        self.timebase_label.setStyleSheet("color: #E6EDF3; font-weight: bold; padding: 3px 8px;")
+        self.link_badge = QLabel(TIME_LINKED)
+        self.link_badge.setObjectName("detachedTimeLinkBadge")
+        self.link_badge.setStyleSheet(LINKED_STYLE)
+        self.delta_label = QLabel("")
+        self.delta_label.setObjectName("detachedDeltaLabel")
+        self.delta_label.setStyleSheet("color: #40C4FF; font-weight: bold; padding: 3px 8px;")
         self.badge = QLabel("UNLOCKED TIME")
-        self.badge.setStyleSheet(
-            "background: #9E6A03; color: #FFF8C5; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
-        )
+        self.badge.setStyleSheet(UNLOCKED_STYLE)
         self.badge.hide()
-        lay.addWidget(self.badge)
+        header.addWidget(self.timebase_label)
+        header.addWidget(self.link_badge)
+        header.addWidget(self.delta_label)
+        header.addWidget(self.badge)
+        header.addStretch(1)
+        lay.addLayout(header)
         self.board = ChannelBoard(detached=True)
         self.split = LinkedSplitView()
         self.unlocked = UnlockedLaneView()
@@ -313,7 +387,11 @@ class DetachedScopeWindow(QMainWindow):
         lay.addWidget(self.unlocked, stretch=1)
         self.board.channel_dropped.connect(self.channel_dropped.emit)
         self.board.bring_back_requested.connect(self.bring_back_requested.emit)
+        self.board.cursor_moved.connect(self.cursor_moved.emit)
+        self.split.cursor_moved.connect(self.cursor_moved.emit)
+        self.unlocked.cursor_moved.connect(self.cursor_moved.emit)
         self._closed = False
+        self._time_linked = True
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasFormat(MIME_CHANNEL) or event.mimeData().hasText():
@@ -352,6 +430,14 @@ class DetachedScopeWindow(QMainWindow):
         probe_mults,
         refs,
         arrange="stacked",
+        main_channel_ms=None,
+        main_channels=None,
+        trigger_t=None,
+        trigger_on=False,
+        cursor_t1=None,
+        cursor_t2=None,
+        cursors_on=False,
+        unlocked_mode=False,
     ):
         if self._closed or not self.isVisible() or self.isMinimized():
             return False
@@ -362,10 +448,22 @@ class DetachedScopeWindow(QMainWindow):
             name = f"CH{i + 1}"
             on = name in channels and i < len(enabled) and enabled[i]
             flags.append(on)
-        unlocked = mode == MODE_UNLOCKED or timebases_differ(
-            {name: channel_ms.get(name, 1.0) for name in channels}
-        )
-        self.badge.setVisible(bool(unlocked and channels))
+        own_ms = {name: channel_ms.get(name, 1.0) for name in channels}
+        main_names = list(main_channels or [])
+        main_ms = window_timebase_values(main_channel_ms or channel_ms, main_names)
+        det_ms = window_timebase_values(channel_ms, channels)
+        linked = windows_are_time_linked(main_ms, det_ms, unlocked=bool(unlocked_mode) or mode == MODE_UNLOCKED)
+        differs_from_main = (not linked) or timebases_differ(own_ms)
+        unlocked = bool(differs_from_main and channels)
+        self._time_linked = bool(linked and channels)
+        self.timebase_label.setText(window_timebase_label(channel_ms, channels))
+        self.link_badge.setText(TIME_LINKED if self._time_linked else TIME_UNLOCKED)
+        self.link_badge.setStyleSheet(LINKED_STYLE if self._time_linked else UNLOCKED_STYLE)
+        self.badge.setVisible(bool(unlocked))
+        if cursors_on and cursor_t1 is not None and cursor_t2 is not None:
+            self.delta_label.setText(format_cursor_delta(cursor_t1, cursor_t2))
+        else:
+            self.delta_label.setText("")
         self.show_mode(mode, channels, arrange=arrange)
         if mode == MODE_LINKED_SPLIT:
             self.split.draw_traces(
@@ -402,7 +500,26 @@ class DetachedScopeWindow(QMainWindow):
                 ms = float(channel_ms.get(name, 1.0) or 1.0)
                 pane.set_stamp(ms, unlocked=unlocked)
                 pane.draw(y, sample_rate, ms, pan_frac=pan_frac, offset=float((offsets or {}).get(name, 0.0) or 0.0))
+        self.set_time_marks(trigger_t, trigger_on, cursor_t1, cursor_t2, cursors_on)
         return True
+
+    def set_time_marks(self, trigger_t, trigger_on, t1, t2, cursors_on):
+        self.board.set_time_marks(trigger_t, trigger_on, t1, t2, cursors_on)
+        self.split.set_time_marks(trigger_t, trigger_on, t1, t2, cursors_on)
+        self.unlocked.set_time_marks(trigger_t, trigger_on, t1, t2, cursors_on)
+
+    def trigger_times(self):
+        times = list(self.board.trigger_times())
+        times.extend(self.split.trigger_times())
+        times.extend(self.unlocked.trigger_times())
+        return times
+
+    def cursor_times(self):
+        for source in (self.board, self.split, self.unlocked):
+            times = source.cursor_times()
+            if times is not None:
+                return times
+        return None
 
     def closeEvent(self, event):
         self._closed = True

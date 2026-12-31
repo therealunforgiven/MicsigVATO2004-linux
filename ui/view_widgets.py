@@ -8,6 +8,7 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from channel_layout import apply_display_offset
+from time_overlay import marks_for
 from view_layer import (
     CHANNEL_NAMES,
     detail_window,
@@ -55,6 +56,7 @@ class LinkedSplitView(QWidget):
     """Wide overview plus a time-locked zoomed detail pane."""
 
     detail_center_changed = pyqtSignal(float)
+    cursor_moved = pyqtSignal(str, float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -92,6 +94,33 @@ class LinkedSplitView(QWidget):
         self._overview_span = (0.0, 0.01)
         self._updating_region = False
         self.overview.scene().sigMouseClicked.connect(self._on_overview_click)
+        self.overview_marks = marks_for(
+            self.overview, on_cursor=self._on_cursor, on_place=self._on_cursor
+        )
+        self.detail_marks = marks_for(
+            self.detail, on_cursor=self._on_cursor, on_place=self._on_cursor
+        )
+
+    def _on_cursor(self, which, t1, t2):
+        self.cursor_moved.emit(str(which), float(t1), float(t2))
+
+    def set_time_marks(self, trigger_t, trigger_on, t1, t2, cursors_on):
+        self.overview_marks.set_trigger(trigger_t, trigger_on)
+        self.detail_marks.set_trigger(trigger_t, trigger_on)
+        self.overview_marks.set_cursors(t1, t2, cursors_on)
+        self.detail_marks.set_cursors(t1, t2, cursors_on)
+
+    def trigger_times(self):
+        times = []
+        for marks in (self.overview_marks, self.detail_marks):
+            if marks.trig.isVisible():
+                times.append(marks.trigger_time())
+        return times
+
+    def cursor_times(self):
+        if self.overview_marks.t1.isVisible():
+            return self.overview_marks.cursor_times()
+        return None
 
     def _on_region(self):
         if self._updating_region:
@@ -227,6 +256,8 @@ class LinkedSplitView(QWidget):
 class UnlockedLaneView(QWidget):
     """One time axis per channel. Each lane slices its own ms/div window."""
 
+    cursor_moved = pyqtSignal(str, float, float)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
@@ -274,6 +305,35 @@ class UnlockedLaneView(QWidget):
             self.labels[name] = label
             lay.addWidget(wrap)
             self._wraps[name] = wrap
+            marks_for(plot, on_cursor=self._on_cursor, on_place=self._on_cursor)
+
+    def _on_cursor(self, which, t1, t2):
+        self.cursor_moved.emit(str(which), float(t1), float(t2))
+
+    def set_time_marks(self, trigger_t, trigger_on, t1, t2, cursors_on):
+        for plot in self.plots.values():
+            marks = getattr(plot, "_time_marks", None)
+            if marks is None:
+                continue
+            marks.set_trigger(trigger_t, trigger_on)
+            marks.set_cursors(t1, t2, cursors_on)
+
+    def trigger_times(self):
+        times = []
+        for plot in self.plots.values():
+            if not plot.isVisible():
+                continue
+            marks = getattr(plot, "_time_marks", None)
+            if marks is not None and marks.trig.isVisible():
+                times.append(marks.trigger_time())
+        return times
+
+    def cursor_times(self):
+        for plot in self.plots.values():
+            marks = getattr(plot, "_time_marks", None)
+            if marks is not None and marks.t1.isVisible():
+                return marks.cursor_times()
+        return None
 
     def set_channel_visible(self, name, visible):
         wrap = self._wraps.get(name)
