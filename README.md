@@ -44,13 +44,22 @@ Each window shows its own ms/div label. A **Time-linked** badge turns into **Unl
 
 ## Plugins
 
-Local plugins live in `plugins/`. **Plugins → Manage Plugins…** lists each one with a one-line description and an Enable toggle. Plugins read the capture only. They do not control the scope hardware, and they are not loaded from the network.
+Local plugins live in `plugins/`. **Plugins → Manage Plugins…** lists each one with a one-line description and an Enable toggle. Most plugins read the capture only. The Hantek plugin is the device input. Plugins are not loaded from the network.
 
 * **Arduino Bench Verifier.** Checks a capture against the Nano bench signals: 1 kHz 5 V square on D6, and GM 58X crank near 966.67 Hz on D4.
 * **CAN Bus.** Classic CAN 2.0A/B decode, level measurements, CAN-H − CAN-L math, and a bit mask. CAN-FD is future work.
 * **Battery, Starting & Charging.** Guided test with an intake form, key-on capture, crank capture, and charging check. Thresholds are in `docs/battery-test-thresholds.md`.
+* **Hantek 1008C.** Beta device plugin for the live Hantek input and the Hantek simulator. Choose it under **Tools → Input Source → Plugins**. A saved Hantek input still opens this plugin.
 
 These plugins have been tested on synthetic waveforms only. Real Arduino bench captures, real-vehicle CAN, and a real battery test on Kenny's Jeep still need hardware testing.
+
+## Keyboard Shortcuts
+* **Space** stops live capture and freezes the current frame. Space again resumes. Space does nothing while you are typing in a text or number box.
+* While stopped, **Up** zooms the time axis in and **Down** zooms out, centered on the view or the cursor.
+* While stopped, **Left** and **Right** pan backward and forward through the captured record.
+* **Shift** with an arrow uses a fine step.
+* Quick taps speed up the zoom or pan. Slow, separated taps stay one normal step. Holding a key repeats and speeds up the same way.
+* Change the quick-tap window, step sizes, and acceleration in **Tools → Preferences**. The values are saved on this computer.
 
 ## Quick Install (Ubuntu / Debian)
 ```bash
@@ -76,6 +85,7 @@ Ready-to-Go Install is a planned Linux install option in our PocketBoot USB tool
 * A missing frequency shows `---` instead of NaN.
 * Shared axes are labeled in volts.
 * Peak-to-peak ignores short glitches, so a clean logic signal stays with High minus Low. Max and Min still show the raw extremes.
+* After Stop, the arrow keys zoom and pan the frozen capture.
 
 ## Repository Architecture
 * **`src/hardware/micsig-vto2004/`**: C driver for `libsigrok`:

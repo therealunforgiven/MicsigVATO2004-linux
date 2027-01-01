@@ -1358,6 +1358,16 @@ class WaveformView(pg.PlotWidget):
         self.follow_zoom_viewport()
         self.viewport_changed.emit()
 
+    def cursor_time(self):
+        """Time under the mouse when it is over this plot, else None."""
+        from PyQt6.QtGui import QCursor
+        local = self.mapFromGlobal(QCursor.pos())
+        if not self.rect().contains(local):
+            return None
+        scene = self.mapToScene(local)
+        point = self.getViewBox().mapSceneToView(scene)
+        return float(point.x())
+
     def pan_view(self, delta):
         self.time_viewport.pan(delta)
         self.setXRange(self.time_viewport.t0, self.time_viewport.t1, padding=0)

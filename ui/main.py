@@ -267,7 +267,7 @@ _USER_GUIDE = """
 <h2>Diagnostic Oscilloscope</h2>
 <p>The window opens as a clean scope: Run / Stop, CH1–CH4, timebase, and trigger mode on the toolbar,
 the waveform in the center, and one status bar. Everything else is a dock.
-<b>Space</b> stops live capture on the current frame, and Space again resumes. It does nothing while you are typing in a text or number box. While stopped, the frozen waveform stays pannable and zoomable, and measurements stay on that frozen data.
+<b>Space</b> stops live capture on the current frame, and Space again resumes. It does nothing while you are typing in a text or number box. While stopped, the frozen waveform stays pannable and zoomable, and measurements stay on that frozen data. <b>Up</b> and <b>Down</b> zoom the time axis. <b>Left</b> and <b>Right</b> pan through the captured record. Hold <b>Shift</b> for a fine step. Quick taps speed up. Change the timing and step sizes in <b>Tools → Preferences</b>.
 The toolbar channel buttons use the same colors as the traces and stay in step with Channels &amp; Probes.</p>
 <h3>View</h3>
 <p><b>Default Workspace</b> hides every dock and restores this layout.
@@ -2013,6 +2013,62 @@ class OscilloscopeWindow(QMainWindow):
         else:
             self.start_acq()
 
+    def _nav_settings(self):
+        from nav_keys import load_nav_settings
+        return load_nav_settings(self._qs)
+
+    def _nav_accel(self):
+        from nav_keys import TapAccelerator
+        settings = self._nav_settings()
+        accel = getattr(self, "_nav_taps", None)
+        if accel is None:
+            accel = TapAccelerator()
+            self._nav_taps = accel
+        accel.quick_tap_ms = settings["quick_tap_ms"]
+        accel.accel_factor = settings["accel_factor"]
+        accel.accel_max = settings["accel_max"]
+        return accel
+
+    def _handle_nav_key(self, key, fine):
+        """Zoom or pan a stopped capture. Live capture ignores the arrow keys."""
+        if self._capture_is_live() or self._last_traces is None:
+            return False
+        from nav_keys import zoom_multiplier
+        settings = self._nav_settings()
+        now_ms = time.monotonic() * 1000.0
+        if key == Qt.Key.Key_Up:
+            action = "zoom_in"
+        elif key == Qt.Key.Key_Down:
+            action = "zoom_out"
+        elif key == Qt.Key.Key_Left:
+            action = "pan_left"
+        else:
+            action = "pan_right"
+        accel = self._nav_accel().multiplier(action, now_ms)
+        if action.startswith("zoom"):
+            step = settings["zoom_fine_step"] if fine else settings["zoom_step"]
+            center = self.view.cursor_time()
+            if center is None:
+                center = 0.5 * (self.view.time_viewport.t0 + self.view.time_viewport.t1)
+            self.view.zoom_at_view(center, zoom_multiplier(action == "zoom_in", step, accel))
+            return True
+        step = settings["pan_fine_step"] if fine else settings["pan_step"]
+        direction = -1.0 if action == "pan_left" else 1.0
+        self._nav_pan(direction, step * accel)
+        return True
+
+    def _nav_pan(self, direction, step_frac):
+        step_frac = max(float(step_frac), 0.0)
+        view = self.view
+        if view.time_viewport.is_zoomed():
+            before = view.time_viewport.t0
+            view.pan_view(direction * step_frac * view.time_viewport.span)
+            if abs(view.time_viewport.t0 - before) > 1e-15:
+                return
+        value = int(round(self.pan_slider.value() + direction * step_frac * self.pan_slider.maximum()))
+        value = min(max(value, self.pan_slider.minimum()), self.pan_slider.maximum())
+        self.pan_slider.setValue(value)
+
     def _space_belongs_to_editor(self):
         widget = QApplication.focusWidget()
         while widget is not None:
@@ -3472,12 +3528,61 @@ class OscilloscopeWindow(QMainWindow):
         form = QFormLayout(dlg)
         cap = QLineEdit(_capture_dir(self._qs))
         form.addRow("Capture folder", cap)
+        nav = self._nav_settings()
+        quick = QSpinBox()
+        quick.setRange(80, 2000)
+        quick.setSuffix(" ms")
+        quick.setValue(int(nav["quick_tap_ms"]))
+        form.addRow("Quick-tap window", quick)
+        zoom_step = QDoubleSpinBox()
+        zoom_step.setRange(1.01, 4.0)
+        zoom_step.setSingleStep(0.05)
+        zoom_step.setValue(nav["zoom_step"])
+        form.addRow("Arrow zoom step", zoom_step)
+        zoom_fine = QDoubleSpinBox()
+        zoom_fine.setRange(1.001, 4.0)
+        zoom_fine.setSingleStep(0.01)
+        zoom_fine.setDecimals(3)
+        zoom_fine.setValue(nav["zoom_fine_step"])
+        form.addRow("Shift zoom step", zoom_fine)
+        pan_step = QDoubleSpinBox()
+        pan_step.setRange(0.5, 50.0)
+        pan_step.setSuffix(" %")
+        pan_step.setValue(nav["pan_step"] * 100.0)
+        form.addRow("Arrow pan step", pan_step)
+        pan_fine = QDoubleSpinBox()
+        pan_fine.setRange(0.1, 50.0)
+        pan_fine.setSuffix(" %")
+        pan_fine.setValue(nav["pan_fine_step"] * 100.0)
+        form.addRow("Shift pan step", pan_fine)
+        accel = QDoubleSpinBox()
+        accel.setRange(1.0, 4.0)
+        accel.setSingleStep(0.1)
+        accel.setValue(nav["accel_factor"])
+        form.addRow("Quick-tap acceleration", accel)
+        accel_max = QDoubleSpinBox()
+        accel_max.setRange(1.0, 32.0)
+        accel_max.setSingleStep(0.5)
+        accel_max.setValue(nav["accel_max"])
+        form.addRow("Max acceleration", accel_max)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         form.addRow(buttons)
-        if dlg.exec() == QDialog.DialogCode.Accepted and cap.text().strip():
-            self._qs.setValue("capture_dir", cap.text().strip())
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            if cap.text().strip():
+                self._qs.setValue("capture_dir", cap.text().strip())
+            from nav_keys import save_nav_settings
+            save_nav_settings(self._qs, {
+                "quick_tap_ms": quick.value(),
+                "zoom_step": zoom_step.value(),
+                "zoom_fine_step": zoom_fine.value(),
+                "pan_step": pan_step.value() / 100.0,
+                "pan_fine_step": pan_fine.value() / 100.0,
+                "accel_factor": accel.value(),
+                "accel_max": accel_max.value(),
+            })
+            self._nav_taps = None
             self._status = "Preferences saved"
             self._refresh_status()
 
@@ -3500,8 +3605,13 @@ class OscilloscopeWindow(QMainWindow):
         lay = QVBoxLayout(dlg)
         text = QLabel(
             "Space — Stop and freeze the current frame. Press Space again to resume.\n"
-            "Space does nothing while you are typing in a text or number box.\n"
-            "While stopped, pan, zoom, box zoom, and Reset Zoom still work on the frozen waveform."
+            "Space and the arrow keys do nothing while you are typing in a text or number box.\n"
+            "While stopped:\n"
+            "Up / Down — Zoom the time axis in or out, centered on the view or the cursor.\n"
+            "Left / Right — Pan backward or forward through the captured record.\n"
+            "Shift + arrow — Fine step.\n"
+            "Quick taps speed up. Slow taps stay one normal step. Holding a key repeats and speeds up the same way.\n"
+            "Tools → Preferences sets the quick-tap window, step sizes, and acceleration."
         )
         text.setWordWrap(True)
         lay.addWidget(text)
@@ -3622,6 +3732,15 @@ class OscilloscopeWindow(QMainWindow):
                 if not self._space_belongs_to_editor() and self.isActiveWindow():
                     self.toggle_run_stop()
                     return True
+        if etype == QEvent.Type.KeyPress and event.key() in (
+            Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Right,
+        ):
+            mods = event.modifiers()
+            shift_only = mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier)
+            if shift_only and QApplication.activeModalWidget() is None:
+                if not self._space_belongs_to_editor() and self.isActiveWindow():
+                    if self._handle_nav_key(event.key(), bool(mods & Qt.KeyboardModifier.ShiftModifier)):
+                        return True
         if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop) and self._drop_target_is_scope(obj):
             paths = self._waveform_paths(event.mimeData())
             if paths:
