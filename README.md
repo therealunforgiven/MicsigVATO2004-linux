@@ -17,6 +17,9 @@ GitHub Actions builds `CarComputerScope-win64.zip`. Unzip it and double-click `L
 
 See `WINDOWS_QUICKSTART.txt` in the zip.
 
+## Coming soon
+Ready-to-Go Install is a planned Linux install option in our PocketBoot USB tool. It is a clean Linux install with this scope software already set up, for people who like a clean install and for anyone who has trouble getting the software installed. It is coming soon.
+
 ## What's new
 * Every channel starts at 5 V/div.
 * The bottom measurement bar matches the top readout.
