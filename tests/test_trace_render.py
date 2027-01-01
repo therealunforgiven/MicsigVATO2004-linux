@@ -356,7 +356,10 @@ class TraceRenderWindowTests(unittest.TestCase):
                 self.assertEqual(win.view._hires_display, state)
                 if state:
                     self.assertLessEqual(len(drawn_now), win.view._display_bins() + 2)
-            self.assertAlmostEqual(stats["CH1"]["vpp"], float(np.max(y) - np.min(y)), places=5)
+            high = float(stats["CH1"]["vmax"])
+            # PK-PK follows High minus Low, not the one-sample spike.
+            self.assertLess(stats["CH1"]["vpp"], float(np.max(y) - np.min(y)) - 1.0)
+            self.assertGreater(high, 5.9)
 
     def test_default_trigger_mode_is_off_and_trig_line_follows_mode(self):
         win = self._window()
