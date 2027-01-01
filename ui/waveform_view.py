@@ -2210,6 +2210,45 @@ class WaveformView(pg.PlotWidget):
         overlay.show()
         overlay.raise_()
 
+    def clear_plugin_overlay(self):
+        for item in getattr(self, "plugin_labels", []):
+            self.removeItem(item)
+        self.plugin_labels = []
+
+    def show_plugin_overlay(self, annotations, violations=None, sample_rate=1.0):
+        """Draw plugin annotations. The plugin only described the marks."""
+        self.clear_plugin_overlay()
+        y_top = 4.0
+        try:
+            y_top = float(self.viewRange()[1][1]) - 0.2
+        except Exception:
+            pass
+        rate = float(sample_rate or 1.0)
+        for mark in annotations or []:
+            start = float(mark.get("start") or 0) / rate
+            color = mark.get("color") or "#58A6FF"
+            tag = pg.TextItem(
+                html=(
+                    f"<div style='background:#0D1117;border:1px solid {color};color:{color};"
+                    f"font-family:monospace;font-size:10px;padding:1px 4px;'>"
+                    f"{mark.get('label') or ''}</div>"
+                ),
+                anchor=(0, 1),
+            )
+            tag.setPos(start, y_top)
+            tag.setZValue(19)
+            self.addItem(tag)
+            self.plugin_labels.append(tag)
+        for sample in violations or []:
+            line = pg.InfiniteLine(
+                pos=float(sample) / rate,
+                angle=90,
+                pen=pg.mkPen("#FF5252", width=1.4),
+            )
+            line.setZValue(18)
+            self.addItem(line)
+            self.plugin_labels.append(line)
+
     def decode_and_show_bus(self, traces, sample_rate, enabled_flags, probe_mults, timebase_us=200.0, pan_pct=0.0, proto="Off", baud=None):
         for label in self.can_labels:
             self.removeItem(label)

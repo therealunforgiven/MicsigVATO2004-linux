@@ -42,6 +42,15 @@ Each window shows its own ms/div label. A **Time-linked** badge turns into **Unl
 
 ![Hantek 1008C simulator in the CH1–4 / CH5–8 split layout](docs/hantek_eight_channel_split.png)
 
+## Plugins
+
+Local plugins live in `plugins/`. **Plugins → Manage Plugins…** lists each one with a one-line description and an Enable toggle. Plugins read the capture only. They do not control the scope hardware, and they are not loaded from the network.
+
+* **Arduino Bench Verifier.** Checks a capture against the Nano bench signals: 1 kHz 5 V square on D6, and GM 58X crank near 966.67 Hz on D4.
+* **CAN Bus.** Classic CAN 2.0A/B decode, level measurements, CAN-H − CAN-L math, and a bit mask. CAN-FD is future work.
+
+These two plugins have been tested on synthetic waveforms only. Real Arduino bench captures and real-vehicle CAN still need hardware testing.
+
 ## Quick Install (Ubuntu / Debian)
 ```bash
 git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/MicsigVATO2004-linux

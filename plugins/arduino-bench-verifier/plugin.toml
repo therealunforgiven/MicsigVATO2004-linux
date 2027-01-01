@@ -1,0 +1,24 @@
+[plugin]
+id = "arduino-bench-verifier"
+name = "Arduino Bench Verifier"
+version = "0.1.0"
+author = "Kenny"
+license = "GPL-3.0-or-later"
+type = "measurement"
+description = "Checks frequency, duty, Vpp, and pattern against the Arduino Nano bench signals."
+entry = "plugin.py:Plugin"
+core_api = ">=0.1,<0.2"
+
+[requires]
+channels_min = 1
+channels_max = 4
+
+[permissions]
+hardware_control = false
+save_files = false
+network = false
+
+[ui]
+menu = "Plugins"
+panel = true
+toolbar = "Bench Verify"
