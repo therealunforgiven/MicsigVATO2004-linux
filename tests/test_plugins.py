@@ -76,7 +76,10 @@ class PluginHostTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         settings = QSettings(os.path.join(tmp.name, "p.ini"), QSettings.Format.IniFormat)
         host = PluginHost(settings=settings, root=root)
-        self.assertEqual({record.manifest.id for record in host.records}, {"arduino-bench-verifier", "can-bus"})
+        self.assertEqual(
+            {record.manifest.id for record in host.records},
+            {"arduino-bench-verifier", "can-bus", "battery-starting-charging"},
+        )
         self.assertFalse(any(record.enabled for record in host.records))
 
     def test_broken_plugin_does_not_raise(self):

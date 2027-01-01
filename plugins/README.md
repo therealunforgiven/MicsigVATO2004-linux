@@ -12,5 +12,6 @@ Turn plugins on in **Plugins → Manage Plugins…**. Enabled plugins can add a 
 |---|---|
 | `arduino-bench-verifier` | Checks a capture against the Arduino Nano bench signals: 1 kHz 5 V square on D6, and GM 58X crank near 966.67 Hz on D4. |
 | `can-bus` | Decodes classic CAN 2.0A/B, measures CAN levels, adds a CAN-H minus CAN-L math preset, and mask-tests a good bit. CAN-FD is future work. |
+| `battery-starting-charging` | Guided battery, cranking, and charging test from post voltage and clamp current. |
 
 No telemetry. No network loading of plugins.

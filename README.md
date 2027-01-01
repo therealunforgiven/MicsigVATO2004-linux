@@ -48,8 +48,9 @@ Local plugins live in `plugins/`. **Plugins → Manage Plugins…** lists each o
 
 * **Arduino Bench Verifier.** Checks a capture against the Nano bench signals: 1 kHz 5 V square on D6, and GM 58X crank near 966.67 Hz on D4.
 * **CAN Bus.** Classic CAN 2.0A/B decode, level measurements, CAN-H − CAN-L math, and a bit mask. CAN-FD is future work.
+* **Battery, Starting & Charging.** Guided test with an intake form, key-on capture, crank capture, and charging check. Thresholds are in `docs/battery-test-thresholds.md`.
 
-These two plugins have been tested on synthetic waveforms only. Real Arduino bench captures and real-vehicle CAN still need hardware testing.
+These plugins have been tested on synthetic waveforms only. Real Arduino bench captures, real-vehicle CAN, and a real battery test on Kenny's Jeep still need hardware testing.
 
 ## Quick Install (Ubuntu / Debian)
 ```bash
