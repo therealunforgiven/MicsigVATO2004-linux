@@ -1823,7 +1823,12 @@ class WaveformView(pg.PlotWidget):
             return raw
         margin = max(0.08 * swing, 0.02)
         y = np.asarray(y, dtype=np.float64).reshape(-1)
-        if self._longest_run(y > (high + margin)) > 8 or self._longest_run(y < (low - margin)) > 8:
+        # At 10 ms/div a glitch of tens of samples is still thinner than one
+        # pixel, so an 8-sample limit left the bench PK-PK overread in place.
+        # 0.2% of the record stays below a real injector peak.
+        spike_limit = max(8, int(round(0.002 * len(y))))
+        if (self._longest_run(y > (high + margin)) > spike_limit
+                or self._longest_run(y < (low - margin)) > spike_limit):
             return raw
         return swing
 

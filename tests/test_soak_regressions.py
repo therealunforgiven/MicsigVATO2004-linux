@@ -154,8 +154,8 @@ class SoakRegressionTests(unittest.TestCase):
         n = 100000
         t = np.arange(n) / rate
         y = np.where(np.mod(t * 1000.0, 1.0) < 0.5, 5.0, 0.0)
-        y[1000] = 9.73
-        y[2000] = -0.4
+        y[1000:1040] = 9.73
+        y[2000:2020] = -0.4
         metrics = win.view._calc_metrics(y, rate, volts_per_div=5.0)
         self.assertEqual(metrics["High"], "5.00 V")
         self.assertEqual(metrics["Low"], "0 mV")
