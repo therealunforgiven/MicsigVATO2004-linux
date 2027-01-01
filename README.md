@@ -17,6 +17,16 @@ GitHub Actions builds `CarComputerScope-win64.zip`. Unzip it and double-click `L
 
 See `WINDOWS_QUICKSTART.txt` in the zip.
 
+## Coming soon
+Ready-to-Go Install is a planned Linux install option in our PocketBoot USB tool. It is a clean Linux install with this scope software already set up, for people who like a clean install and for anyone who has trouble getting the software installed. It is coming soon.
+
+## What's new
+* Every channel starts at 5 V/div.
+* The bottom measurement bar matches the top readout.
+* A missing frequency shows `---` instead of NaN.
+* Shared axes are labeled in volts.
+* Peak-to-peak ignores short glitches, so a clean logic signal stays with High minus Low. Max and Min still show the raw extremes.
+
 ## Repository Architecture
 * **`src/hardware/micsig-vto2004/`**: C driver for `libsigrok`:
   * `api.c`: Channel groups (`CH1`–`CH4`), V/div (`5 mV`–`10 V`), coupling (`DC`, `AC`, `GND`), timebases (`1 µs/div`–`100 ms/div`), and trigger edges (`r`, `f`, `e`).
