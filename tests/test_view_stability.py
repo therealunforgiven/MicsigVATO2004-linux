@@ -190,7 +190,7 @@ class ViewStabilityTests(unittest.TestCase):
         self.assertEqual(win._screen_vdiv, 0.005)
         _xr, yr = win.view.viewRange()
         self.assertAlmostEqual(yr[1] - yr[0], 0.040, delta=0.001)
-        self.assertIn("CH1", win.view.getAxis("left").labelString())
+        self.assertNotIn("CH1", win.view.getAxis("left").labelString())
         self.assertIn("(V)", win.view.getAxis("left").labelString())
         strings = _y_tick_strings(win.view)
         self.assertGreaterEqual(len(strings), 3, strings)

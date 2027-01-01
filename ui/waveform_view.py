@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 
 import numpy as np
@@ -231,6 +232,16 @@ def hires_bin_average(y, bins):
     return idx, means
 
 
+def _axis_unit_title(unit):
+    """Axis title for a shared scale. Do not name one channel."""
+    unit = str(unit or "V")
+    if unit in ("V", "mV"):
+        return "Millivolts" if unit == "mV" else "Volts"
+    if unit == "A":
+        return "Amps"
+    return unit
+
+
 def _subsample_for_verify(y, limit=DISPLAY_POINT_LIMIT):
     """Keep the previous every-Nth thinning used by auto-verify and Save Ref."""
     y = np.asarray(y, dtype=np.float64).reshape(-1)
@@ -283,7 +294,9 @@ class ChannelSideAxis(pg.AxisItem):
         self.setPen(pen)
         self.setTextPen(pen)
         unit = self.unit or "V"
-        self.setLabel(f"{self.channel}", units=unit, color=self.channel_color)
+        # Every enabled channel is drawn on this scale. Naming one channel
+        # made the axis look as if it belonged only to that channel.
+        self.setLabel(_axis_unit_title(unit), units=unit, color=self.channel_color)
 
 
 class ChannelZeroHandle(pg.TargetItem):
@@ -320,7 +333,7 @@ class WaveformView(pg.PlotWidget):
         self.setBackground("#121417")
         self.showGrid(x=True, y=True, alpha=0.25)
         self.setLabel("bottom", "Time", units="s")
-        self.setLabel("left", "CH1", units="V")
+        self.setLabel("left", "Volts", units="V")
         self.showAxis("right", True)
         # Top tick labels are centered on the axis end, so half the text sits
         # above the plot. Keep enough top margin that 1.0 is fully visible on
@@ -973,11 +986,12 @@ class WaveformView(pg.PlotWidget):
             axis.enableAutoSIPrefix(False)
             axis.autoSIPrefixScale = 1.0
             axis.setScale(1.0)
-            axis.setLabel(getattr(axis, "channel", None) or "CH1", units="mV", unitPrefix="")
+            axis.setLabel("Millivolts", units="mV", unitPrefix="")
         else:
             axis.enableAutoSIPrefix(True)
             axis.setScale(1.0)
-            axis.setLabel(getattr(axis, "channel", None) or "CH1", units=getattr(axis, "unit", None) or "V", unitPrefix="")
+            unit = getattr(axis, "unit", None) or "V"
+            axis.setLabel(_axis_unit_title(unit), units=unit, unitPrefix="")
 
     def _refresh_trigger_label(self, *_args):
         label = getattr(getattr(self, "trig_line", None), "label", None)
@@ -1257,7 +1271,7 @@ class WaveformView(pg.PlotWidget):
         left.offset = self.layout.offset(name)
         left.unit = self.layout.unit(name)
         shown_unit = "mV" if getattr(left, "display_unit", "V") == "mV" else (left.unit or "V")
-        left.setLabel(name, units=shown_unit, color=color)
+        left.setLabel(_axis_unit_title(shown_unit), units=shown_unit, color=color)
         try:
             left.picture = None
             left.update()
@@ -1862,7 +1876,7 @@ class WaveformView(pg.PlotWidget):
         samples and periods that disagree with the median.
         """
         y = np.asarray(y, dtype=np.float64).reshape(-1)
-        if len(y) < 32 or sample_rate <= 0:
+        if len(y) < 32 or not math.isfinite(sample_rate) or sample_rate <= 0:
             return None
         finite = y[np.isfinite(y)]
         if len(finite) < 32:
@@ -1914,6 +1928,8 @@ class WaveformView(pg.PlotWidget):
 
     def _calc_metrics(self, y, sample_rate, volts_per_div=None, freq_source=None):
         y = np.asarray(y, dtype=np.float64).reshape(-1)
+        if len(y):
+            y = y[np.isfinite(y)]
         if len(y) == 0:
             return {
                 "freq": None, "vpp": 0.0, "vmin": 0.0, "vmax": 0.0,
@@ -1973,12 +1989,15 @@ class WaveformView(pg.PlotWidget):
             duty_txt = "---"
             neg_txt = "---"
         freq = self._estimate_freq(y, sample_rate)
+        if freq is not None and (not math.isfinite(freq) or freq <= 0):
+            freq = None
         if freq and not periodic:
             freq = None
         # A short screen can hold too few edges. The rest of the capture
         # still has the period, so use it when the visible slice cannot.
         if not freq and freq_source is not None:
             source = np.asarray(freq_source, dtype=np.float64).reshape(-1)
+            source = source[np.isfinite(source)]
             if len(source) > len(y):
                 src_freq = self._estimate_freq(source, sample_rate)
                 src_pk = float(np.max(source) - np.min(source)) if len(source) else 0.0

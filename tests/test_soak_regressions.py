@@ -148,6 +148,41 @@ class SoakRegressionTests(unittest.TestCase):
         # and does not shrink the 500 ms span.
         self.assertAlmostEqual(x1 - x0, 0.5, delta=0.02)
 
+    def test_nan_frequency_prints_dashes(self):
+        win = self._window()
+        text = win._format_readout({
+            "CH3": {"vpp": 4.9, "vrms": 3.4, "duty": 50.0, "freq": float("nan"), "PK-PK": "4.90 V"},
+        })
+        self.assertIn("CH3: 4.90 Vpp", text)
+        self.assertIn("---", text)
+        self.assertNotIn("nan", text.lower())
+        self.assertNotIn("NaN", text)
+
+    def test_four_channel_status_matches_hud_vpp(self):
+        win = self._window()
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        for i in range(4):
+            win.ch_en[i].setChecked(True)
+            win.ch_vdiv[i].setCurrentText("5V")
+        rate = 10_000_000.0
+        n = 100000
+        t = np.arange(n) / rate
+        traces = {}
+        for i, name in enumerate(("CH1", "CH2", "CH3", "CH4")):
+            traces[name] = np.where(np.mod(t * 1000.0 + 0.05 * i, 1.0) < 0.5, 4.90, 0.02)
+        stats = win.on_frame(traces, rate)
+        hud = win.view.hud_overlay.text()
+        for name in ("CH1", "CH2", "CH3", "CH4"):
+            self.assertAlmostEqual(stats[name]["vpp"], 4.88, delta=0.02)
+            self.assertIn(stats[name]["PK-PK"], hud)
+            self.assertIn(f"{name}: {stats[name]['PK-PK']}pp", win._readout)
+        left = win.view.getAxis("left").labelString()
+        right = win.view.getAxis("right").labelString()
+        self.assertIn("Volts", left)
+        self.assertIn("Volts", right)
+        self.assertNotIn("CH1", left)
+        self.assertNotIn("CH2", right)
+
     def test_flat_channel_reports_no_frequency(self):
         win = self._window()
         y = np.full(4000, 1.02) + np.random.default_rng(2).normal(0.0, 0.01, 4000)
