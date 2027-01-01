@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import tempfile
@@ -673,7 +674,7 @@ class OscilloscopeWindow(QMainWindow):
             vd = QComboBox()
             vd.addItems(list(VDIV_LABELS))
             vd.blockSignals(True)
-            vd.setCurrentText("1V" if i == 0 else "5V")
+            vd.setCurrentText("5V")
             vd.blockSignals(False)
             vd.currentTextChanged.connect(self.push_settings)
             cp = QComboBox()
@@ -1780,9 +1781,16 @@ class OscilloscopeWindow(QMainWindow):
             elif "vpp" not in val:
                 parts.append(f"{ch}: ---")
             else:
-                freq = f"{val['freq']:.1f} Hz" if val.get("freq") else "--- Hz"
+                freq_val = val.get("freq")
+                try:
+                    freq_ok = freq_val is not None and math.isfinite(float(freq_val)) and float(freq_val) > 0
+                except (TypeError, ValueError):
+                    freq_ok = False
+                freq = f"{float(freq_val):.1f} Hz" if freq_ok else "---"
+                # Print the same peak-to-peak string the top readout uses.
+                vpp_txt = val.get("PK-PK") or format_voltage(val["vpp"]) or "---"
                 parts.append(
-                    f"{ch}: {format_voltage(val['vpp'])}pp | RMS {format_voltage(val.get('vrms') or 0.0)} | "
+                    f"{ch}: {vpp_txt}pp | RMS {format_voltage(val.get('vrms') or 0.0) or '---'} | "
                     f"Duty {float(val.get('duty') or 0.0):.1f}% | {freq}"
                 )
         return "   ||   ".join(parts) if parts else "No active channels"

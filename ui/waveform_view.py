@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 
 import numpy as np
@@ -231,6 +232,16 @@ def hires_bin_average(y, bins):
     return idx, means
 
 
+def _axis_unit_title(unit):
+    """Axis title for a shared scale. Do not name one channel."""
+    unit = str(unit or "V")
+    if unit in ("V", "mV"):
+        return "Millivolts" if unit == "mV" else "Volts"
+    if unit == "A":
+        return "Amps"
+    return unit
+
+
 def _subsample_for_verify(y, limit=DISPLAY_POINT_LIMIT):
     """Keep the previous every-Nth thinning used by auto-verify and Save Ref."""
     y = np.asarray(y, dtype=np.float64).reshape(-1)
@@ -283,7 +294,9 @@ class ChannelSideAxis(pg.AxisItem):
         self.setPen(pen)
         self.setTextPen(pen)
         unit = self.unit or "V"
-        self.setLabel(f"{self.channel}", units=unit, color=self.channel_color)
+        # Every enabled channel is drawn on this scale. Naming one channel
+        # made the axis look as if it belonged only to that channel.
+        self.setLabel(_axis_unit_title(unit), units=unit, color=self.channel_color)
 
 
 class ChannelZeroHandle(pg.TargetItem):
@@ -320,7 +333,7 @@ class WaveformView(pg.PlotWidget):
         self.setBackground("#121417")
         self.showGrid(x=True, y=True, alpha=0.25)
         self.setLabel("bottom", "Time", units="s")
-        self.setLabel("left", "CH1", units="V")
+        self.setLabel("left", "Volts", units="V")
         self.showAxis("right", True)
         # Top tick labels are centered on the axis end, so half the text sits
         # above the plot. Keep enough top margin that 1.0 is fully visible on
@@ -973,11 +986,12 @@ class WaveformView(pg.PlotWidget):
             axis.enableAutoSIPrefix(False)
             axis.autoSIPrefixScale = 1.0
             axis.setScale(1.0)
-            axis.setLabel(getattr(axis, "channel", None) or "CH1", units="mV", unitPrefix="")
+            axis.setLabel("Millivolts", units="mV", unitPrefix="")
         else:
             axis.enableAutoSIPrefix(True)
             axis.setScale(1.0)
-            axis.setLabel(getattr(axis, "channel", None) or "CH1", units=getattr(axis, "unit", None) or "V", unitPrefix="")
+            unit = getattr(axis, "unit", None) or "V"
+            axis.setLabel(_axis_unit_title(unit), units=unit, unitPrefix="")
 
     def _refresh_trigger_label(self, *_args):
         label = getattr(getattr(self, "trig_line", None), "label", None)
@@ -1257,7 +1271,7 @@ class WaveformView(pg.PlotWidget):
         left.offset = self.layout.offset(name)
         left.unit = self.layout.unit(name)
         shown_unit = "mV" if getattr(left, "display_unit", "V") == "mV" else (left.unit or "V")
-        left.setLabel(name, units=shown_unit, color=color)
+        left.setLabel(_axis_unit_title(shown_unit), units=shown_unit, color=color)
         try:
             left.picture = None
             left.update()
@@ -1796,6 +1810,41 @@ class WaveformView(pg.PlotWidget):
         raw_pk = float(np.max(y) - np.min(y))
         return not self._short_spike_train(y, raw_pk, volts_per_div)
 
+    def _peak_to_peak(self, y, low, high, vmin, vmax):
+        """Logic swing, unless a peak or dip lasts longer than a short spike.
+
+        High and Low are the 1% / 99% rails. A one-sample glitch can push
+        max-min well past High minus Low. A real peak, such as an injector
+        spike, stays up for many samples and still sets the peak-to-peak.
+        """
+        swing = max(0.0, float(high) - float(low))
+        raw = max(0.0, float(vmax) - float(vmin))
+        if raw <= swing + 1e-9:
+            return raw
+        margin = max(0.08 * swing, 0.02)
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
+        # At 10 ms/div a glitch of tens of samples is still thinner than one
+        # pixel, so an 8-sample limit left the bench PK-PK overread in place.
+        # 0.2% of the record stays below a real injector peak.
+        spike_limit = max(8, int(round(0.002 * len(y))))
+        if (self._longest_run(y > (high + margin)) > spike_limit
+                or self._longest_run(y < (low - margin)) > spike_limit):
+            return raw
+        return swing
+
+    @staticmethod
+    def _longest_run(mask):
+        mask = np.asarray(mask, dtype=bool).reshape(-1)
+        if len(mask) == 0 or not np.any(mask):
+            return 0
+        padded = np.concatenate(([False], mask, [False]))
+        edges = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(edges == 1)
+        stops = np.flatnonzero(edges == -1)
+        if len(starts) == 0:
+            return 0
+        return int(np.max(stops - starts))
+
     def _robust_rails(self, y):
         """Low and high levels that one spike cannot move."""
         y = np.asarray(y, dtype=np.float64).reshape(-1)
@@ -1862,7 +1911,7 @@ class WaveformView(pg.PlotWidget):
         samples and periods that disagree with the median.
         """
         y = np.asarray(y, dtype=np.float64).reshape(-1)
-        if len(y) < 32 or sample_rate <= 0:
+        if len(y) < 32 or not math.isfinite(sample_rate) or sample_rate <= 0:
             return None
         finite = y[np.isfinite(y)]
         if len(finite) < 32:
@@ -1914,6 +1963,8 @@ class WaveformView(pg.PlotWidget):
 
     def _calc_metrics(self, y, sample_rate, volts_per_div=None, freq_source=None):
         y = np.asarray(y, dtype=np.float64).reshape(-1)
+        if len(y):
+            y = y[np.isfinite(y)]
         if len(y) == 0:
             return {
                 "freq": None, "vpp": 0.0, "vmin": 0.0, "vmax": 0.0,
@@ -1944,9 +1995,11 @@ class WaveformView(pg.PlotWidget):
         dt = (1.0 / sample_rate) if sample_rate > 0 else 0.0
         vmin = float(np.min(y))
         vmax = float(np.max(y))
-        low, high = _rank_pair(y, 0.05, 0.95)
+        # 1% / 99% rails ignore a one-sample spike and still sit on a 2% pulse.
+        # Raw max and min stay on Max and Min.
+        low, high = self._robust_rails(y)
         amp = max(0.0, high - low)
-        pk_pk = max(0.0, vmax - vmin)
+        pk_pk = self._peak_to_peak(y, low, high, vmin, vmax)
         mean = float(np.mean(y))
         rms = float(np.sqrt(np.mean(np.square(y))))
         rov = (100.0 * max(0.0, vmax - high) / amp) if amp > 0.05 else 0.0
@@ -1973,12 +2026,15 @@ class WaveformView(pg.PlotWidget):
             duty_txt = "---"
             neg_txt = "---"
         freq = self._estimate_freq(y, sample_rate)
+        if freq is not None and (not math.isfinite(freq) or freq <= 0):
+            freq = None
         if freq and not periodic:
             freq = None
         # A short screen can hold too few edges. The rest of the capture
         # still has the period, so use it when the visible slice cannot.
         if not freq and freq_source is not None:
             source = np.asarray(freq_source, dtype=np.float64).reshape(-1)
+            source = source[np.isfinite(source)]
             if len(source) > len(y):
                 src_freq = self._estimate_freq(source, sample_rate)
                 src_pk = float(np.max(source) - np.min(source)) if len(source) else 0.0

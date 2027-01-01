@@ -26,7 +26,7 @@ class STM32Worker(QThread):
         self.port, self.baud, self.running, self._dirty = port, baud, False, True
         self._quit = False
         self.settings = {
-            "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
+            "vdiv": ["5V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
             "enabled": [True, False, False, False], "device_mode": "Off", "timebase": "1ms",
         }
 
@@ -61,7 +61,7 @@ class STM32Worker(QThread):
     def _pack_cmd(self, code):
         en = self.settings.get("enabled", [True, False, False, False])
         mask = sum((1 << i) for i, f in enumerate(en) if f) or 0x01
-        vdivs = [VDIV_MAP.get(v, 0) for v in self.settings.get("vdiv", ["1V"] * 4)]
+        vdivs = [VDIV_MAP.get(v, VDIV_MAP["5V"]) for v in self.settings.get("vdiv", ["5V"] * 4)]
         coups = [COUP_MAP.get(c, 0) for c in self.settings.get("coupling", ["DC"] * 4)]
         rate = TB_RATE_MAP.get(self.settings.get("timebase", "1ms"), 2_000_000)
         return struct.pack("<BBBB4B4BI", 0xAA, 0x55, code, mask, *vdivs, *coups, rate)

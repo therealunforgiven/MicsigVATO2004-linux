@@ -104,6 +104,12 @@ class BuildCommandTests(unittest.TestCase):
             worker.update_settings(settings)
         return worker
 
+    def test_fresh_worker_defaults_ch1_to_5v(self):
+        worker = self._worker()
+        configs = _configs(worker._build_cmd())
+        self.assertIn("channel_group=CH1:vdiv=5V:coupling=DC", configs)
+        self.assertNotIn("channel_group=CH1:vdiv=1V:coupling=DC", configs)
+
     def test_ch1_live_keeps_timebase_off_the_channel_group(self):
         worker = self._worker(
             vdiv=["1V", "5V", "5V", "5V"],

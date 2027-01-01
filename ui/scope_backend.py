@@ -202,7 +202,7 @@ class ScopeWorker(QThread):
         self._live_apply_ok = None
         self._user_stop = False
         self.settings = {
-            "vdiv": ["1V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
+            "vdiv": ["5V", "5V", "5V", "5V"], "coupling": ["DC", "DC", "DC", "DC"],
             "enabled": [True, False, False, False], "triggersource": "CH1",
             "triggerslope": "r", "triggerlevel": 1.0, "device_mode": "Off",
         }
@@ -370,7 +370,7 @@ class ScopeWorker(QThread):
     def _build_args(self, settings=None):
         settings = self._settings_view() if settings is None else settings
         mode = settings.get("device_mode", "Off")
-        vdivs = settings.get("vdiv", ["1V", "5V", "5V", "5V"])
+        vdivs = settings.get("vdiv", ["5V", "5V", "5V", "5V"])
         coups = settings.get("coupling", ["DC", "DC", "DC", "DC"])
         enabled = settings.get("enabled", [True, False, False, False])
         channels = self._enabled_channels(settings)
@@ -407,7 +407,7 @@ class ScopeWorker(QThread):
         for idx in range(4):
             if idx >= len(enabled) or not enabled[idx]:
                 continue
-            vdiv = vdivs[idx] if idx < len(vdivs) else "1V"
+            vdiv = vdivs[idx] if idx < len(vdivs) else "5V"
             coup = coups[idx] if idx < len(coups) else "DC"
             args += ["--config", f"channel_group=CH{idx + 1}:vdiv={vdiv}:coupling={coup}"]
 

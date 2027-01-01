@@ -443,7 +443,7 @@ class ScopeDropTests(unittest.TestCase):
         self.assertLessEqual(pp / span, 0.82)
 
     def test_drop_fits_low_voltage_square_on_auto_scale(self):
-        """A ~2.3 V square dropped onto the default ±4 V Auto grid must fill the plot."""
+        """A ~2.3 V square dropped onto the default 5 V/div Auto grid must fill the plot."""
         win, folder = self._window()
         traces, rate = win.sim_worker._generate_frame()
         win.on_frame(traces, rate)
@@ -451,9 +451,10 @@ class ScopeDropTests(unittest.TestCase):
         y0, y1, span = self._y_span(win)
         self.assertEqual(win.screen_vdiv_cb.currentText(), "Auto")
         self.assertEqual(win.ch_probe[0].currentText(), "x1 (1:1)")
-        self.assertAlmostEqual(span, 8.0, delta=0.2)
-        self.assertLess(y0, -3.0)
-        self.assertGreater(y1, 3.0)
+        self.assertEqual(win.ch_vdiv[0].currentText(), "5V")
+        self.assertAlmostEqual(span, 40.0, delta=0.5)
+        self.assertLess(y0, -15.0)
+        self.assertGreater(y1, 15.0)
 
         # Metadata keeps the wide 1 V/div × 10X front end. The plot still has to fit.
         path = os.path.join(folder, "square.npz")
@@ -482,7 +483,7 @@ class ScopeDropTests(unittest.TestCase):
         win2.on_frame(traces, rate)
         self._app.processEvents()
         _y0, _y1, wide = self._y_span(win2)
-        self.assertAlmostEqual(wide, 8.0, delta=0.2)
+        self.assertAlmostEqual(wide, 40.0, delta=0.5)
         csv_path = os.path.join(folder2, "plain.csv")
         tt = np.arange(0.0, 0.02, 1.0 / 100_000.0)
         volts = np.where(np.mod(tt * 1000.0, 1.0) < 0.5, 2.30, 0.0)
