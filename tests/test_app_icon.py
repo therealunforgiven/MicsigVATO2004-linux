@@ -130,7 +130,7 @@ class AppIconWiringTests(unittest.TestCase):
         apply_window_icon(win)
         self.assertFalse(win.windowIcon().isNull())
 
-        win.hw_cb.setCurrentText("Hantek 1008C (Sim)")
+        win.select_input_source("Hantek 1008C (Sim)")
         self._app.processEvents()
         pop = win._pop_out_high_channels()
         self._app.processEvents()

@@ -50,7 +50,7 @@ class HantekUiTests(unittest.TestCase):
         self.assertEqual([btn.text() for btn in win.ch_tb], ["CH1", "CH2", "CH3", "CH4"])
         self.assertFalse(win._ch_tb_all[4].isVisible())
 
-        win.hw_cb.setCurrentText(SOURCE_HANTEK_SIM)
+        win.select_input_source(SOURCE_HANTEK_SIM)
         self._app.processEvents()
         self.assertEqual([btn.text() for btn in win.ch_tb], [f"CH{i}" for i in range(1, 9)])
         self.assertTrue(all(btn.isVisible() for btn in win.ch_tb))
@@ -91,7 +91,7 @@ class HantekUiTests(unittest.TestCase):
     def test_eight_channel_controls_stay_in_ch1_to_ch8_order(self):
         win = self._window()
         expected = [f"CH{i}" for i in range(1, 9)]
-        win.hw_cb.setCurrentText(SOURCE_HANTEK_SIM)
+        win.select_input_source(SOURCE_HANTEK_SIM)
         self._app.processEvents()
 
         toolbar = [btn.text() for btn in win._ch_tb_all if btn.isVisible()]
@@ -122,7 +122,7 @@ class HantekUiTests(unittest.TestCase):
 
     def test_hantek_sim_keeps_trigger_off_hires_and_popout_in_sync(self):
         win = self._window()
-        win.hw_cb.setCurrentText(SOURCE_HANTEK_SIM)
+        win.select_input_source(SOURCE_HANTEK_SIM)
         self._app.processEvents()
         self.assertEqual(win.mode_cb.currentText(), "Off")
         self.assertFalse(win.view.trig_line.isVisible())

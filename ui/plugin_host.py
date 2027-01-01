@@ -56,6 +56,7 @@ class PluginManifest:
     save_files: bool = False
     network: bool = False
     toolbar_label: str = ""
+    device_sources: tuple = ()
     raw: dict = field(default_factory=dict)
 
 
@@ -96,11 +97,20 @@ def parse_manifest(path):
         raise ValueError(f"unknown plugin type {plugin['type']}")
     if _as_bool(permissions.get("network")):
         raise ValueError("network permission is not allowed")
-    if _as_bool(permissions.get("hardware_control")):
-        raise ValueError("hardware_control is not allowed for these plugins")
+    wants_hardware = _as_bool(permissions.get("hardware_control"))
+    plugin_type = str(plugin["type"])
+    if wants_hardware and plugin_type != "device":
+        raise ValueError("hardware_control is only allowed for a device plugin")
     api = str(plugin["core_api"])
     if "0.1" not in api:
         raise ValueError(f"core_api {api} does not include {CORE_API}")
+    device = data.get("device") or {}
+    sources = device.get("sources") or []
+    if isinstance(sources, str):
+        sources = [sources]
+    device_sources = tuple(str(item).strip() for item in sources if str(item).strip())
+    if plugin_type == "device" and not device_sources:
+        raise ValueError("device plugin needs device.sources")
     return PluginManifest(
         id=plugin_id,
         name=str(plugin["name"]),
@@ -113,10 +123,11 @@ def parse_manifest(path):
         core_api=api,
         folder=folder,
         channels_min=int(requires.get("channels_min") or 1),
-        hardware_control=False,
+        hardware_control=wants_hardware,
         save_files=_as_bool(permissions.get("save_files")),
         network=False,
         toolbar_label=str(ui.get("toolbar") or plugin["name"]),
+        device_sources=device_sources,
         raw=data,
     )
 
@@ -213,9 +224,19 @@ class PluginHost:
         return self.records
 
     def _is_enabled(self, plugin_id):
+        record = None
+        for item in self.records:
+            if item.manifest.id == plugin_id:
+                record = item
+                break
+        # A device plugin stays available unless the user turns it off.
+        # Existing Hantek users should still find the scope without a setup step.
+        default = bool(record and record.manifest.type == "device")
         if self.settings is None:
-            return False
-        value = self.settings.value(enabled_key(plugin_id), False)
+            return default
+        if not self.settings.contains(enabled_key(plugin_id)):
+            return default
+        value = self.settings.value(enabled_key(plugin_id), default)
         return value in (True, "true", "1", 1)
 
     def set_enabled(self, plugin_id, enabled):

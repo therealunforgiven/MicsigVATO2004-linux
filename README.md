@@ -91,7 +91,13 @@ Ready-to-Go Install is a planned Linux install option in our PocketBoot USB tool
 * **`tests/` & `scripts/`**: Offline unit tests (`make test`) and automated `libsigrok` build script (`scripts/build-libsigrok.sh`).
 
 ## Hantek 1008C (8-Channel Automotive Scope — Beta)
-This suite now includes an open-source **Beta** driver for the Hantek 1008C, an 8-channel automotive simulator (`Hantek 1008C (Sim)`), and dual-monitor / detachable PyQt6 windows. Pick the Hantek source from **Tools → Input Source** or the Controls dock. The Micsig VTO2004 4-channel path is unchanged.
+This suite now includes an open-source **Beta** Hantek 1008C plugin, an 8-channel automotive simulator (`Hantek 1008C (Sim)`), and dual-monitor / detachable PyQt6 windows. Pick Hantek from **Tools → Input Source → Plugins**, or from the **Plugins** button beside Input. A saved Hantek input still opens that plugin. The core input list keeps the live VTO2004, the STM32 stream, and the Simulator. The Micsig VTO2004 4-channel path is unchanged.
+
+List plugins or start on the Hantek plugin:
+```bash
+python3 ui/main.py --list-plugins
+python3 ui/main.py --source hantek-1008c
+```
 
 Linux udev rule:
 ```

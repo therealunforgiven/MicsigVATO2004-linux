@@ -1,0 +1,27 @@
+[plugin]
+id = "hantek-1008c"
+name = "Hantek 1008C"
+version = "0.1.0"
+author = "Kenny"
+license = "GPL-3.0-or-later"
+type = "device"
+description = "Beta 8-channel Hantek 1008C input, including the built-in Hantek simulator."
+entry = "plugin.py:Plugin"
+core_api = ">=0.1,<0.2"
+
+[requires]
+channels_min = 1
+channels_max = 8
+
+[permissions]
+hardware_control = true
+save_files = false
+network = false
+
+[device]
+sources = ["Hantek 1008C (USB)", "Hantek 1008C (Sim)"]
+
+[ui]
+menu = "Plugins"
+panel = false
+toolbar = "Hantek 1008C"
