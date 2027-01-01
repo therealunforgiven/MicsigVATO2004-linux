@@ -11,8 +11,8 @@ WinUSB driver. The Micsig also needs your own FPGA bitstream.
    - Optional: double-click Create_Desktop_Shortcut.bat to add Desktop and
      Start Menu shortcuts that use the gold-and-navy Car Computer Scope icon
      (car-computer-scope.ico).
-   - Leave Input on Simulator, or choose Hantek 1008C (Sim), to try the
-     UI with no hardware attached.
+   - Leave Input on Simulator, or choose Plugins -> Hantek 1008C ->
+     Hantek 1008C (Sim), to try the UI with no hardware attached.
 
 2. USB driver for live hardware (one-time, per scope model)
    - Plug in the scope.
@@ -34,7 +34,8 @@ WinUSB driver. The Micsig also needs your own FPGA bitstream.
 
 4. Live capture
    - Micsig: Tools -> Input Source -> Live USB VTO2004, then Run.
-   - Hantek: Tools -> Input Source -> Hantek 1008C (USB), then Run.
+   - Hantek: Tools -> Input Source -> Plugins -> Hantek 1008C ->
+     Hantek 1008C (USB), then Run.
    - Stop pauses the stream and keeps the USB session warm so the next
      Run resumes without a full re-init. The Hantek F3 keep-alive stays
      running while stopped.

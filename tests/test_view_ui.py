@@ -29,13 +29,20 @@ class ViewUiTests(unittest.TestCase):
     def setUpClass(cls):
         cls._app = _app()
 
+    @staticmethod
+    def _close_window(win):
+        try:
+            win.close()
+        except RuntimeError:
+            pass
+
     def _window(self, settings=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         if settings is None:
             settings = QSettings(os.path.join(tmp.name, "scope.ini"), QSettings.Format.IniFormat)
         win = OscilloscopeWindow(settings=settings, user_test_dir=os.path.join(tmp.name, "my"))
-        self.addCleanup(win.close)
+        self.addCleanup(self._close_window, win)
         win.show()
         self._app.processEvents()
         win._tmp = tmp
@@ -138,7 +145,7 @@ class ViewUiTests(unittest.TestCase):
     def test_hantek_timebase_checks_scale_to_eight_channels(self):
         win = self._window()
         self.assertFalse(win.tb_ch[4].isVisible())
-        win.hw_cb.setCurrentText(SOURCE_HANTEK_SIM)
+        win.select_input_source(SOURCE_HANTEK_SIM)
         self._app.processEvents()
         self.assertTrue(all(box.isVisible() for box in win.tb_ch))
         self.assertEqual([box.text() for box in win.tb_ch], [f"CH{i}" for i in range(1, 9)])
@@ -224,13 +231,11 @@ class ViewUiTests(unittest.TestCase):
         self.assertFalse(win.tips_bar.isVisible())
         win.close()
         win2 = OscilloscopeWindow(settings=settings, user_test_dir=os.path.join(tmp.name, "my2"))
-        self.addCleanup(win2.close)
         win2.show()
         self._app.processEvents()
         self.assertFalse(win2.tips_bar.isVisible())
         win2.close()
         win3 = OscilloscopeWindow(settings=settings, user_test_dir=os.path.join(tmp.name, "my3"))
-        self.addCleanup(win3.close)
         win3.show()
         self._app.processEvents()
         self.assertTrue(win3.tips_bar.isVisible())
@@ -240,7 +245,7 @@ class ViewUiTests(unittest.TestCase):
         self.assertFalse(win3.tips_bar.isVisible())
         win3.close()
         win4 = OscilloscopeWindow(settings=settings, user_test_dir=os.path.join(tmp.name, "my4"))
-        self.addCleanup(win4.close)
+        self.addCleanup(self._close_window, win4)
         win4.show()
         self._app.processEvents()
         self.assertFalse(win4.tips_bar.isVisible())

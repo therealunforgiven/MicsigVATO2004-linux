@@ -218,7 +218,7 @@ from waveform_view import CH_COLORS, GraphingMeterView, WaveformView
 
 pg.setConfigOptions(useOpenGL=False)
 
-SOURCES = (SOURCE_MICSIG, SOURCE_HANTEK, SOURCE_HANTEK_SIM, SOURCE_STM32, SOURCE_SIM)
+SOURCES = (SOURCE_MICSIG, SOURCE_STM32, SOURCE_SIM)
 RING_CHOICES = ("100k (Live Frame)", "1M (10x Disk/RAM)", "5M (50x Disk/RAM)")
 DECODER_CHOICES = (
     ("Off", "Off", None),
@@ -302,8 +302,9 @@ timing / edge error, or a tolerance band. The summary reports Max +ΔV / −ΔV,
 match of 88% or better, so a pure timing shift does not hide a good waveform.</p>
 <h3>Input</h3>
 <p><b>Tools → Input Source</b> selects the live VTO2004, a custom STM32 USB CDC stream,
-or the built-in simulator. The ring buffer keeps 100k, 1M, or 5M samples; the pan
-slider scrubs that history.</p>
+or the built-in simulator. <b>Plugins</b> in that same menu lists Arduino Bench Verifier
+and Hantek 1008C first, then the other local plugins. The ring buffer keeps 100k, 1M,
+or 5M samples; the pan slider scrubs that history.</p>
 """
 
 
@@ -324,6 +325,9 @@ def _decoder_token(proto, baud):
 class OscilloscopeWindow(QMainWindow):
     def __init__(self, settings=None, user_test_dir=None):
         super().__init__()
+        # Closed windows must not stay alive. The test suite opens many of them,
+        # and leftover widgets slow the later draw checks.
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setAcceptDrops(True)
         self.setWindowTitle("Car Computer Electric — Think Different — Diagnostic Oscilloscope")
         apply_window_icon(self)
@@ -439,6 +443,7 @@ class OscilloscopeWindow(QMainWindow):
         self._restore_popped_panels()
         self._sync_trigger_line()
         self.push_settings()
+        self._restore_input_source()
         self._apply_source_channel_mode(self.hw_cb.currentText())
         self._sync_timebase_checks()
         self._maybe_show_quick_tip()
@@ -991,6 +996,10 @@ class OscilloscopeWindow(QMainWindow):
         self.hw_cb.blockSignals(False)
         self.hw_cb.currentTextChanged.connect(self._on_hw_changed)
         lay.addWidget(self.hw_cb)
+        self.plugins_btn = QPushButton("Plugins")
+        self.plugins_btn.setToolTip("Arduino, Hantek 1008C, and the other local plugins")
+        self.plugins_btn.clicked.connect(self._open_input_plugins_menu)
+        lay.addWidget(self.plugins_btn)
         lay.addWidget(QLabel("Ring buffer"))
         row = QHBoxLayout()
         self.buf_cb = QComboBox()
@@ -1519,15 +1528,8 @@ class OscilloscopeWindow(QMainWindow):
 
     def _build_tools_menu(self, menu):
         src = menu.addMenu("Input Source")
-        self._src_group = QActionGroup(self)
-        self._src_group.setExclusive(True)
-        for name in SOURCES:
-            act = QAction(name, self)
-            act.setCheckable(True)
-            act.setChecked(name == self.hw_cb.currentText())
-            self._src_group.addAction(act)
-            src.addAction(act)
-        self._src_group.triggered.connect(lambda act: self.hw_cb.setCurrentText(act.text()))
+        self._src_menu = src
+        self._fill_input_source_menu()
 
         ring = menu.addMenu("Ring Buffer")
         self._ring_group = QActionGroup(self)
@@ -1725,6 +1727,7 @@ class OscilloscopeWindow(QMainWindow):
         self._qs.setValue("grid", self.act_grid.isChecked())
         self._qs.setValue("rulers", self.act_rulers.isChecked())
         self._qs.setValue("hires", self.act_hires.isChecked())
+        self._qs.setValue("input_source", self.hw_cb.currentText())
         self._save_popped_panels()
         for key, field in (("notes_customer", "customer"), ("notes_vehicle", "vehicle"), ("notes_vin", "vin"), ("notes_body", "notes")):
             self._qs.setValue(key, self.session_notes.get(field, ""))
@@ -1749,6 +1752,151 @@ class OscilloscopeWindow(QMainWindow):
             return self.sim_worker
         return self.usb_worker
 
+    def _note_plugin_use(self, plugin_id):
+        from plugin_sources import note_plugin_use
+        note_plugin_use(self._qs, plugin_id)
+
+    def _ensure_source_item(self, name):
+        if self.hw_cb.findText(name) < 0:
+            self.hw_cb.blockSignals(True)
+            self.hw_cb.addItem(name)
+            self.hw_cb.blockSignals(False)
+
+    def _trim_plugin_sources(self):
+        current = self.hw_cb.currentText()
+        self.hw_cb.blockSignals(True)
+        for name in (SOURCE_HANTEK, SOURCE_HANTEK_SIM):
+            index = self.hw_cb.findText(name)
+            if index >= 0 and name != current:
+                self.hw_cb.removeItem(index)
+        self.hw_cb.blockSignals(False)
+
+    def _sync_source_checks(self):
+        current = self.hw_cb.currentText()
+        if hasattr(self, "_src_group"):
+            for act in self._src_group.actions():
+                act.setChecked(act.text() == current or (
+                    act.text() == "Hantek 1008C" and is_hantek_source(current)
+                ))
+
+    def select_input_source(self, name):
+        """Select a core source, or route a Hantek name to the Hantek plugin."""
+        from plugin_sources import HANTEK_PLUGIN_ID, resolve_source_name
+
+        resolved = resolve_source_name(name)
+        if not resolved:
+            return False
+        if is_hantek_source(resolved):
+            record = self.plugin_host.get(HANTEK_PLUGIN_ID)
+            if record is None or record.error:
+                self._status = "Hantek 1008C plugin is not available."
+                self._refresh_status()
+                return False
+            if not record.enabled:
+                self.plugin_host.set_enabled(HANTEK_PLUGIN_ID, True)
+            self._note_plugin_use(HANTEK_PLUGIN_ID)
+            self._ensure_source_item(resolved)
+        elif resolved not in SOURCES and self.hw_cb.findText(resolved) < 0:
+            self._status = f"Unknown input source: {name}"
+            self._refresh_status()
+            return False
+        if self.hw_cb.currentText() != resolved:
+            self.hw_cb.setCurrentText(resolved)
+        else:
+            self._apply_source_channel_mode(resolved)
+            self._sync_source_checks()
+        self._qs.setValue("input_source", self.hw_cb.currentText())
+        return is_hantek_source(self.hw_cb.currentText()) or self.hw_cb.currentText() == resolved
+
+    def _restore_input_source(self):
+        saved = self._qs.value("input_source", "")
+        if isinstance(saved, str) and saved.strip():
+            self.select_input_source(saved)
+
+    def _fill_input_source_menu(self):
+        from plugin_sources import ordered_plugins
+
+        menu = getattr(self, "_src_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        self._src_group = QActionGroup(self)
+        self._src_group.setExclusive(True)
+        current = self.hw_cb.currentText()
+        for name in SOURCES:
+            act = QAction(name, self)
+            act.setCheckable(True)
+            act.setChecked(name == current)
+            self._src_group.addAction(act)
+            menu.addAction(act)
+            act.triggered.connect(lambda _checked=False, source=name: self.select_input_source(source))
+        menu.addSeparator()
+        plugins = menu.addMenu("Plugins")
+        self._src_plugins_menu = plugins
+        for record in ordered_plugins(self.plugin_host.records, self._qs):
+            if record.manifest.id == "hantek-1008c":
+                hantek = plugins.addMenu("Hantek 1008C")
+                for source in record.manifest.device_sources or (SOURCE_HANTEK, SOURCE_HANTEK_SIM):
+                    act = QAction(source, self)
+                    act.setCheckable(True)
+                    act.setChecked(source == current)
+                    self._src_group.addAction(act)
+                    hantek.addAction(act)
+                    act.triggered.connect(lambda _checked=False, chosen=source: self.select_input_source(chosen))
+                continue
+            act = QAction(record.manifest.name, self)
+            act.triggered.connect(
+                lambda _checked=False, plugin_id=record.manifest.id: self._choose_plugin_from_input(plugin_id)
+            )
+            plugins.addAction(act)
+
+    def _open_input_plugins_menu(self):
+        from PyQt6.QtWidgets import QMenu
+        from plugin_sources import ordered_plugins
+
+        popup = QMenu(self)
+        plugins = popup.addMenu("Plugins")
+        current = self.hw_cb.currentText()
+        for record in ordered_plugins(self.plugin_host.records, self._qs):
+            if record.manifest.id == "hantek-1008c":
+                hantek = plugins.addMenu("Hantek 1008C")
+                for source in record.manifest.device_sources or (SOURCE_HANTEK, SOURCE_HANTEK_SIM):
+                    act = hantek.addAction(source)
+                    act.setCheckable(True)
+                    act.setChecked(source == current)
+                    act.triggered.connect(
+                        lambda _checked=False, chosen=source: self.select_input_source(chosen)
+                    )
+                continue
+            act = plugins.addAction(record.manifest.name)
+            act.triggered.connect(
+                lambda _checked=False, plugin_id=record.manifest.id: self._choose_plugin_from_input(plugin_id)
+            )
+        popup.exec(self.plugins_btn.mapToGlobal(self.plugins_btn.rect().bottomLeft()))
+
+    def _choose_plugin_from_input(self, plugin_id):
+        self._note_plugin_use(plugin_id)
+        record = self.plugin_host.get(plugin_id)
+        if record is None or record.error:
+            self._status = "That plugin is not available."
+            self._refresh_status()
+            return
+        if not record.enabled:
+            self.plugin_host.set_enabled(plugin_id, True)
+            self._sync_plugin_menu()
+        if plugin_id == "arduino-bench-verifier":
+            self._open_arduino_verifier()
+        elif plugin_id == "can-bus":
+            self._open_can_plugin()
+        elif plugin_id == "battery-starting-charging":
+            self._open_battery_test()
+        elif plugin_id == "hantek-1008c":
+            self.select_input_source(SOURCE_HANTEK)
+        else:
+            self._status = record.manifest.name
+            self._refresh_status()
+        self._fill_input_source_menu()
+
     def _on_hw_changed(self, _text):
         # processEvents() while waiting can deliver another source change.
         # Ignore the nested call; start_acq() below reads the combo again.
@@ -1760,9 +1908,8 @@ class OscilloscopeWindow(QMainWindow):
             self._shutdown_workers()
             self._wait_workers(1000)
             self._apply_source_channel_mode(self.hw_cb.currentText())
-            if hasattr(self, "_src_group"):
-                for act in self._src_group.actions():
-                    act.setChecked(act.text() == self.hw_cb.currentText())
+            self._sync_source_checks()
+            self._trim_plugin_sources()
             if hasattr(self, "battery_gauge"):
                 self.battery_gauge.clear()
                 self._reset_battery_protection()
@@ -5099,15 +5246,40 @@ class OscilloscopeWindow(QMainWindow):
         self._close_popped_panels()
         self._shutdown_workers()
         self._wait_workers(1500)
+        if hasattr(self, "_secondary_timer"):
+            self._secondary_timer.stop()
+        # PyQtGraph leaves its plot menus as parentless top-level widgets.
+        # Close those hidden leftovers so a long session does not keep them.
+        app = QApplication.instance()
+        if app is not None:
+            for widget in list(app.topLevelWidgets()):
+                if isinstance(widget, QMenu) and widget.parent() is None and not widget.isVisible():
+                    widget.deleteLater()
+            app.processEvents()
         event.accept()
 
 
-def main():
+def main(argv=None):
+    import argparse
+    from plugin_host import PluginHost
+    from plugin_sources import format_plugin_list
+
+    argv = list(sys.argv if argv is None else argv)
+    parser = argparse.ArgumentParser(description="Car Computer Electric diagnostic oscilloscope")
+    parser.add_argument("--list-plugins", action="store_true", help="List local plugins and exit")
+    parser.add_argument("--source", default="", help="Input source name or plugin id, such as hantek-1008c")
+    args, _unknown = parser.parse_known_args(argv[1:])
+    if args.list_plugins:
+        host = PluginHost()
+        print(format_plugin_list(host.records))
+        return 0
     apply_windows_app_id()
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(argv)
     apply_app_icon(app)
     app.setStyle("Fusion")
     win = OscilloscopeWindow()
+    if args.source:
+        win.select_input_source(args.source)
     win.show()
     sys.exit(app.exec())
 

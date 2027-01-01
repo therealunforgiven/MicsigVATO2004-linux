@@ -24,8 +24,9 @@ class PluginManagerDialog(QDialog):
         self.resize(520, 420)
         root = QVBoxLayout(self)
         note = QLabel(
-            "Plugins stay on this computer. They read the capture and never control the scope hardware. "
-            "Turn one on to use it from the Plugins menu. Toolbar buttons stay off until you add them in Customize Toolbar."
+            "Plugins stay on this computer. Most of them read the capture. "
+            "Hantek 1008C is a device plugin and can talk to that scope. "
+            "Turn a plugin on to use it from the Plugins menu. Toolbar buttons stay off until you add them in Customize Toolbar."
         )
         note.setWordWrap(True)
         root.addWidget(note)

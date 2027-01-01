@@ -78,9 +78,12 @@ class PluginHostTests(unittest.TestCase):
         host = PluginHost(settings=settings, root=root)
         self.assertEqual(
             {record.manifest.id for record in host.records},
-            {"arduino-bench-verifier", "can-bus", "battery-starting-charging"},
+            {"arduino-bench-verifier", "can-bus", "battery-starting-charging", "hantek-1008c"},
         )
-        self.assertFalse(any(record.enabled for record in host.records))
+        self.assertTrue(host.get("hantek-1008c").enabled)
+        self.assertFalse(any(
+            record.enabled for record in host.records if record.manifest.id != "hantek-1008c"
+        ))
 
     def test_broken_plugin_does_not_raise(self):
         tmp = tempfile.TemporaryDirectory()
