@@ -1810,6 +1810,36 @@ class WaveformView(pg.PlotWidget):
         raw_pk = float(np.max(y) - np.min(y))
         return not self._short_spike_train(y, raw_pk, volts_per_div)
 
+    def _peak_to_peak(self, y, low, high, vmin, vmax):
+        """Logic swing, unless a peak or dip lasts longer than a short spike.
+
+        High and Low are the 1% / 99% rails. A one-sample glitch can push
+        max-min well past High minus Low. A real peak, such as an injector
+        spike, stays up for many samples and still sets the peak-to-peak.
+        """
+        swing = max(0.0, float(high) - float(low))
+        raw = max(0.0, float(vmax) - float(vmin))
+        if raw <= swing + 1e-9:
+            return raw
+        margin = max(0.08 * swing, 0.02)
+        y = np.asarray(y, dtype=np.float64).reshape(-1)
+        if self._longest_run(y > (high + margin)) > 8 or self._longest_run(y < (low - margin)) > 8:
+            return raw
+        return swing
+
+    @staticmethod
+    def _longest_run(mask):
+        mask = np.asarray(mask, dtype=bool).reshape(-1)
+        if len(mask) == 0 or not np.any(mask):
+            return 0
+        padded = np.concatenate(([False], mask, [False]))
+        edges = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(edges == 1)
+        stops = np.flatnonzero(edges == -1)
+        if len(starts) == 0:
+            return 0
+        return int(np.max(stops - starts))
+
     def _robust_rails(self, y):
         """Low and high levels that one spike cannot move."""
         y = np.asarray(y, dtype=np.float64).reshape(-1)
@@ -1960,9 +1990,11 @@ class WaveformView(pg.PlotWidget):
         dt = (1.0 / sample_rate) if sample_rate > 0 else 0.0
         vmin = float(np.min(y))
         vmax = float(np.max(y))
-        low, high = _rank_pair(y, 0.05, 0.95)
+        # 1% / 99% rails ignore a one-sample spike and still sit on a 2% pulse.
+        # Raw max and min stay on Max and Min.
+        low, high = self._robust_rails(y)
         amp = max(0.0, high - low)
-        pk_pk = max(0.0, vmax - vmin)
+        pk_pk = self._peak_to_peak(y, low, high, vmin, vmax)
         mean = float(np.mean(y))
         rms = float(np.sqrt(np.mean(np.square(y))))
         rov = (100.0 * max(0.0, vmax - high) / amp) if amp > 0.05 else 0.0

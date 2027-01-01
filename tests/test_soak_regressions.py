@@ -148,6 +148,39 @@ class SoakRegressionTests(unittest.TestCase):
         # and does not shrink the 500 ms span.
         self.assertAlmostEqual(x1 - x0, 0.5, delta=0.02)
 
+    def test_peak_to_peak_ignores_spikes_and_matches_high_minus_low(self):
+        win = self._window()
+        rate = 1_000_000.0
+        n = 100000
+        t = np.arange(n) / rate
+        y = np.where(np.mod(t * 1000.0, 1.0) < 0.5, 5.0, 0.0)
+        y[1000] = 9.73
+        y[2000] = -0.4
+        metrics = win.view._calc_metrics(y, rate, volts_per_div=5.0)
+        self.assertEqual(metrics["High"], "5.00 V")
+        self.assertEqual(metrics["Low"], "0 mV")
+        self.assertEqual(metrics["PK-PK"], "5.00 V")
+        self.assertAlmostEqual(metrics["vpp"], 5.0, delta=0.05)
+        self.assertGreater(metrics["vmax"], 9.0)
+        self.assertLess(metrics["vmin"], -0.2)
+
+    def test_peak_detect_keeps_crank_tooth_height_when_zoomed_out(self):
+        win = self._window()
+        win.buf_cb.setCurrentText("100k (Live Frame)")
+        win.ch_probe[0].setCurrentText("x1 (1:1)")
+        win.tb_cb.setCurrentText("10 ms/div")
+        rate = 1_000_000.0
+        n = 100000
+        t = np.arange(n) / rate
+        period = 1.0 / (800.0 / 60.0 * 58.0)
+        y = np.where(np.mod(t, period) < 0.40 * period, 5.0, 0.0)
+        stats = win.on_frame({"CH1": y}, rate)
+        self._app.processEvents()
+        drawn = np.asarray(win.view._export["CH1"][1], dtype=np.float64)
+        self.assertGreater(float(np.max(drawn)), 4.9)
+        self.assertAlmostEqual(stats["CH1"]["vpp"], 5.0, delta=0.05)
+        self.assertEqual(stats["CH1"]["PK-PK"], stats["CH1"]["High"])
+
     def test_nan_frequency_prints_dashes(self):
         win = self._window()
         text = win._format_readout({
