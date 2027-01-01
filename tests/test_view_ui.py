@@ -184,7 +184,7 @@ class ViewUiTests(unittest.TestCase):
         dialog = CustomizeToolbarDialog(load_toolbar_layout(win._qs), win)
         dialog._reset()
         restored = dialog.result_layout()
-        self.assertEqual(restored["hidden"], [])
+        self.assertEqual(restored["hidden"], ["settings_panel"])
         self.assertEqual(restored["order"][0], "brand")
         dialog.close()
         win._reset_toolbar_layout()

@@ -76,6 +76,20 @@ def save_layout_icon():
     return _icon(draw)
 
 
+def settings_panel_icon():
+    def draw(p, size):
+        p.setPen(QPen(QColor("#58A6FF"), 1.4))
+        p.setBrush(QColor("#1F6FEB"))
+        p.drawRoundedRect(QRectF(size * 0.12, size * 0.18, size * 0.50, size * 0.64), 2, 2)
+        p.setBrush(QColor("#0D1117"))
+        p.drawRoundedRect(QRectF(size * 0.42, size * 0.30, size * 0.44, size * 0.52), 2, 2)
+        p.setPen(QPen(QColor("#E6EDF3"), 1.3))
+        p.drawLine(QPointF(size * 0.52, size * 0.46), QPointF(size * 0.76, size * 0.46))
+        p.drawLine(QPointF(size * 0.52, size * 0.60), QPointF(size * 0.76, size * 0.60))
+
+    return _icon(draw)
+
+
 def pencil_icon():
     def draw(p, size):
         p.setPen(QPen(QColor("#E6EDF3"), 1.5))
