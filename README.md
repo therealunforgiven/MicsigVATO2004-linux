@@ -2,6 +2,13 @@
 
 Open-source `libsigrok` driver (`micsig-vto2004`) paired with a **PyQt6 + PyQtGraph** 4-channel automotive and HVAC diagnostic oscilloscope interface for Linux.
 
+## What's new
+* Every channel starts at 5 V/div.
+* The bottom measurement bar matches the top readout.
+* A missing frequency shows `---` instead of NaN.
+* Shared axes are labeled in volts.
+* Peak-to-peak ignores short glitches, so a clean logic signal stays with High minus Low. Max and Min still show the raw extremes.
+
 ## Quick Install (Ubuntu / Debian)
 ```bash
 git clone https://github.com/therealunforgiven/MicsigVATO2004-linux.git ~/MicsigVATO2004-linux
