@@ -1,0 +1,14 @@
+{
+  "name": "Linked default",
+  "mode": "linked",
+  "capture_timebase": "1 ms/div",
+  "overview_ms_per_div": 1.0,
+  "detail_ms_per_div": 1.0,
+  "detail_center_frac": 0.5,
+  "channels": {
+    "CH1": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0},
+    "CH2": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0},
+    "CH3": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0},
+    "CH4": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0}
+  }
+}

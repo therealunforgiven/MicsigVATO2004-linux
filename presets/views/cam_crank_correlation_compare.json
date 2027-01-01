@@ -1,0 +1,14 @@
+{
+  "name": "Cam/crank correlation compare",
+  "mode": "linked_split",
+  "capture_timebase": "20 ms/div",
+  "overview_ms_per_div": 20.0,
+  "detail_ms_per_div": 1.0,
+  "detail_center_frac": 0.55,
+  "channels": {
+    "CH1": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 20.0},
+    "CH2": {"enabled": true, "offset": 1.5, "unit": "V", "ms_per_div": 20.0},
+    "CH3": {"enabled": true, "offset": 3.0, "unit": "V", "ms_per_div": 20.0},
+    "CH4": {"enabled": true, "offset": -1.5, "unit": "V", "ms_per_div": 20.0}
+  }
+}

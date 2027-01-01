@@ -94,12 +94,7 @@ class HantekUiTests(unittest.TestCase):
         win.hw_cb.setCurrentText(SOURCE_HANTEK_SIM)
         self._app.processEvents()
 
-        toolbar = []
-        for act in win.toolbar.actions():
-            widget = win.toolbar.widgetForAction(act)
-            if widget is not None and hasattr(widget, "text") and str(widget.text()).startswith("CH"):
-                if act.isVisible():
-                    toolbar.append(widget.text())
+        toolbar = [btn.text() for btn in win._ch_tb_all if btn.isVisible()]
         self.assertEqual(toolbar, expected)
         self.assertEqual([btn.text() for btn in win.ch_tb], expected)
         self.assertEqual([box.text() for box in win.ch_en], expected)
