@@ -24,7 +24,9 @@
  * upload the user's FPGA bitstream (bit-reversed) and then replay the
  * bulk commands from init_blob.inc, which is the vendor app's start-up
  * plus the CH1 5 V -> 2 V -> 1 V changes. That leaves CH1 at 1 V/div,
- * CH2-CH4 at 5 V/div, 500k depth, register 7 = {1, 1}. Later V/div
+ * CH2-CH4 at 5 V/div, 500k depth, register 7 = {1, 1}. The user default
+ * is 5 V/div on every channel, so the first acquisition moves CH1 from
+ * that replayed 1 V/div to 5 V/div. Later V/div
  * changes send the captured R164 / R240 0x22 / shift / ADC 0x2A
  * sequence and do not rewrite R12. Timebase changes use the tables
  * in frame.c. Calibration EEPROM is read with control IN 0xB5 and
@@ -116,7 +118,8 @@ static double vdiv_volts(int idx)
 
 static void ch_defaults(struct vto_ch *ch, int which)
 {
-	ch->vdiv_idx = (which == 0) ? VTO_VDIV_1 : VTO_VDIV_5;
+	(void)which;
+	ch->vdiv_idx = VTO_VDIV_5;
 	ch->coupling = VTO_COUP_DC;
 	ch->enabled = 1;
 	/*
@@ -137,6 +140,12 @@ SR_PRIV void vto_state_init(struct dev_context *devc)
 		ch_defaults(&devc->want[ch], ch);
 		ch_defaults(&devc->prog[ch], ch);
 	}
+	/*
+	 * The init replay leaves CH1 at 1 V/div. prog has to match that
+	 * hardware state, or the first acquisition thinks CH1 is already
+	 * at the 5 V/div default and never writes the change.
+	 */
+	devc->prog[0].vdiv_idx = VTO_VDIV_1;
 	devc->tb_idx = vto_timebase_find(200, 1000000);
 	if (devc->tb_idx < 0)
 		devc->tb_idx = 0;

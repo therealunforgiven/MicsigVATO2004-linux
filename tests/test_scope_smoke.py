@@ -63,6 +63,20 @@ class ScopeSmokeTests(unittest.TestCase):
         self._app.processEvents()
         return win
 
+    def test_all_four_channels_default_to_5v_div(self):
+        win = self._window()
+        self.assertEqual(
+            [box.currentText() for box in win.ch_vdiv[:4]],
+            ["5V", "5V", "5V", "5V"],
+        )
+        win.ch_vdiv[0].setCurrentText("1V")
+        again = self._window()
+        self.assertEqual(again.ch_vdiv[0].currentText(), "5V")
+        self.assertEqual(
+            [box.currentText() for box in again.ch_vdiv[:4]],
+            ["5V", "5V", "5V", "5V"],
+        )
+
     def test_all_four_channels_default_to_x1_probe(self):
         win = self._window()
         self.assertEqual(

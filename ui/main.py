@@ -673,7 +673,7 @@ class OscilloscopeWindow(QMainWindow):
             vd = QComboBox()
             vd.addItems(list(VDIV_LABELS))
             vd.blockSignals(True)
-            vd.setCurrentText("1V" if i == 0 else "5V")
+            vd.setCurrentText("5V")
             vd.blockSignals(False)
             vd.currentTextChanged.connect(self.push_settings)
             cp = QComboBox()
