@@ -24,6 +24,14 @@ These are display and comparison tools in this suite. They do not change the har
 
 ![Customize Toolbar editor](docs/toolbar_customize_editor.png)
 
+* **Dual-monitor channel views.** Put CH1–CH2 on one screen and CH3–CH4 on the other, or use 1+3. Drag a channel’s offset triangle up or down to move the waveform. Keep holding and drag sideways past the window edge to send that channel to the other window, or back to the main window. The switch arms only after the edge threshold, a faint ghost shows the target, release drops it, and **Esc** cancels. Right-click **Move to other monitor** / **Bring back** still works.
+
+![Triangle drag past the window edge with a faint drop preview](docs/dual_triangle_drag_preview.png)
+
+Each window shows its own ms/div label. A **Time-linked** badge turns into **Unlocked** when the windows no longer share one timebase, and the detached window stamps **UNLOCKED TIME** whenever its timebase differs from the main window. The trigger marker and T1/T2 time cursors stay on the same capture times in every window, with the same Δt readout.
+
+![Linked T1/T2 cursors and the trigger marker across two windows](docs/dual_linked_cursors.png)
+
 * **Hantek 1008C 8-channel beta.** The Hantek path adds CH5–CH8, stacked or split bank views, and a detachable CH5–CH8 window for a second monitor. The Micsig 4-channel path is unchanged.
 
 ![Hantek 1008C simulator in the CH1–4 / CH5–8 split layout](docs/hantek_eight_channel_split.png)

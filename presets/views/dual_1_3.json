@@ -1,0 +1,17 @@
+{
+  "name": "1+3 dual monitor",
+  "mode": "linked",
+  "capture_timebase": "1 ms/div",
+  "overview_ms_per_div": 1.0,
+  "detail_ms_per_div": 1.0,
+  "detail_center_frac": 0.5,
+  "monitor_layout": "1+3",
+  "monitor_arrange": "stacked",
+  "channel_monitors": {"CH1": 0, "CH2": 1, "CH3": 1, "CH4": 1},
+  "channels": {
+    "CH1": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0},
+    "CH2": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0},
+    "CH3": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0},
+    "CH4": {"enabled": true, "offset": 0.0, "unit": "V", "ms_per_div": 1.0}
+  }
+}

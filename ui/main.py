@@ -11,7 +11,7 @@ import time
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QSettings, QSize, Qt, QTimer
-from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QPixmap
+from PyQt6.QtGui import QAction, QActionGroup, QCursor, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -106,11 +106,18 @@ from view_layer import (
     MODE_UNLOCKED,
     ViewLayout,
     apply_timebase_to_channels,
+    find_trigger_time,
+    format_cursor_delta,
     format_ms_per_div,
     linked_layout,
     ms_per_div_from_label,
+    slice_samples,
     snap_channels_together,
+    span_seconds,
     timebases_differ,
+    window_timebase_label,
+    window_timebase_values,
+    windows_are_time_linked,
 )
 from view_presets import list_view_presets, load_view_preset, save_user_layout
 from view_widgets import LinkedSplitView, UnlockedLaneView
@@ -152,6 +159,29 @@ from driver_api import (
 )
 from hantek1008c.simulator import HantekSimWorker
 from hantek1008c.worker import Hantek1008CWorker
+from channel_drag import (
+    EDGE_THRESHOLD_PX,
+    ChannelDragGhost,
+    ChannelDropPreview,
+    pointer_past_window_edge,
+    target_monitor_for_drag,
+)
+from channel_monitors import (
+    PRESET_1_3,
+    PRESET_2_2_SIDE,
+    PRESET_2_2_STACK,
+    PRESET_ALL_ONE,
+    PRESET_LABELS,
+    ChannelBoard,
+    DetachedScopeWindow,
+    channels_on_monitor,
+    default_monitors,
+    fallback_monitors,
+    monitors_for_preset,
+    normalize_monitors,
+    place_on_second_screen,
+    second_monitor_available,
+)
 from multi_view import (
     LAYOUT_MODES,
     LAYOUT_OVERLAY,
@@ -340,6 +370,19 @@ class OscilloscopeWindow(QMainWindow):
         self._layout_mode = LAYOUT_OVERLAY
         self._view_mode = MODE_LINKED
         self._tb_all_locked = True
+        self._monitor_layout = PRESET_ALL_ONE
+        self._monitor_arrange = "stacked"
+        self._channel_monitors = default_monitors(4)
+        self._channel_window = None
+        self._simulate_second_screen = os.environ.get("MICSIG_SIMULATE_SECOND_SCREEN", "").strip() in ("1", "true", "yes")
+        self._cursor_t1 = None
+        self._cursor_t2 = None
+        self._cursors_on = False
+        self._syncing_cursors = False
+        self._trigger_time = None
+        self._handle_drag = None
+        self._drag_ghost = None
+        self._main_drop_preview = None
         self._channel_ms = {f"CH{i}": 1.0 for i in range(1, 9)}
         self._detail_center_frac = 0.5
         self._overview_ms = 1.0
@@ -397,6 +440,7 @@ class OscilloscopeWindow(QMainWindow):
         self.view.viewport_changed.connect(self._on_viewport_changed)
         self.view.layout_changed.connect(self._on_layout_changed)
         self.view.channel_activated.connect(self._on_channel_activated)
+        self.view.handle_drag.connect(self._on_main_handle_drag)
         lay.addWidget(self.view, stretch=1)
         self.stacked_view = StackedLaneView()
         self.split_view = SplitBankView()
@@ -411,6 +455,43 @@ class OscilloscopeWindow(QMainWindow):
         lay.addWidget(self.linked_split_view, stretch=1)
         lay.addWidget(self.unlocked_view, stretch=1)
         self.linked_split_view.detail_center_changed.connect(self._on_split_detail_center)
+        self.time_link_bar = QWidget()
+        time_link_row = QHBoxLayout(self.time_link_bar)
+        time_link_row.setContentsMargins(0, 0, 0, 0)
+        self.main_timebase_label = QLabel("1 ms/div")
+        self.main_timebase_label.setObjectName("mainTimebaseLabel")
+        self.main_timebase_label.setStyleSheet("color: #E6EDF3; font-weight: bold; padding: 3px 8px;")
+        self.main_link_badge = QLabel("Time-linked")
+        self.main_link_badge.setObjectName("mainTimeLinkBadge")
+        self.main_link_badge.setStyleSheet(
+            "background: #1F6F3A; color: #D8F5E1; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+        )
+        self.main_delta_label = QLabel("")
+        self.main_delta_label.setObjectName("mainDeltaLabel")
+        self.main_delta_label.setStyleSheet("color: #40C4FF; font-weight: bold; padding: 3px 8px;")
+        self.main_unlocked_badge = QLabel("UNLOCKED TIME")
+        self.main_unlocked_badge.setStyleSheet(
+            "background: #9E6A03; color: #FFF8C5; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+        )
+        self.main_unlocked_badge.hide()
+        time_link_row.addWidget(self.main_timebase_label)
+        time_link_row.addWidget(self.main_link_badge)
+        time_link_row.addWidget(self.main_delta_label)
+        time_link_row.addWidget(self.main_unlocked_badge)
+        time_link_row.addStretch(1)
+        self.time_link_bar.hide()
+        lay.addWidget(self.time_link_bar)
+        self.main_channel_board = ChannelBoard(detached=False)
+        self.main_channel_board.hide()
+        self.main_channel_board.channel_dropped.connect(self._bring_channel_back)
+        self.main_channel_board.move_requested.connect(self._move_channel_to_other_monitor)
+        self.main_channel_board.cursor_moved.connect(self._on_linked_cursor_moved)
+        self.main_channel_board.offset_changed.connect(self._on_pane_offset_changed)
+        self.main_channel_board.handle_drag.connect(self._on_board_handle_drag)
+        self.linked_split_view.cursor_moved.connect(self._on_linked_cursor_moved)
+        self.unlocked_view.cursor_moved.connect(self._on_linked_cursor_moved)
+        lay.addWidget(self.main_channel_board, stretch=1)
+        self.setAcceptDrops(True)
 
         self.tips_bar = QWidget()
         tips_row = QHBoxLayout(self.tips_bar)
@@ -654,6 +735,13 @@ class OscilloscopeWindow(QMainWindow):
         )
         self.load_layout_btn.setObjectName("loadLayoutBtn")
         self.load_layout_btn.clicked.connect(self._load_view_layout_dialog)
+        self.monitor_cb = QComboBox()
+        self.monitor_cb.setObjectName("monitorLayoutCombo")
+        for key in (PRESET_ALL_ONE, PRESET_2_2_SIDE, PRESET_2_2_STACK, PRESET_1_3):
+            self.monitor_cb.addItem(PRESET_LABELS[key], key)
+        self.monitor_cb.setMaximumWidth(118)
+        self.monitor_cb.setToolTip("Put channels on one screen, 2+2, or 1+3. Falls back to one screen if the second monitor is missing.")
+        self.monitor_cb.currentIndexChanged.connect(self._on_monitor_preset_combo)
         self.ch_tb = []
         self._ch_tb_all = []
         self._ch_tb_actions = []
@@ -671,6 +759,10 @@ class OscilloscopeWindow(QMainWindow):
             self._ch_tb_all.append(btn)
             btn.toggled.connect(lambda on, idx=i: self._set_channel_enabled(idx, on))
             channel_row.addWidget(btn)
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda pos, name=name, button=btn: self._channel_button_menu(name, button, pos)
+            )
             self._ch_tb_actions.append(btn)
             if i < 4:
                 self.ch_tb.append(btn)
@@ -807,6 +899,9 @@ class OscilloscopeWindow(QMainWindow):
         self.view_mode_cb.setToolTip("Linked: one time axis. Split: overview + detail. Unlocked: per-channel ms/div.")
         self.view_mode_cb.currentIndexChanged.connect(self._on_view_mode_combo)
         self.tb_toolbar.addWidget(self.view_mode_cb)
+        self.tb_toolbar.addSeparator()
+        self.tb_toolbar.addWidget(QLabel("Monitors"))
+        self.tb_toolbar.addWidget(self.monitor_cb)
         self.tb_toolbar.setVisible(bool(self._toolbar_layout.get("timebase_row", True)))
 
     def _scroll(self, inner):
@@ -1232,6 +1327,21 @@ class OscilloscopeWindow(QMainWindow):
         self.act_popout = QAction("Pop Out CH5–CH8 Window", self)
         self.act_popout.triggered.connect(self._pop_out_high_channels)
         menu.addAction(self.act_popout)
+        channel_monitors = menu.addMenu("Channel monitors")
+        self._channel_monitor_group = QActionGroup(self)
+        self._channel_monitor_group.setExclusive(True)
+        self._channel_monitor_actions = {}
+        for key in (PRESET_ALL_ONE, PRESET_2_2_SIDE, PRESET_2_2_STACK, PRESET_1_3):
+            act = QAction(PRESET_LABELS[key], self)
+            act.setCheckable(True)
+            act.setChecked(key == PRESET_ALL_ONE)
+            act.setData(key)
+            self._channel_monitor_group.addAction(act)
+            channel_monitors.addAction(act)
+            self._channel_monitor_actions[key] = act
+        self._channel_monitor_group.triggered.connect(
+            lambda act: self._apply_monitor_channel_preset(str(act.data()))
+        )
         preset_menu = menu.addMenu("Monitor Layout")
         self._preset_group = QActionGroup(self)
         self._preset_group.setExclusive(True)
@@ -1514,7 +1624,9 @@ class OscilloscopeWindow(QMainWindow):
         if hasattr(self, "screen_vdiv_cb"):
             self.screen_vdiv_cb.setMaximumWidth(72 if compact else 92)
         if hasattr(self, "compare_preset_tb"):
-            self.compare_preset_tb.setMaximumWidth(88 if compact else 124)
+            self.compare_preset_tb.setMaximumWidth(80 if compact else 124)
+        if hasattr(self, "monitor_cb"):
+            self.monitor_cb.setMaximumWidth(96 if compact else 118)
         if hasattr(self, "save_layout_btn"):
             self.save_layout_btn.setText("Save" if compact else "Save Layout")
         if hasattr(self, "load_layout_btn"):
@@ -2372,11 +2484,15 @@ class OscilloscopeWindow(QMainWindow):
     def _on_rulers_toggled(self, on):
         self.view.set_rulers_visible(bool(on))
         self.ruler_bar.setVisible(bool(on))
+        self._cursors_on = bool(on)
         if on:
             self.view.set_ruler_mode(self.ruler_mode.currentData())
+            self._ensure_cursor_times()
+            self._sync_linked_time_marks()
         else:
             self._rulers = "Rulers off"
             self._refresh_status()
+            self._sync_linked_time_marks()
 
     def _on_ruler_mode(self, _index=0):
         self.view.set_ruler_mode(self.ruler_mode.currentData())
@@ -2390,8 +2506,18 @@ class OscilloscopeWindow(QMainWindow):
         count = int(self.ruler_edges.value())
         if not self.act_rulers.isChecked():
             self.act_rulers.setChecked(True)
-        if self.view.place_rulers_on_edges(channel, count, rising=rising):
+        placed = False
+        if self._dual_monitor_active():
+            placed = self._place_linked_rulers_on_edges(channel, count, rising=rising)
+        if not placed:
+            placed = self.view.place_rulers_on_edges(channel, count, rising=rising)
+            if placed:
+                self._cursor_t1 = float(self.view.t1_line.value())
+                self._cursor_t2 = float(self.view.t2_line.value())
+        if placed:
+            self._cursors_on = True
             self._status = f"Rulers on {count} {self.ruler_edge.currentText().lower()} edges of {channel}"
+            self._sync_linked_time_marks()
         else:
             self._status = f"Need {count} edges on {channel} to place the rulers"
         self._refresh_status()
@@ -3283,16 +3409,34 @@ class OscilloscopeWindow(QMainWindow):
                 if etype == QEvent.Type.Drop:
                     self._load_dropped_waveforms(paths)
                 return True
+        if self._handle_drag is not None:
+            if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._cancel_handle_drag()
+                return True
+            if etype == QEvent.Type.MouseMove:
+                self._update_handle_drag(QCursor.pos())
+            elif etype == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                self._finish_handle_drag()
         return super().eventFilter(obj, event)
 
     def dragEnterEvent(self, event):
-        if self._waveform_paths(event.mimeData()):
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat("application/x-micsig-channel"):
+            event.acceptProposedAction()
+            return
+        if self._waveform_paths(mime):
             event.acceptProposedAction()
             return
         event.ignore()
 
     def dropEvent(self, event):
-        paths = [path for path in self._waveform_paths(event.mimeData()) if os.path.isfile(path)]
+        mime = event.mimeData()
+        if mime is not None and mime.hasFormat("application/x-micsig-channel"):
+            name = bytes(mime.data("application/x-micsig-channel")).decode("utf-8")
+            self._bring_channel_back(name)
+            event.acceptProposedAction()
+            return
+        paths = [path for path in self._waveform_paths(mime) if os.path.isfile(path)]
         if not paths:
             event.ignore()
             return
@@ -3638,7 +3782,8 @@ class OscilloscopeWindow(QMainWindow):
         self._layout_mode = mode
         overlay = mode == LAYOUT_OVERLAY
         view_mode = getattr(self, "_view_mode", MODE_LINKED)
-        show_main = overlay and view_mode == MODE_LINKED
+        dual = self._dual_monitor_active()
+        show_main = overlay and view_mode == MODE_LINKED and not dual
         self.view.setVisible(show_main)
         self.stacked_view.setVisible(mode == LAYOUT_STACKED)
         self.split_view.setVisible(mode == LAYOUT_SPLIT)
@@ -3646,6 +3791,13 @@ class OscilloscopeWindow(QMainWindow):
             self.linked_split_view.setVisible(overlay and view_mode == MODE_LINKED_SPLIT)
         if hasattr(self, "unlocked_view"):
             self.unlocked_view.setVisible(overlay and view_mode == MODE_UNLOCKED)
+        if hasattr(self, "main_channel_board"):
+            self.main_channel_board.setVisible(overlay and dual and view_mode == MODE_LINKED)
+            if overlay and dual and view_mode == MODE_LINKED:
+                self.linked_split_view.setVisible(False)
+                self.unlocked_view.setVisible(False)
+        if hasattr(self, "time_link_bar"):
+            self.time_link_bar.setVisible(bool(dual))
         if hasattr(self, "_layout_actions"):
             for name, act in self._layout_actions.items():
                 act.setChecked(name == mode)
@@ -3711,9 +3863,21 @@ class OscilloscopeWindow(QMainWindow):
             item = (getattr(self.view, "_refs", None) or {}).get(slot)
             if item is not None and self.view._ref_visible.get(slot, True):
                 refs[slot] = (item[0], item[1])
+        main_traces = traces
+        main_enabled = enabled
+        if self._dual_monitor_active():
+            keep = set(channels_on_monitor(self._channel_monitors, 0, count=self._channel_count))
+            main_traces = {name: traces[name] for name in keep if name in (traces or {})}
+            main_enabled = [
+                bool(enabled[i]) and f"CH{i + 1}" in keep
+                for i in range(len(enabled))
+            ]
+        self._refresh_trigger_time(traces, rate)
+        if self._cursors_on:
+            self._ensure_cursor_times(traces, rate)
         if getattr(self, "_view_mode", MODE_LINKED) == MODE_LINKED_SPLIT and self.linked_split_view.isVisible():
             self.linked_split_view.draw_traces(
-                traces, enabled, rate,
+                main_traces, main_enabled, rate,
                 overview_ms=self._overview_ms,
                 detail_ms=self._detail_ms,
                 detail_center_frac=self._detail_center_frac,
@@ -3722,6 +3886,8 @@ class OscilloscopeWindow(QMainWindow):
                 probe_mults=mults,
                 refs=refs,
             )
+        if self._dual_monitor_active():
+            self._paint_main_channel_board(traces, enabled, rate, pan, offsets, mults)
         if getattr(self, "_view_mode", MODE_LINKED) == MODE_UNLOCKED and self.unlocked_view.isVisible():
             source_a = self.compare_source_a.currentText() if hasattr(self, "compare_source_a") else "CH1"
             source_b = self.compare_source_b.currentText() if hasattr(self, "compare_source_b") else "Ref A"
@@ -3733,7 +3899,7 @@ class OscilloscopeWindow(QMainWindow):
                 )
             ref_channel = source_a if str(source_a).startswith("CH") else "CH1"
             self.unlocked_view.draw_traces(
-                traces, enabled, rate,
+                main_traces, main_enabled, rate,
                 channel_ms=self._channel_ms,
                 pan_frac=pan,
                 offsets=offsets,
@@ -3745,6 +3911,311 @@ class OscilloscopeWindow(QMainWindow):
         pop = self._popout
         if pop is not None and pop.isVisible() and not pop.isMinimized():
             pop.draw_traces(traces, enabled, rate, hires=hires)
+        detached = getattr(self, "_channel_window", None)
+        if detached is not None and detached.isVisible() and not detached.isMinimized():
+            names = channels_on_monitor(
+                self._channel_monitors, 1,
+                enabled=enabled, count=self._channel_count,
+            )
+            main_names = channels_on_monitor(
+                self._channel_monitors, 0, enabled=enabled, count=self._channel_count
+            )
+            detached.draw(
+                traces, enabled, rate, names, self._channel_ms, self._view_mode,
+                self._overview_ms, self._detail_ms, self._detail_center_frac,
+                pan, offsets, mults, refs, arrange=self._monitor_arrange,
+                main_channel_ms=self._channel_ms,
+                main_channels=main_names,
+                trigger_t=self._trigger_time,
+                trigger_on=self._trigger_marker_on(),
+                cursor_t1=self._cursor_t1,
+                cursor_t2=self._cursor_t2,
+                cursors_on=self._cursors_on,
+                unlocked_mode=self._view_is_unlocked(),
+            )
+        self._sync_linked_time_marks()
+
+    def _dual_monitor_active(self):
+        return any(int(v) == 1 for v in getattr(self, "_channel_monitors", {}).values())
+
+    def _second_screen_ok(self):
+        return second_monitor_available(simulate=getattr(self, "_simulate_second_screen", False))
+
+    def _on_monitor_preset_combo(self, _index=None):
+        key = self.monitor_cb.currentData() or PRESET_ALL_ONE
+        self._apply_monitor_channel_preset(str(key))
+
+    def _apply_monitor_channel_preset(self, preset):
+        preset = preset if preset in PRESET_LABELS else PRESET_ALL_ONE
+        arrange = "side" if preset == PRESET_2_2_SIDE else "stacked"
+        self._apply_channel_monitors(
+            monitors_for_preset(preset, self._channel_count),
+            layout=preset,
+            arrange=arrange,
+        )
+
+    def _apply_channel_monitors(self, monitors, layout=PRESET_ALL_ONE, arrange="stacked"):
+        monitors = normalize_monitors(monitors, self._channel_count)
+        wanted_dual = any(int(v) == 1 for v in monitors.values())
+        if wanted_dual and not self._second_screen_ok():
+            monitors = fallback_monitors(monitors, False)
+            layout = PRESET_ALL_ONE
+            self._status = "Second monitor not connected. Showing all channels on this screen."
+            self._refresh_status()
+        self._channel_monitors = monitors
+        self._monitor_layout = layout if layout in PRESET_LABELS else PRESET_ALL_ONE
+        self._monitor_arrange = "side" if arrange == "side" else "stacked"
+        if hasattr(self, "monitor_cb"):
+            idx = self.monitor_cb.findData(self._monitor_layout)
+            if idx >= 0:
+                self.monitor_cb.blockSignals(True)
+                self.monitor_cb.setCurrentIndex(idx)
+                self.monitor_cb.blockSignals(False)
+        for key, act in getattr(self, "_channel_monitor_actions", {}).items():
+            act.setChecked(key == self._monitor_layout)
+        if self._dual_monitor_active():
+            self._ensure_channel_window()
+        else:
+            self._close_channel_window()
+        self._set_layout_mode(self._layout_mode)
+        self._paint_secondary_views()
+
+    def _ensure_channel_window(self):
+        if self._channel_window is None:
+            self._channel_window = DetachedScopeWindow(parent=None)
+            self._channel_window.channel_dropped.connect(self._move_channel_to_other_monitor)
+            self._channel_window.bring_back_requested.connect(self._bring_channel_back)
+            self._channel_window.closed.connect(self._on_channel_window_closed)
+            self._channel_window.cursor_moved.connect(self._on_linked_cursor_moved)
+            self._channel_window.offset_changed.connect(self._on_pane_offset_changed)
+            self._channel_window.handle_drag.connect(self._on_detached_handle_drag)
+        place_on_second_screen(self._channel_window, simulate=self._simulate_second_screen)
+        self._channel_window.show()
+        self._channel_window.raise_()
+        return self._channel_window
+
+    def _close_channel_window(self):
+        win = getattr(self, "_channel_window", None)
+        if win is None:
+            return
+        self._channel_window = None
+        win.close()
+        win.deleteLater()
+
+    def _on_channel_window_closed(self):
+        if getattr(self, "_channel_window", None) is None:
+            return
+        self._channel_window = None
+        self._channel_monitors = default_monitors(self._channel_count)
+        self._monitor_layout = PRESET_ALL_ONE
+        self._set_layout_mode(self._layout_mode)
+
+    def _channel_button_menu(self, name, button, pos):
+        menu = QMenu(self)
+        if int(self._channel_monitors.get(name, 0)) == 1:
+            act = menu.addAction("Bring back")
+            act.triggered.connect(lambda: self._bring_channel_back(name))
+        else:
+            act = menu.addAction("Move to other monitor")
+            act.triggered.connect(lambda: self._move_channel_to_other_monitor(name))
+        menu.exec(button.mapToGlobal(pos))
+
+    def _on_pane_offset_changed(self, name, value):
+        drag = self._handle_drag
+        if drag is not None and drag.get("cancelled") and str(name) == drag.get("name"):
+            self._restore_handle_offset(name, drag["offset"])
+            return
+        if hasattr(self, "view"):
+            self.view.layout.set_offset(str(name), float(value))
+
+    def _on_main_handle_drag(self, phase, name):
+        self._on_handle_drag_phase(phase, name, source_monitor=0)
+
+    def _on_board_handle_drag(self, phase, name):
+        self._on_handle_drag_phase(phase, name, source_monitor=0)
+
+    def _on_detached_handle_drag(self, phase, name):
+        self._on_handle_drag_phase(phase, name, source_monitor=1)
+
+    def _source_window_for_drag(self, source_monitor):
+        if int(source_monitor) == 1:
+            return getattr(self, "_channel_window", None)
+        return self
+
+    def _ensure_drag_chrome(self):
+        if self._drag_ghost is None:
+            self._drag_ghost = ChannelDragGhost()
+        if self._main_drop_preview is None:
+            self._main_drop_preview = ChannelDropPreview(self.centralWidget())
+
+    def _on_handle_drag_phase(self, phase, name, source_monitor):
+        phase = str(phase)
+        if phase == "start":
+            self._begin_handle_drag(name, source_monitor)
+        elif phase == "move":
+            if self._handle_drag is None:
+                self._begin_handle_drag(name, source_monitor)
+            self._update_handle_drag(QCursor.pos())
+        elif phase == "finish":
+            self._finish_handle_drag()
+
+    def _begin_handle_drag(self, name, source_monitor):
+        name = str(name)
+        self._ensure_drag_chrome()
+        self._handle_drag = {
+            "name": name,
+            "source": int(source_monitor),
+            "offset": float(self.view.layout.offset(name)),
+            "armed": False,
+            "cancelled": False,
+            "opened_preview": False,
+            "dual_before": self._dual_monitor_active(),
+        }
+
+    def _update_handle_drag(self, global_pos):
+        drag = self._handle_drag
+        if drag is None:
+            return
+        if drag.get("cancelled"):
+            self._restore_handle_offset(drag["name"], drag["offset"])
+            return
+        source = self._source_window_for_drag(drag["source"])
+        past = pointer_past_window_edge(source, global_pos, EDGE_THRESHOLD_PX)
+        can_switch = self._second_screen_ok()
+        armed = bool(past and can_switch)
+        drag["armed"] = armed
+        if not armed:
+            self._hide_drag_preview()
+            return
+        target = target_monitor_for_drag(drag["source"])
+        caption = "Drop on second monitor" if target == 1 else "Drop on main window"
+        color = CH_COLORS.get(drag["name"], "#E6EDF3")
+        self._drag_ghost.show_for(drag["name"], color, caption, global_pos)
+        if target == 1:
+            if self._channel_window is None:
+                self._ensure_channel_window()
+                drag["opened_preview"] = not drag["dual_before"]
+            preview = getattr(self._channel_window, "drop_preview", None)
+            if preview is None and self._channel_window is not None:
+                preview = ChannelDropPreview(self._channel_window.centralWidget())
+                self._channel_window.drop_preview = preview
+            if preview is not None:
+                preview.show_for(drag["name"], caption)
+            if self._main_drop_preview is not None:
+                self._main_drop_preview.hide()
+        else:
+            if self._main_drop_preview is not None:
+                self._main_drop_preview.show_for(drag["name"], caption)
+            preview = getattr(getattr(self, "_channel_window", None), "drop_preview", None)
+            if preview is not None:
+                preview.hide()
+
+    def _hide_drag_preview(self):
+        if self._drag_ghost is not None:
+            self._drag_ghost.hide()
+        if self._main_drop_preview is not None:
+            self._main_drop_preview.hide()
+        preview = getattr(getattr(self, "_channel_window", None), "drop_preview", None)
+        if preview is not None:
+            preview.hide()
+
+    def _restore_handle_offset(self, name, offset):
+        self.view.set_channel_offset(name, offset, redraw=True)
+        for board in (
+            getattr(self, "main_channel_board", None),
+            getattr(getattr(self, "_channel_window", None), "board", None),
+        ):
+            if board is None:
+                continue
+            pane = board.panes.get(name)
+            if pane is not None:
+                pane.set_offset(offset)
+
+    def _cancel_handle_drag(self):
+        drag = self._handle_drag
+        if drag is None:
+            return
+        drag["cancelled"] = True
+        drag["armed"] = False
+        self._restore_handle_offset(drag["name"], drag["offset"])
+        self._hide_drag_preview()
+        if drag.get("opened_preview") and not drag.get("dual_before"):
+            self._close_channel_window()
+        self._status = f"{drag['name']} stayed on its window"
+        self._refresh_status()
+
+    def _finish_handle_drag(self):
+        drag = self._handle_drag
+        if drag is None:
+            return
+        if drag.get("cancelled"):
+            self._restore_handle_offset(drag["name"], drag["offset"])
+            self._handle_drag = None
+            self._hide_drag_preview()
+            return
+        armed = bool(drag.get("armed"))
+        name = drag["name"]
+        source = int(drag["source"])
+        self._hide_drag_preview()
+        self._handle_drag = None
+        if not armed:
+            return
+        if source == 0:
+            self._move_channel_to_other_monitor(name)
+        else:
+            self._bring_channel_back(name)
+
+    def _move_channel_to_other_monitor(self, name):
+        name = str(name)
+        if name not in self._channel_monitors:
+            return
+        if not self._second_screen_ok():
+            self._status = "Second monitor not connected. Showing all channels on this screen."
+            self._refresh_status()
+            return
+        self._channel_monitors[name] = 1
+        self._monitor_layout = PRESET_ALL_ONE
+        self._ensure_channel_window()
+        self._set_layout_mode(self._layout_mode)
+        self._paint_secondary_views()
+
+    def _bring_channel_back(self, name):
+        name = str(name)
+        if name in self._channel_monitors:
+            self._channel_monitors[name] = 0
+        if not self._dual_monitor_active():
+            self._monitor_layout = PRESET_ALL_ONE
+            self._close_channel_window()
+        self._set_layout_mode(self._layout_mode)
+        self._paint_secondary_views()
+
+    def _paint_main_channel_board(self, traces, enabled, rate, pan, offsets, mults):
+        names = channels_on_monitor(
+            self._channel_monitors, 0, enabled=enabled, count=self._channel_count
+        )
+        self.main_channel_board.set_arrange(self._monitor_arrange)
+        self.main_channel_board.set_channels(names)
+        unlocked = self._view_is_unlocked()
+        for name in names:
+            pane = self.main_channel_board.panes.get(name)
+            if pane is None or name not in (traces or {}):
+                continue
+            idx = int(name[2:]) - 1
+            probe = float(mults[idx]) if idx < len(mults) else 1.0
+            y = np.asarray(traces[name], dtype=np.float64) * probe
+            ms = float(self._channel_ms.get(name, 1.0) or 1.0)
+            pane.set_stamp(ms, unlocked=unlocked)
+            pane.draw(
+                y, rate, ms, pan_frac=pan,
+                offset=float((offsets or {}).get(name, 0.0) or 0.0),
+            )
+            pane.set_time_marks(
+                self._trigger_time,
+                self._trigger_marker_on(),
+                self._cursor_t1,
+                self._cursor_t2,
+                self._cursors_on,
+            )
 
     def _zero_calibrate_hantek(self):
         if not is_hantek_source(self.hw_cb.currentText()) or self.hw_cb.currentText().startswith("Hantek 1008C (Sim)"):
@@ -3766,6 +4237,159 @@ class OscilloscopeWindow(QMainWindow):
             if i < self._channel_count and box.isChecked():
                 names.append(f"CH{i + 1}")
         return names
+
+    def _trigger_marker_on(self):
+        # The vertical marker is the shared trigger moment on the capture.
+        # It stays visible in every window whenever that moment can be found.
+        return self._trigger_time is not None
+
+    def _trigger_slope_code(self):
+        idx = self.edge_cb.currentIndex() if hasattr(self, "edge_cb") else 0
+        return ["r", "f", "e"][min(2, max(0, int(idx)))]
+
+    def _refresh_trigger_time(self, traces, rate):
+        traces = traces or {}
+        source = self.src_cb.currentText() if hasattr(self, "src_cb") else "CH1"
+        y = traces.get(source)
+        if y is None:
+            self._trigger_time = None
+            return
+        level = float(self.lvl_spin.value()) if hasattr(self, "lvl_spin") else 1.0
+        self._trigger_time = find_trigger_time(y, rate, level, self._trigger_slope_code())
+
+    def _ensure_cursor_times(self, traces=None, rate=None):
+        if self._cursor_t1 is not None and self._cursor_t2 is not None:
+            return
+        traces = traces if traces is not None else (
+            self._newest_traces if self._newest_traces is not None else self._last_traces
+        )
+        rate = rate if rate is not None else (self._newest_rate or self._last_rate)
+        if not traces or not rate:
+            return
+        name = next((n for n in ("CH1", "CH2", "CH3", "CH4") if n in traces), None)
+        if name is None:
+            return
+        y = np.asarray(traces[name], dtype=np.float64).reshape(-1)
+        if len(y) < 2:
+            return
+        ms = float(self._channel_ms.get(name, 1.0) or 1.0)
+        pan = self.pan_slider.value() / 1000.0 if hasattr(self, "pan_slider") else 1.0
+        t, _sl, _a, _b = slice_samples(y, rate, span_seconds(ms), pan_frac=pan)
+        if len(t) < 2:
+            span = (len(y) - 1) / float(rate)
+            self._cursor_t1 = 0.25 * span
+            self._cursor_t2 = 0.75 * span
+            return
+        t0, t1 = float(t[0]), float(t[-1])
+        self._cursor_t1 = t0 + 0.25 * (t1 - t0)
+        self._cursor_t2 = t0 + 0.75 * (t1 - t0)
+
+    def _on_linked_cursor_moved(self, which, t1, t2):
+        if self._syncing_cursors:
+            return
+        self._cursor_t1 = float(t1)
+        self._cursor_t2 = float(t2)
+        self._cursors_on = True
+        if hasattr(self, "act_rulers") and not self.act_rulers.isChecked():
+            self.act_rulers.setChecked(True)
+        dt = abs(self._cursor_t2 - self._cursor_t1)
+        hz = (1.0 / dt) if dt > 1e-12 else 0.0
+        self._rulers = f"Δt {dt * 1000:.3f} ms    {hz:.1f} Hz"
+        self._sync_linked_time_marks()
+        self._refresh_status()
+
+    def _place_linked_rulers_on_edges(self, channel, count, rising=True):
+        traces = self._newest_traces if self._newest_traces is not None else self._last_traces
+        rate = self._newest_rate or self._last_rate
+        if not traces or channel not in traces or rate <= 0:
+            return False
+        y = np.asarray(traces[channel], dtype=np.float64).reshape(-1)
+        if len(y) < 8:
+            return False
+        lo, hi = float(np.min(y)), float(np.max(y))
+        span = hi - lo
+        if span < 0.05:
+            return False
+        mid = 0.5 * (hi + lo)
+        hyst = max(0.05 * span, 0.02)
+        low = y < (mid - hyst)
+        high = y > (mid + hyst)
+        decisive = np.flatnonzero(low | high)
+        if len(decisive) < 2:
+            return False
+        state_high = high[decisive]
+        if rising:
+            crossings = decisive[1:][state_high[1:] & ~state_high[:-1]]
+        else:
+            crossings = decisive[1:][~state_high[1:] & state_high[:-1]]
+        count = max(2, min(8, int(count)))
+        if len(crossings) < count:
+            return False
+        self._cursor_t1 = float(crossings[0]) / float(rate)
+        self._cursor_t2 = float(crossings[count - 1]) / float(rate)
+        return True
+
+    def _window_link_state(self):
+        enabled = [box.isChecked() for box in self.ch_en]
+        main_names = channels_on_monitor(
+            self._channel_monitors, 0, enabled=enabled, count=self._channel_count
+        )
+        det_names = channels_on_monitor(
+            self._channel_monitors, 1, enabled=enabled, count=self._channel_count
+        )
+        main_ms = window_timebase_values(self._channel_ms, main_names)
+        det_ms = window_timebase_values(self._channel_ms, det_names)
+        linked = windows_are_time_linked(main_ms, det_ms, unlocked=self._view_is_unlocked())
+        return main_names, det_names, linked
+
+    def _apply_time_link_chrome(self):
+        if not hasattr(self, "time_link_bar"):
+            return
+        dual = self._dual_monitor_active()
+        self.time_link_bar.setVisible(bool(dual))
+        if not dual:
+            return
+        main_names, _det_names, linked = self._window_link_state()
+        self.main_timebase_label.setText(window_timebase_label(self._channel_ms, main_names))
+        self.main_link_badge.setText("Time-linked" if linked else "Unlocked")
+        self.main_link_badge.setStyleSheet(
+            "background: #1F6F3A; color: #D8F5E1; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+            if linked else
+            "background: #9E6A03; color: #FFF8C5; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+        )
+        unlocked = (not linked) or self._view_is_unlocked()
+        self.main_unlocked_badge.setVisible(bool(unlocked))
+        if self._cursors_on and self._cursor_t1 is not None and self._cursor_t2 is not None:
+            self.main_delta_label.setText(format_cursor_delta(self._cursor_t1, self._cursor_t2))
+        else:
+            self.main_delta_label.setText("")
+
+    def _sync_linked_time_marks(self):
+        self._syncing_cursors = True
+        try:
+            trigger_on = self._trigger_marker_on()
+            t1, t2 = self._cursor_t1, self._cursor_t2
+            cursors_on = bool(self._cursors_on and t1 is not None and t2 is not None)
+            if hasattr(self, "main_channel_board"):
+                self.main_channel_board.set_time_marks(
+                    self._trigger_time, trigger_on, t1, t2, cursors_on
+                )
+            if hasattr(self, "linked_split_view"):
+                self.linked_split_view.set_time_marks(
+                    self._trigger_time, trigger_on, t1, t2, cursors_on
+                )
+            if hasattr(self, "unlocked_view"):
+                self.unlocked_view.set_time_marks(
+                    self._trigger_time, trigger_on, t1, t2, cursors_on
+                )
+            detached = getattr(self, "_channel_window", None)
+            if detached is not None:
+                detached.set_time_marks(self._trigger_time, trigger_on, t1, t2, cursors_on)
+                if cursors_on:
+                    detached.delta_label.setText(format_cursor_delta(t1, t2))
+            self._apply_time_link_chrome()
+        finally:
+            self._syncing_cursors = False
 
     def _view_is_unlocked(self):
         if getattr(self, "_view_mode", MODE_LINKED) == MODE_UNLOCKED:
@@ -3900,6 +4524,8 @@ class OscilloscopeWindow(QMainWindow):
         self._edit_toolbar_action = edit_action
         if hasattr(self, "tb_toolbar"):
             self.tb_toolbar.setVisible(bool(layout.get("timebase_row", True)))
+        if hasattr(self, "monitor_cb"):
+            self.monitor_cb.setVisible(bool(layout.get("monitor_control", True)))
         self._toolbar_layout = layout
 
     def _toolbar_context_menu(self, pos):
@@ -4010,6 +4636,9 @@ class OscilloscopeWindow(QMainWindow):
             overview_ms_per_div=float(self._overview_ms),
             detail_ms_per_div=float(self._detail_ms),
             detail_center_frac=float(self._detail_center_frac),
+            monitor_layout=str(self._monitor_layout),
+            monitor_arrange=str(self._monitor_arrange),
+            channel_monitors=dict(self._channel_monitors),
         )
         from view_layer import ChannelView
 
@@ -4047,6 +4676,14 @@ class OscilloscopeWindow(QMainWindow):
             self.tb_all.setChecked(self._tb_all_locked)
             self.tb_all.blockSignals(False)
         self._set_view_mode(layout.mode if layout.mode != MODE_LINKED or not differ else MODE_UNLOCKED)
+        monitors = normalize_monitors(layout.channel_monitors, self._channel_count)
+        if not any(monitors.values()) and layout.monitor_layout in PRESET_LABELS:
+            monitors = monitors_for_preset(layout.monitor_layout, self._channel_count)
+        self._apply_channel_monitors(
+            monitors,
+            layout=layout.monitor_layout or PRESET_ALL_ONE,
+            arrange=layout.monitor_arrange or "stacked",
+        )
         self._status = f"Loaded view layout: {layout.name}"
         self._refresh_status()
 
@@ -4104,6 +4741,7 @@ class OscilloscopeWindow(QMainWindow):
             app.removeEventFilter(self)
         self._save_layout()
         self._close_popout()
+        self._close_channel_window()
         self._shutdown_workers()
         self._wait_workers(1500)
         event.accept()

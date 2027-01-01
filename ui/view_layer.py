@@ -200,6 +200,9 @@ class ViewLayout:
     detail_ms_per_div: float = 1.0
     detail_center_frac: float = 0.5
     channels: dict = field(default_factory=dict)
+    monitor_layout: str = "all-on-one"
+    monitor_arrange: str = "stacked"
+    channel_monitors: dict = field(default_factory=dict)
 
     def channel(self, name):
         item = self.channels.get(str(name))
@@ -241,6 +244,12 @@ class ViewLayout:
             "detail_ms_per_div": float(self.detail_ms_per_div),
             "detail_center_frac": float(self.detail_center_frac),
             "channels": channels,
+            "monitor_layout": str(self.monitor_layout or "all-on-one"),
+            "monitor_arrange": str(self.monitor_arrange or "stacked"),
+            "channel_monitors": {
+                str(name): 1 if int(value or 0) else 0
+                for name, value in dict(self.channel_monitors or {}).items()
+            },
         }
 
     @classmethod
@@ -260,6 +269,9 @@ class ViewLayout:
             overview_ms_per_div=overview,
             detail_ms_per_div=detail,
             detail_center_frac=min(max(float(data.get("detail_center_frac", 0.5) or 0.5), 0.0), 1.0),
+            monitor_layout=str(data.get("monitor_layout") or "all-on-one"),
+            monitor_arrange=str(data.get("monitor_arrange") or "stacked"),
+            channel_monitors=dict(data.get("channel_monitors") or {}),
         )
         raw_channels = data.get("channels") or {}
         if isinstance(raw_channels, list):
@@ -321,3 +333,74 @@ def snap_channels_together(channel_ms, ms_per_div, all_channels):
 def index_window_for_view(n, dt, span, t0, t1):
     """Reuse the shared viewport index mapper."""
     return index_window_for_times(n, dt, span, t0, t1)
+
+
+def find_trigger_time(y, sample_rate, level, slope="r", which="last"):
+    """Capture time of a trigger-level crossing. Display only.
+
+    Times match ``slice_samples``: 0 is the first sample of the raw buffer.
+    ``which`` is ``last`` (the latest crossing, for a live window) or ``first``.
+    Returns ``None`` when the trace never crosses ``level``.
+    """
+    y = np.asarray(y, dtype=np.float64).reshape(-1)
+    rate = float(sample_rate or 0.0)
+    if len(y) < 2 or rate <= 0:
+        return None
+    level = float(level)
+    slope = str(slope or "r").lower()[:1]
+    prev = y[:-1]
+    nxt = y[1:]
+    rising = (prev < level) & (nxt >= level)
+    falling = (prev > level) & (nxt <= level)
+    if slope == "f":
+        hits = np.flatnonzero(falling)
+    elif slope == "e":
+        hits = np.flatnonzero(rising | falling)
+    else:
+        hits = np.flatnonzero(rising)
+    if len(hits) == 0:
+        return None
+    i = int(hits[-1] if str(which) != "first" else hits[0])
+    y0 = float(y[i])
+    y1 = float(y[i + 1])
+    frac = 0.0 if y1 == y0 else (level - y0) / (y1 - y0)
+    frac = min(max(frac, 0.0), 1.0)
+    return (float(i) + frac) / rate
+
+
+def window_timebase_values(channel_ms, names):
+    """ms/div values for the named channels on one window."""
+    values = []
+    for name in names or []:
+        values.append(float((channel_ms or {}).get(name, 1.0) or 1.0))
+    return values
+
+
+def window_timebase_label(channel_ms, names):
+    """Shared ms/div text for a window, or ``mixed ms/div``."""
+    values = window_timebase_values(channel_ms, names)
+    if not values:
+        return "—"
+    rounded = {round(v, 9) for v in values}
+    if len(rounded) == 1:
+        return format_ms_per_div(values[0])
+    return "mixed ms/div"
+
+
+def windows_are_time_linked(main_ms, detached_ms, unlocked=False):
+    """True when both windows share one time axis."""
+    if unlocked:
+        return False
+    main_vals = [round(float(v), 9) for v in (main_ms or [])]
+    det_vals = [round(float(v), 9) for v in (detached_ms or [])]
+    if not main_vals or not det_vals:
+        return not unlocked
+    if len(set(main_vals)) != 1 or len(set(det_vals)) != 1:
+        return False
+    return main_vals[0] == det_vals[0]
+
+
+def format_cursor_delta(t1, t2):
+    """Matching delta-time readout for linked T1/T2 cursors."""
+    dt = abs(float(t2) - float(t1))
+    return f"Δt {dt * 1000.0:.3f} ms"
