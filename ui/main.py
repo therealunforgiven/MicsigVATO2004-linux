@@ -13,6 +13,7 @@ import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -30,6 +31,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -188,6 +190,7 @@ _USER_GUIDE = """
 <h2>Diagnostic Oscilloscope</h2>
 <p>The window opens as a clean scope: Run / Stop, CH1–CH4, timebase, and trigger mode on the toolbar,
 the waveform in the center, and one status bar. Everything else is a dock.
+<b>Space</b> stops live capture on the current frame, and Space again resumes. It does nothing while you are typing in a text or number box. While stopped, the frozen waveform stays pannable and zoomable, and measurements stay on that frozen data.
 The toolbar channel buttons use the same colors as the traces and stay in step with Channels &amp; Probes.</p>
 <h3>View</h3>
 <p><b>Default Workspace</b> hides every dock and restores this layout.
@@ -505,9 +508,11 @@ class OscilloscopeWindow(QMainWindow):
         self.addToolBar(self.toolbar)
         self.run_btn = QPushButton("Run")
         self.run_btn.setObjectName("runBtn")
+        self.run_btn.setToolTip("Start or resume capture (Space)")
         self.run_btn.clicked.connect(self.start_acq)
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("stopBtn")
+        self.stop_btn.setToolTip("Stop and freeze the current frame (Space)")
         self.stop_btn.clicked.connect(self.stop_acq)
         self.brand_badge = QLabel()
         self.brand_badge.setObjectName("brandBadge")
@@ -1127,7 +1132,10 @@ class OscilloscopeWindow(QMainWindow):
         guide.triggered.connect(self._show_user_guide)
         about = QAction("About", self)
         about.triggered.connect(self._show_about)
+        shortcuts = QAction("Keyboard Shortcuts", self)
+        shortcuts.triggered.connect(self._show_shortcuts)
         menu.addAction(guide)
+        menu.addAction(shortcuts)
         menu.addAction(about)
 
     def _rebuild_tests_menu(self):
@@ -1395,6 +1403,26 @@ class OscilloscopeWindow(QMainWindow):
             self._status = "Checking scope battery before run…"
             self._refresh_status()
             self._show_run_locked_notice()
+
+    def _capture_is_live(self):
+        worker = self.active_worker()
+        if not worker.isRunning() or not getattr(worker, "running", False):
+            return False
+        return not bool(getattr(worker, "paused", False))
+
+    def toggle_run_stop(self):
+        if self._capture_is_live():
+            self.stop_acq()
+        else:
+            self.start_acq()
+
+    def _space_belongs_to_editor(self):
+        widget = QApplication.focusWidget()
+        while widget is not None:
+            if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox)):
+                return True
+            widget = widget.parentWidget()
+        return False
 
     def stop_acq(self):
         self._pending_live_frame = None
@@ -2837,6 +2865,22 @@ class OscilloscopeWindow(QMainWindow):
         lay.addWidget(buttons)
         dlg.exec()
 
+    def _show_shortcuts(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard Shortcuts")
+        lay = QVBoxLayout(dlg)
+        text = QLabel(
+            "Space — Stop and freeze the current frame. Press Space again to resume.\n"
+            "Space does nothing while you are typing in a text or number box.\n"
+            "While stopped, pan, zoom, box zoom, and Reset Zoom still work on the frozen waveform."
+        )
+        text.setWordWrap(True)
+        lay.addWidget(text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        dlg.exec()
+
     def _show_about(self):
         dlg = QDialog(self)
         dlg.setWindowTitle("About")
@@ -2944,6 +2988,11 @@ class OscilloscopeWindow(QMainWindow):
 
     def eventFilter(self, obj, event):
         etype = event.type()
+        if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            if event.modifiers() == Qt.KeyboardModifier.NoModifier and QApplication.activeModalWidget() is None:
+                if not self._space_belongs_to_editor() and self.isActiveWindow():
+                    self.toggle_run_stop()
+                    return True
         if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop) and self._drop_target_is_scope(obj):
             paths = self._waveform_paths(event.mimeData())
             if paths:
